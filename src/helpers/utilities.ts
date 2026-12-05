@@ -27,6 +27,8 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             categorical: DEFAULTS.categorical,
             autoIndexing: DEFAULTS.autoIndexing,
             preferCompositeKeys: DEFAULTS.preferCompositeKeys,
+            extendHintWithUniqueId: DEFAULTS.extendHintWithUniqueId,
+            minRowsForKeyInference: DEFAULTS.minRowsForKeyInference,
             inferUnique: DEFAULTS.inferUnique,
             inferAdditionalUniques: DEFAULTS.inferAdditionalUniques,
             sampling: DEFAULTS.sampling,
@@ -101,6 +103,14 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
                 + "so the connection would be made directly and NOT through the tunnel. Remove `sshConfig`/`sshStream` "
                 + "and reach the server another way (VPN, peering, or `ssl` for encryption in transit)."
             );
+        }
+        if (merged.minRowsForKeyInference !== undefined
+            && (!Number.isInteger(merged.minRowsForKeyInference) || merged.minRowsForKeyInference < 0)) {
+            throw new Error("minRowsForKeyInference must be a non-negative integer (0 = always infer).");
+        }
+        if (merged.excludeKeyCandidates !== undefined
+            && (!Array.isArray(merged.excludeKeyCandidates) || merged.excludeKeyCandidates.some(c => typeof c !== "string"))) {
+            throw new Error("excludeKeyCandidates must be an array of column names.");
         }
         if (merged.numberFormatMinEvidence !== undefined
             && (!Number.isInteger(merged.numberFormatMinEvidence) || merged.numberFormatMinEvidence < 1)) {

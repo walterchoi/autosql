@@ -67,7 +67,20 @@ export function applySurrogateKey(
     return { [name]: surrogateColumnDefinition(), ...metaData };
 }
 
-export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean): MetadataHeader {
+/** Inference-only knobs for `predictIndexes` (none of them touch an explicit `primaryKey` hint). */
+export interface KeyInferenceOptions {
+    /** See `DatabaseConfig.extendHintWithUniqueId`. */
+    extendHintWithUniqueId?: boolean;
+    /** See `DatabaseConfig.excludeKeyCandidates`. */
+    excludeKeyCandidates?: string[];
+    /** See `DatabaseConfig.minRowsForKeyInference`. */
+    minRowsForKeyInference?: number;
+}
+
+/** A column named exactly "id" or ending in "_id". Anchored so words ending in "id" (paid, void, grid) don't match. */
+const ID_LIKE_NAME = /(^id$|_id$)/i;
+
+export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
     // P4: bound the composite-key search. Without a cap it tries every subset of pseudo-unique
     // columns (O(2^N)), each scanned over all rows — a real hang on a wide, key-less table.
     const maxComposite = Math.max(1, maxCompositeKeyColumns ?? 4);
@@ -75,6 +88,10 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data));
         const maxKeyLength = maxKeyLengthInput || DEFAULTS.maxKeyLength;
         let primaryKeyFound = false;
+        const excludedFromKey = new Set(inferenceOptions?.excludeKeyCandidates ?? []);
+        // Too few rows to say anything about uniqueness: leave the key to the hint (or to nothing).
+        const minRows = inferenceOptions?.minRowsForKeyInference ?? 0;
+        const inferenceSuppressed = minRows > 0 && (data?.length ?? 0) < minRows;
 
         const requiredPrimaryKeys: string[] = [];
         const potentialPrimaryKeys: string[] = [];
@@ -125,6 +142,9 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 } else {
                     requiredPrimaryKeys.push(columnName);
                 }
+            } else if (excludedFromKey.has(columnName)) {
+                // Never a key candidate (still indexed above): e.g. random-IV ciphertext is perfectly unique.
+                continue;
             } else if (column.unique && !column.allowNull) {
                 potentialPrimaryKeys.push(columnName);
             } else if ((column.pseudounique || column.categorical) && !column.allowNull) {
@@ -134,7 +154,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             }
         }
         
-        if (!primaryKeyFound) {
+        if (!primaryKeyFound && !inferenceSuppressed) {
             // Pick the one best-guess unique column by the old heuristic (exactly "id"/"_id", else
             // numeric, else shortest name). This alone has no notion of `requiredPrimaryKeys` — a
             // caller's partial key hint — so it must never be allowed to run BEFORE the composite
@@ -152,7 +172,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
                   // Prefer a key exactly "id" or ending in "_id". Anchored so words ending in "id"
                   // (paid, void, valid, grid, rapid) aren't mistaken for identifier columns.
-                  if (!idLikeKey && /(^id$|_id$)/i.test(key)) {
+                  if (!idLikeKey && ID_LIKE_NAME.test(key)) {
                     idLikeKey = key;
                   }
 
@@ -181,10 +201,17 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
             let selectedPrimaryKey: string[] | null = trySingleKeyFirst ? singleKeyFallback() : null;
 
+            // Opt-in: a hint that isn't unique alone (a constant tenant column) plus a lone unique
+            // id-named column. Name-gated on purpose: a unique metric must never join a hint (3.1.0).
+            if (!selectedPrimaryKey && hasRequiredHint && inferenceOptions?.extendHintWithUniqueId === true) {
+                const idKey = potentialPrimaryKeys.find(key => ID_LIKE_NAME.test(key));
+                if (idKey) selectedPrimaryKey = [...requiredPrimaryKeys, idKey];
+            }
+
             // If no unique column exists, try pseudo-unique combinations using data
             let foundUniqueCombination = false;
             const dateColumns = Object.keys(headers).filter(
-                col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true
+                col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
             );
 
             if (!selectedPrimaryKey && data && data.length > 0) {

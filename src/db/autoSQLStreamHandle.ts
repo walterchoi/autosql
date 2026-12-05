@@ -1,7 +1,8 @@
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
-import type { MetadataHeader, QueryResult, QueryStats, DataRow } from "../config/types";
+import type { MetadataHeader, QueryResult, QueryStats, DataRow, OpenStreamOptions } from "../config/types";
+import { assertKeyIntegrity } from "../helpers/keyValidation";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { writeRunAudit } from "../helpers/runAudit";
 import { tableChangesExist } from "../helpers/utilities";
@@ -59,6 +60,8 @@ export class AutoSQLStreamHandle {
     public readonly widenedColumns: string[] = [];
     /** Cursors this handle staged, for reporting. `stagingState()` reads the table for the truth. */
     private cursorsWritten = new Set<string>();
+    /** Per-`write()` key checks, from `openStream`'s options. Both off by default. */
+    private readonly keyChecks: Pick<OpenStreamOptions, 'onDuplicateKey' | 'onNullKey'>;
 
     constructor(
         handler: AutoSQLHandler,
@@ -67,7 +70,8 @@ export class AutoSQLStreamHandle {
         stagingTable: string,
         schema: string | undefined,
         primaryKey: string[] | undefined,
-        resume?: { resumable: boolean; adoptedColumns: string[] | null }
+        resume?: { resumable: boolean; adoptedColumns: string[] | null },
+        options?: OpenStreamOptions
     ) {
         this.handler = handler;
         this.db = db;
@@ -76,6 +80,7 @@ export class AutoSQLStreamHandle {
         this.schema = schema;
         this.primaryKey = primaryKey;
         this.resumable = resume?.resumable ?? false;
+        this.keyChecks = { onDuplicateKey: options?.onDuplicateKey, onNullKey: options?.onNullKey };
 
         // Pre-set so write() doesn't try to create a table that's already there.
         const adoptedColumns = resume?.adoptedColumns ?? null;
@@ -120,6 +125,9 @@ export class AutoSQLStreamHandle {
         if (this.ended) throw new Error(`autoSQLStream: write() called after end()/abort()`);
         if (chunk.length === 0) return;
         const cursor = opts?.cursor;
+        // Validated before the cursor is recorded or anything is staged, so a rejected chunk leaves
+        // the handle exactly as it was. Only the declared key is known here (inference runs at end()).
+        if (this.primaryKey?.length) assertKeyIntegrity(chunk, this.primaryKey, this.keyChecks);
         if (cursor !== undefined) {
             if (!this.resumable) {
                 throw new Error(`autoSQLStream: a cursor is only meaningful on a stream opened with a sessionKey — a per-run staging table is dropped at the end of the run, so nothing could read the cursor back.`);

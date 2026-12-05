@@ -513,7 +513,11 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         const effectivePrimaryKey = primaryKey || validatedConfig.primaryKey;
         let metaData : MetadataHeader
         if(validatedConfig.autoIndexing) {
-            metaData = predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys)
+            metaData = predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys, {
+                extendHintWithUniqueId: validatedConfig.extendHintWithUniqueId,
+                excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
+                minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
+            })
         } else {
             metaData = headers
         }

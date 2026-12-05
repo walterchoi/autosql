@@ -1,4 +1,5 @@
 import type { Client as SSHClient, ClientChannel } from "ssh2";
+import type { DuplicateKeyError, NullKeyError } from "../errors";
 
 // A caller's raw data row (or a column-name→value filter/options map of the same shape): the
 // values are genuinely arbitrary — whatever JSON-like shape the caller's data happens to have —
@@ -57,6 +58,24 @@ export type MetadataHeader = Record<string, ColumnDefinition>;
 export interface AutoSQLOptions {
   assumeSchema?: MetadataHeader;
   existingSchema?: MetadataHeader;
+  /**
+   * What to do when two rows of THIS call share a primary key. `'last_wins'` (default) is today's
+   * behaviour and does no check. `'error'` fails the call with `DuplicateKeyError` before any DDL or
+   * write, naming the key columns and row indexes (never a value). The key checked is the one the
+   * load will upsert on (the live table's key, or the hint/inferred key of a new table); a keyless
+   * load has nothing to check. Compares values as the database receives them, so `1` and `'1'` are
+   * one key, but it cannot see collation (case-insensitive MySQL) or number-format collisions it
+   * does not normalise. See docs/api.md, "Key validation".
+   */
+  onDuplicateKey?: 'last_wins' | 'error';
+  /**
+   * What to do with a null, undefined, blank, `'null'` or `'\N'` key cell. `'driver'` (default) is
+   * today's behaviour: the row goes to the database, which rejects it or merges it depending on
+   * dialect and path. `'error'` fails the call with `NullKeyError` before any DDL or write.
+   * ⚠ It cannot see a blank under a caller that hashes or encrypts the key BEFORE calling autosql
+   * (`''` has already become a constant non-null value).
+   */
+  onNullKey?: 'driver' | 'error';
 }
 
 /** Options for `openStream` (see `AutoSQLHandler.openStream`). */
@@ -68,6 +87,18 @@ export interface OpenStreamOptions {
    * See docs/streaming.md, "Resuming a stream across runs".
    */
   sessionKey?: string;
+  /**
+   * Same as {@link AutoSQLOptions.onDuplicateKey}, but checked in each `write()` call against the
+   * `primaryKey` passed to `openStream`: two rows of one `write()` chunk with the same key throw
+   * `DuplicateKeyError` before anything is staged. A stream opened WITHOUT a `primaryKey` has no key
+   * to check yet (it is inferred at `end()`), so this does nothing there. Rows re-sent across
+   * `write()` calls (a resumed page) are NOT an error and keep today's merge-to-one-row behaviour,
+   * which also means a source duplicate split across two chunks is still collapsed silently.
+   * Row indexes are positions within that `write()` chunk.
+   */
+  onDuplicateKey?: 'last_wins' | 'error';
+  /** Same as {@link AutoSQLOptions.onNullKey}, checked per `write()` chunk against the declared `primaryKey`. */
+  onNullKey?: 'driver' | 'error';
 }
 
 /** One target table's slice of an `autoSQL` preview (see `Database.preview`). */
@@ -179,6 +210,27 @@ export interface DatabaseConfig {
        * diluted by the single-column fallback picking something unrelated.
        */
       preferCompositeKeys?: boolean;
+      /**
+       * With a `primaryKey` hint whose columns are not unique on their own (e.g. a constant tenant
+       * column), also add a lone column that IS unique and named `id` / `*_id` once the composite
+       * search finds nothing, so the key is `{hint} + id` instead of the hint alone (which would merge
+       * every row of the tenant into one). Default `false`: the hint alone, today's result. Only an
+       * id-named column qualifies, so a unique metric is never dragged into the key.
+       */
+      extendHintWithUniqueId?: boolean;
+      /**
+       * Column names inference must never pick as a key (primary or composite part), e.g. a column of
+       * random-IV ciphertext, which is perfectly unique and short and so the ideal false key. An
+       * explicit `primaryKey` hint naming one still wins: this limits inference, not the caller.
+       */
+      excludeKeyCandidates?: string[];
+      /**
+       * Infer no key when the load has fewer rows than this (default `0`: always infer). Under about
+       * ten rows nearly every column looks unique, so inference picks a quantity as the key. The table
+       * is left keyless (or, with `surrogateKey`, gets the surrogate); an explicit `primaryKey` hint is
+       * still honoured, and an existing table keeps its live key.
+       */
+      minRowsForKeyInference?: number;
       /**
        * Infer `UNIQUE` constraints from the data (default `true`). Set `false` when one batch's
        * distinctness says nothing about the real key. Wins over `inferAdditionalUniques`; primary-key,
@@ -497,6 +549,12 @@ export interface QueryResult {
     /** Per-run performance metrics (phase timings + throughput). Populated on a successful `autoSQL`
      *  load; the same object is passed to `logger.stats`. See `QueryStats`. */
     stats?: QueryStats;
+    /**
+     * Set when `onDuplicateKey: 'error'` / `onNullKey: 'error'` stopped the load: the typed error, so
+     * a caller can read `keyColumns` and `rowIndexes` instead of parsing `error`. Its `code`
+     * (`AUTOSQL_DUPLICATE_KEY` / `AUTOSQL_NULL_KEY`) is also `errorCode`.
+     */
+    keyError?: DuplicateKeyError | NullKeyError;
 }
 
 /**

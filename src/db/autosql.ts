@@ -6,6 +6,8 @@ import { driverErrorCode } from "./database";
 import type { InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
 import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, overlaySchema, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
+import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
+import { DuplicateKeyError, NullKeyError } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
 import { HistoryCoordinator } from "./historyCoordinator";
@@ -800,6 +802,13 @@ export class AutoSQLHandler {
             try {
                 const tPrepare = perf();
                 insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
+                // Before history bootstrap, DDL and any write: a rejected load leaves the destination untouched.
+                if (options?.onDuplicateKey === 'error' || options?.onNullKey === 'error') {
+                    for (const input of insertInput) {
+                        const { keyColumns, normalize } = resolveLoadKey(input.metaData, input.data, this.db.getDialectConfig(), config);
+                        assertKeyIntegrity(input.data, keyColumns, options, normalize);
+                    }
+                }
                 const nestedInputs = await this.extractNestedInputs(insertInput);
                 insertInput = [...insertInput, ...nestedInputs];
                 phases.prepare = perf() - tPrepare;
@@ -883,7 +892,8 @@ export class AutoSQLHandler {
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
             await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
-            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode };
+            const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
+            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode, ...(keyError && { keyError }) };
         }
       }));
     }
@@ -1105,7 +1115,7 @@ export class AutoSQLHandler {
 
             // The handle re-establishes this schema context for its own write()/end()/abort()
             // calls, which run later in separate async invocations.
-            return new AutoSQLStreamHandle(this, this.db, table, stagingTable, schema, primaryKey);
+            return new AutoSQLStreamHandle(this, this.db, table, stagingTable, schema, primaryKey, undefined, opts);
         }
 
         const stagingTable = buildResumableStagingTableName(table, prefix, sessionKey);
@@ -1116,7 +1126,8 @@ export class AutoSQLHandler {
 
         return new AutoSQLStreamHandle(
             this, this.db, table, stagingTable, schema, primaryKey,
-            { resumable: true, adoptedColumns }
+            { resumable: true, adoptedColumns },
+            opts
         );
       });
     }
