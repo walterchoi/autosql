@@ -156,6 +156,20 @@ Two things worth knowing about them:
 autosql still owns no part of *your* pagination: it doesn't know what a cursor means, only that
 it should keep it next to the rows it arrived with and hand it back.
 
+## A re-sent page versus a source duplicate
+
+At merge, a stream keeps **one row per primary key**, the last one staged. That is what makes re-sending a page safe (above). The same rule means autosql **cannot tell a re-sent page from a duplicate that is really in your source**: both are "this key was staged twice", and both collapse silently to the last row. By default nothing is reported.
+
+| What you wrote | Default | With `onDuplicateKey: 'error'` |
+| --- | --- | --- |
+| The same page re-sent under the **same cursor** (a resumed run) | one row per key, the re-run wins | same: not an error |
+| A source duplicate **inside one `write()` chunk** | one row, the last wins, silently | `write()` rejects with `DuplicateKeyError`; nothing is staged |
+| A source duplicate **split across two `write()` calls** (two cursors, or two chunks) | one row, the last wins, silently | **same, silently.** The check looks inside one chunk only |
+
+This holds on a resumable stream, and in practice on a plain one too (the merge keeps the last row on all three dialects). A one-shot `autoSQL` is different: a source duplicate is **not** deduplicated, so MySQL keeps the last row and Postgres and SQL Server fail the statement.
+
+**If you need to know about source duplicates, check each page before you call `write()`.** `onDuplicateKey: 'error'` does this for one chunk. Anything that spans pages (a key that must be unique across the whole sync) is your pipeline's to check, because the stream cannot distinguish it from a legitimate re-send. The behaviours in the table are pinned by `tests/resent-page-vs-source-duplicate-live.test.ts` on MySQL, Postgres and SQL Server, so a change to them is a decision, not a side effect.
+
 ## Rejected rows
 
 If `rejectedRowsTable` is configured, rows that cannot be merged after all retries are written to

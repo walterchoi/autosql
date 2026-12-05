@@ -49,7 +49,7 @@ await db.autoConfigureTable(
 
 ### AutoSQL methods (exposed on `db`)
 
-- **`autoSQL(table, data, schema?, primaryKey?, options?)`** – the simplest way to handle everything: inference, schema changes, batching, inserting, history, workers, nested structures, in one call. Pass `options.assumeSchema` when you already know the schema to skip type inference (declared columns are authoritative, which also avoids inference footguns like small integers reading as boolean); undeclared columns still infer. Returns a `QueryResult` with `affectedRows`, the resolved `metaData` (cache it, pass back as `options.existingSchema` next time to skip introspection), and per-run `stats` (`QueryStats`).
+- **`autoSQL(table, data, schema?, primaryKey?, options?)`** – the simplest way to handle everything: inference, schema changes, batching, inserting, history, workers, nested structures, in one call. Pass `options.assumeSchema` when you already know the schema to skip type inference (declared columns are authoritative, which also avoids inference footguns like small integers reading as boolean); undeclared columns still infer. Returns a `QueryResult` with `affectedRows`, the resolved `metaData` (cache it, pass back as `options.existingSchema` next time to skip introspection), and per-run `stats` (`QueryStats`). `options.onDuplicateKey` and `options.onNullKey` opt into key validation; see [Key validation](#key-validation).
 - **`preview(table, data, schema?, primaryKey?, options?)`** – dry run; see [Preview / dry run](#preview--dry-run) below.
 - **`autoInsertData(inputOrTable, inputData?, inputMetaData?, inputPreviousMetaData?, inputComparedMetaData?, inputRunQuery = true, inputInsertType?)`** – executes a full insert via the dialect-aware batching engine. `inputRunQuery: true` runs the queries via `runTransactionsWithConcurrency()`; `false` returns the `QueryInput[]` without running them.
 - **`autoConfigureTable(inputOrTable, data?, currentMeta?, newMeta?, runQuery = true)`** – determines create vs. alter from a metadata comparison. `runQuery: true` applies immediately; `false` returns the queries for inspection.
@@ -64,6 +64,33 @@ await db.autoConfigureTable(
 - **`openStream(table, schema?, primaryKey?, opts?)`** *(v1.1.0+; `opts.sessionKey` for staging that survives between runs)* – opens a streaming session, returns an `AutoSQLStreamHandle`. See [Streaming & large datasets](streaming.md).
 
 Each method works with the same `Database` instance.
+
+## Key validation
+
+Two opt-in checks stop a load whose primary key is wrong **before any DDL or write**. Both default to today's behaviour (no check), on `autoSQL(…, options)` and `openStream(…, opts)` alike:
+
+| Option | Values | Fails with |
+| --- | --- | --- |
+| `onDuplicateKey` | `'last_wins'` (default, no check) / `'error'` | `DuplicateKeyError` |
+| `onNullKey` | `'driver'` (default, the database decides) / `'error'` | `NullKeyError` |
+
+```ts
+const r = await db.autoSQL('orders', rows, undefined, ['order_id'], { onDuplicateKey: 'error', onNullKey: 'error' });
+if (!r.success && r.keyError) {
+  r.errorCode;           // 'AUTOSQL_DUPLICATE_KEY' | 'AUTOSQL_NULL_KEY'
+  r.keyError.keyColumns; // ['order_id']
+  r.keyError.rowIndexes; // [3, 17] — positions in the `rows` you passed
+}
+```
+
+- **The key checked** is the one the load will upsert on: the live table's key, or the hint / inferred key of a new table. A keyless load has nothing to check. A key column no row carries (a defaulted or auto-increment key) is skipped.
+- **`autoSQL` never throws**, so the typed error arrives on the result: `errorCode` is `AUTOSQL_DUPLICATE_KEY` or `AUTOSQL_NULL_KEY`, `keyError` is the error instance, and `error` is its message. On a stream, `write()` rejects with the error itself (`instanceof DuplicateKeyError`).
+- **Never a value.** The message and the error carry the key **column names and row indexes only**, because a key can be personal data. `rowIndexes` lists every row that shares its key with another row (the first occurrence included), ascending.
+- **Null means** `null`, `undefined`, `''`, and the text `'null'` or `'\N'`, the spellings autosql already reads as NULL. A blank in a non-key column is never an error. The null check runs first, and a blank key is never counted as a duplicate.
+- **Duplicates are compared as the database receives them**: `7` and `'7'` are one key, a composite key is compared as a tuple. It cannot see a collision only the database knows about: a case-insensitive collation (MySQL's default, `A@x.com` and `a@x.com`) or two spellings of one number. Normalise those before calling.
+- **A blank under a key you hash or encrypt first is invisible.** If your pipeline turns the key into a digest before calling autosql, `''` is already a constant, non-null value by the time it arrives. Validate before you transform.
+- **On a stream** the check runs per `write()` chunk against the `primaryKey` passed to `openStream`, and row indexes are positions within that chunk. A stream opened without a `primaryKey` has no declared key to check (autosql infers one at `end()`), so the options do nothing there. It does **not** catch a duplicate split across two `write()` calls: see [a re-sent page versus a source duplicate](streaming.md#a-re-sent-page-versus-a-source-duplicate).
+- **`autoSQLChunked` and `preview` do not take these options.**
 
 ## Preview / dry run
 
