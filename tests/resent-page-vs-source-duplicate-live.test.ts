@@ -85,6 +85,14 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
             await strict.abort();
         });
 
+        test("a plain (no sessionKey) stream also collapses a source duplicate silently, last wins", async () => {
+            const h = await db.openStream(T, undefined, ["id"]);
+            await h.write([{ id: 1, v: "first" }, { id: 2, v: "b" }]);
+            await h.write([{ id: 1, v: "last" }]);
+            expect((await h.end()).success).toBe(true);
+            expect(await rows()).toEqual([[1, "last"], [2, "b"]]);
+        });
+
         test("a one-shot autoSQL with a source duplicate does NOT silently dedup: MySQL keeps the last row, Postgres and SQL Server fail the statement", async () => {
             const result = await db.autoSQL(T, [{ id: 1, v: "first" }, { id: 2, v: "b" }, { id: 1, v: "last" }], undefined, ["id"]);
 

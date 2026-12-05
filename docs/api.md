@@ -90,6 +90,7 @@ if (!r.success && r.keyError) {
 - **Duplicates are compared as the database receives them**: `7` and `'7'` are one key, a composite key is compared as a tuple. It cannot see a collision only the database knows about: a case-insensitive collation (MySQL's default, `A@x.com` and `a@x.com`) or two spellings of one number. Normalise those before calling.
 - **A blank under a key you hash or encrypt first is invisible.** If your pipeline turns the key into a digest before calling autosql, `''` is already a constant, non-null value by the time it arrives. Validate before you transform.
 - **On a stream** the check runs per `write()` chunk against the `primaryKey` passed to `openStream`, and row indexes are positions within that chunk. A stream opened without a `primaryKey` has no declared key to check (autosql infers one at `end()`), so the options do nothing there. It does **not** catch a duplicate split across two `write()` calls: see [a re-sent page versus a source duplicate](streaming.md#a-re-sent-page-versus-a-source-duplicate).
+- **`autoSplit` caveat.** When a wide load is split across tables, each part re-infers its own key (the caller's hint is not carried into the parts, as before), and the check uses that key. Do not rely on `onDuplicateKey` to enforce a hinted key on a split load.
 - **`autoSQLChunked` and `preview` do not take these options.**
 
 ## Preview / dry run

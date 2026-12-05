@@ -212,8 +212,8 @@ export interface DatabaseConfig {
       preferCompositeKeys?: boolean;
       /**
        * With a `primaryKey` hint whose columns are not unique on their own (e.g. a constant tenant
-       * column), also add a lone column that IS unique and named `id` / `*_id` once the composite
-       * search finds nothing, so the key is `{hint} + id` instead of the hint alone (which would merge
+       * column), also add a lone column that IS unique and named `id` / `*_id` (tried before the
+       * composite search), so the key is `{hint} + id` instead of the hint alone (which would merge
        * every row of the tenant into one). Default `false`: the hint alone, today's result. Only an
        * id-named column qualifies, so a unique metric is never dragged into the key.
        */
