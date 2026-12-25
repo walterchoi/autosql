@@ -8,6 +8,9 @@
 - **`inferUnique` now defaults to `false`.** autosql no longer adds a `UNIQUE` constraint to every column whose values
   happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row. The
   primary key is chosen as before, and existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
+- **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
+  a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
+  data. `preview()` reports the new column instead of a rename.
 
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was

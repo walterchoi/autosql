@@ -526,13 +526,11 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
     const addColumns: MetadataHeader = {};
     const modifyColumns: MetadataHeader = {};
     const dropColumns: string[] = [];
-    const renameColumns: { oldName: string; newName: string }[] = [];
     const nullableColumns: string[] = [];
     const noLongerUnique: string[] = [];
     const oldPrimaryKeys: string[] = [];
     const newPrimaryKeys: string[] = [];
     let primaryKeyChanges: string[] = [];
-    const renamedPrimaryKeys: { oldName: string; newName: string }[] = [];
 
     // A repeat in one column of a composite unique proves nothing about the combination.
     const inCompositeUnique = (column: string): boolean => {
@@ -544,43 +542,6 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         if (!newHeaders.hasOwnProperty(oldColumnName)) {
             dropColumns.push(oldColumnName);
         }
-    }
-
-    // Rename only on a one-to-one match of the full definition; anything ambiguous stays drop+add.
-    // Matching on type alone could attach data to the wrong column.
-    const fingerprint = (col: ColumnDefinition): string =>
-        JSON.stringify(Object.fromEntries(Object.entries(col).sort()));
-
-    const removedOldCols = dropColumns.slice();
-    const addedNewColNames = Object.keys(newHeaders).filter(col => !(col in oldHeaders));
-
-    const addedByFp = new Map<string, string[]>();
-    for (const col of addedNewColNames) {
-        const fp = fingerprint(newHeaders[col]);
-        const bucket = addedByFp.get(fp) ?? [];
-        bucket.push(col);
-        addedByFp.set(fp, bucket);
-    }
-
-    const removedByFp = new Map<string, string[]>();
-    for (const col of removedOldCols) {
-        const fp = fingerprint(oldHeaders[col]);
-        const bucket = removedByFp.get(fp) ?? [];
-        bucket.push(col);
-        removedByFp.set(fp, bucket);
-    }
-
-    for (const [fp, oldCols] of removedByFp) {
-        const newCols = addedByFp.get(fp) ?? [];
-        if (oldCols.length !== 1 || newCols.length !== 1) continue;
-        const oldColumnName = oldCols[0];
-        const newColumnName = newCols[0];
-        renameColumns.push({ oldName: oldColumnName, newName: newColumnName });
-        if (oldHeaders[oldColumnName].primary && newHeaders[newColumnName].primary) {
-            renamedPrimaryKeys.push({ oldName: oldColumnName, newName: newColumnName });
-        }
-        dropColumns.splice(dropColumns.indexOf(oldColumnName), 1);
-        Reflect.deleteProperty(newHeaders, newColumnName);
     }
 
     for (const [columnName, newColumn] of Object.entries(newHeaders)) {
@@ -684,18 +645,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         pk => !oldPrimaryKeys.includes(pk) && oldHeaders.hasOwnProperty(pk) && !newHeaders[pk].allowNull
     );
 
-    if (structuralPrimaryKeyChanges.length > 0 || renamedPrimaryKeys.length > 0) {
-    primaryKeyChanges = [...new Set([...oldPrimaryKeys, ...newPrimaryKeys])];
-
-        for (const { oldName, newName } of renamedPrimaryKeys) {
-            if (primaryKeyChanges.includes(oldName)) {
-                primaryKeyChanges.push(newName);
-            }
-        }
-
-        for (const { oldName } of renamedPrimaryKeys) {
-            primaryKeyChanges = primaryKeyChanges.filter(pk => pk !== oldName);
-        }
+    if (structuralPrimaryKeyChanges.length > 0) {
+        primaryKeyChanges = [...new Set([...oldPrimaryKeys, ...newPrimaryKeys])];
     }
 
     const updatedMetaData: MetadataHeader = {
@@ -711,11 +662,6 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         Reflect.deleteProperty(updatedMetaData, col);
     }
 
-    for (const { oldName, newName } of renameColumns) {
-        updatedMetaData[newName] = updatedMetaData[oldName];
-        Reflect.deleteProperty(updatedMetaData, oldName);
-    }
-
     // `primaryKeyChanges` are not flagged primary here: if `updatePrimaryKey: false` blocks the ALTER, the next upsert
     // would target a constraint the table lacks. See `applyPendingPrimaryKeyFlags`.
 
@@ -724,7 +670,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             addColumns,
             modifyColumns,
             dropColumns,
-            renameColumns,
+            // Never guessed: a new column that only looks like a missing one would take over its data.
+            renameColumns: [],
             nullableColumns,
             noLongerUnique,
             primaryKeyChanges,

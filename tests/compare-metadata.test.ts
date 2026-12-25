@@ -29,7 +29,7 @@ describe("compareMetaData", () => {
         expect(result.dropColumns).toEqual(["old_col"]);
     });
 
-    test("Detects renamed columns correctly", () => {
+    test("A lookalike column is added, never taken for a rename", () => {
         const oldMetaData: MetadataHeader = {
             old_name: { type: "varchar", length: 100, allowNull: true }
         };
@@ -39,11 +39,12 @@ describe("compareMetaData", () => {
         };
 
         const { changes: result } = compareMetaData(oldMetaData, newMetaData);
-        expect(result.renameColumns).toEqual([{ oldName: "old_name", newName: "new_name" }]);
+        expect(result.renameColumns).toEqual([]);
+        expect(result.dropColumns).toEqual(["old_name"]);
+        expect(Object.keys(result.addColumns)).toEqual(["new_name"]);
     });
 
-    test("Treats ambiguous renames (multiple columns with identical definitions) as drop+add", () => {
-        // With two identical definitions on each side there is no telling which is a rename of which, so both are drop+add.
+    test("Several lookalike columns are drop+add", () => {
         const oldMetaData: MetadataHeader = {
             col_a: { type: "varchar", length: 50, allowNull: false },
             col_b: { type: "varchar", length: 50, allowNull: false }
@@ -59,20 +60,6 @@ describe("compareMetaData", () => {
         expect(result.addColumns).toHaveProperty("new_y");
     });
 
-    test("Renames unambiguous column even when another column has same definition on one side only", () => {
-        // Only one dropped column matches one added column, so the rename is unambiguous even though col_b looks the same.
-        const oldMetaData: MetadataHeader = {
-            col_a: { type: "int", length: 11, allowNull: false },
-            col_b: { type: "int", length: 11, allowNull: false }
-        };
-        const newMetaData: MetadataHeader = {
-            col_b: { type: "int", length: 11, allowNull: false },
-            new_x: { type: "int", length: 11, allowNull: false }
-        };
-        const { changes: result } = compareMetaData(oldMetaData, newMetaData);
-        expect(result.renameColumns).toEqual([{ oldName: "col_a", newName: "new_x" }]);
-        expect(result.dropColumns).toEqual([]);
-    });
 
     test("Detects safe type changes (smallint → int)", () => {
         const oldMetaData: MetadataHeader = {
@@ -239,7 +226,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(result.primaryKeyChanges).toEqual([]); // `id` stays primary
         });
 
-        test("Detects renamed primary key and updates accordingly", () => {
+        test("A new key column doesn't replace the old key by itself", () => {
             const oldMetaData: MetadataHeader = {
                 id: { type: "int", length: 11, allowNull: false, primary: true }
             };
@@ -249,8 +236,8 @@ Object.values(DB_CONFIG).forEach((config) => {
             };
 
             const { changes: result } = compareMetaData(oldMetaData, newMetaData, dialectConfig);
-            expect(result.primaryKeyChanges).toEqual(["uuid"]);
-            expect(result.renameColumns).toEqual([{ oldName: "id", newName: "uuid" }]);
+            expect(result.primaryKeyChanges).toEqual([]);
+            expect(result.renameColumns).toEqual([]);
         });
 
         // A new column is forced nullable (R11) but a primary key must be NOT NULL,
@@ -330,7 +317,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(result.primaryKeyChanges).toEqual([]);
         });
 
-        test("Handles renamed primary keys", () => {
+        test("A new key column beside other columns doesn't replace the old key", () => {
             const oldMetaData: MetadataHeader = {
                 id: { type: "int", length: 11, primary: true, allowNull: false },
                 name: { type: "varchar", length: 100, allowNull: false, unique: true },
@@ -346,8 +333,8 @@ Object.values(DB_CONFIG).forEach((config) => {
             };
 
             const { changes: result } = compareMetaData(oldMetaData, newMetaData, dialectConfig);
-            expect(result.primaryKeyChanges).toEqual(["uuid"]);
-            expect(result.renameColumns).toEqual([{ oldName: "id", newName: "uuid" }]);
+            expect(result.primaryKeyChanges).toEqual([]);
+            expect(result.renameColumns).toEqual([]);
         })
 
         test("Simple text with added column and lower length", () => {
