@@ -135,6 +135,44 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         expect(r.error).toMatch(/autoSplit needs a primary key/);
         expect(await db.getTableMetaData("key_design", "wide")).toBeNull();
     });
+    test("a later load into split tables merges on the key they have", async () => {
+        await drop("wide_orders", "wide_orders__part_001", "wide_orders__part_002");
+        const s = await connect({ autoSplit: true });
+        const wide = (n: number, id: (i: number) => DataRow, v: string) => rows(n, i => ({ ...id(i), ...Object.fromEntries(Array.from({ length: 120 }, (_, c) => [`c${c}`, `${v}${i % 2}`])) }));
+        ok(await s.autoSQL("wide_orders", wide(6, i => ({ order_id: i, region_code: "eu" }), "a")));
+        const parts = ["wide_orders__part_001", "wide_orders__part_002"];
+        for (const part of parts) expect(await key(part)).toBe("order_id+region_code");
+        // Alone, order_id would be the guess here, and would overwrite the first load.
+        ok(await s.autoSQL("wide_orders", wide(6, i => ({ order_id: i, region_code: `r${i % 2}` }), "b")));
+        for (const part of parts) expect((await stored(part)).length).toBe(12);
+        // Here nothing would be guessed.
+        ok(await s.autoSQL("wide_orders", wide(6, i => ({ order_id: i % 3, region_code: `r${i}` }), "c")));
+        for (const part of parts) { expect(await key(part)).toBe("order_id+region_code"); expect((await stored(part)).length).toBeGreaterThan(12); }
+    });
+    test("a parent's composite key isn't taken for the key of its nested rows", async () => {
+        await drop("sales", "sales_items");
+        const n = await connect({ addNested: true, nestedTables: ["sales_items"] });
+        const load = (id: (i: number) => number, from: number) => rows(20, i => ({ account_id: i % 2, sale_id: id(i), items: [{ sku: `k${(i + from) % 4}`, qty: 1 }] }));
+        const restarting = (i: number) => Math.floor(i / 2);
+        ok(await n.autoSQL("sales", load(restarting, 0)));
+        ok(await n.autoSQL("sales", load(restarting, 1)));
+        expect((await stored("sales_items")).length).toBe(40);
+
+        // Known gap, as before 4.0: with one item per sale in the first load, a sale id that is unique alone is taken for the key.
+        await drop("sales", "sales_items");
+        ok(await n.autoSQL("sales", load(i => i, 0)));
+        ok(await n.autoSQL("sales", load(i => i, 1)));
+        expect((await stored("sales_items")).length).toBe(20);
+    });
+    test("adding the key after a correction was stored twice fails and changes nothing", async () => {
+        await drop("daily_ads4");
+        ok(await db.autoSQL("daily_ads4", ads(0)));
+        ok(await db.autoSQL("daily_ads4", ads(100)));
+        const keyed = await connect({ updatePrimaryKey: true });
+        expect((await keyed.autoSQL("daily_ads4", ads(200), undefined, ["date", "campaign"])).success).toBe(false);
+        expect((await stored("daily_ads4")).length).toBe(56);
+        expect(await key("daily_ads4")).toBe("");
+    });
     test("nested rows without a parent key are reported", async () => {
         await drop("baskets", "baskets_items");
         const n = await connect({ addNested: true, nestedTables: ["baskets_items"] });

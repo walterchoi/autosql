@@ -21,6 +21,7 @@ describe("the key of a new table", () => {
         ["another account isn't the owner in accounts", "accounts", rows(20, i => ({ account_id: i, parent_account_id: i % 2 ? 1 : null })), "account_id"],
         ["a strong id that repeats leaves no key", "orders", rows(20, i => ({ order_id: i % 10, sku: `s${i}` })), ""],
         ["a weak id is no key", "orders", rows(20, i => ({ customer_id: i, total: i % 3 })), ""],
+        ["a code that every row shares stays, whatever it means", "customers", rows(20, i => ({ id: i, country_code: "AU" })), "country_code+id"],
         ["a uuid too long for the index leaves no key", "events", rows(20, i => ({ uuid: `${"x".repeat(300)}${i}` })), ""],
     ])("%s", async (_name, table, data, expected) => {
         expect((await pick(table, data)).key).toBe(expected);
@@ -36,7 +37,7 @@ describe("the key of a new table", () => {
 
     const orders = rows(20, i => ({ customer_id: i, total: i % 3 }));
     test("no key is reported with a suggestion, unless rows are meant to be added", async () => {
-        expect((await pick("orders", orders)).warnings.join()).toMatch(/'orders' has no primary key.*If customer_id identifies a row, pass primaryKey: \["customer_id"\], with updatePrimaryKey: true/);
+        expect((await pick("orders", orders)).warnings.join()).toMatch(/'orders' has no primary key.*If customer_id identifies a row, pass primaryKey: \["customer_id"\]\. .*updatePrimaryKey: true/);
         expect((await pick("orders", orders, { insertType: "INSERT" })).warnings).toEqual([]);
         expect((await pick("orders", orders, { surrogateKey: true })).warnings).toEqual([]);
         expect((await pick("orders", orders, { autoIndexing: false })).warnings).toEqual([]);
@@ -44,6 +45,8 @@ describe("the key of a new table", () => {
     test("the inference options still count", async () => {
         const data = rows(20, i => ({ id: i, uuid: `u${i}` }));
         expect((await pick("orders", data, { excludeKeyCandidates: ["id"] })).key).toBe("uuid");
+        const shared = rows(20, i => ({ id: i, account_id: 1, plan_code: "x" }));
+        expect((await pick("orders", shared, { excludeKeyCandidates: ["account_id", "plan_code"] })).key).toBe("id");
         expect((await pick("orders", data, { minRowsForKeyInference: 21 })).key).toBe("");
         expect((await pick("orders", data, { autoIndexing: false })).key).toBe("");
         const stock = rows(50, i => ({ sku: `S${i % 10}`, warehouse: `W${Math.floor(i / 10)}` }));

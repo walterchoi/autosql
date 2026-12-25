@@ -55,7 +55,7 @@ function warnKeyless(suggested: string[], config: DatabaseConfig, table?: string
     const advice = suggested.length > 0
         ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}`
         : "If you know which columns identify a row, pass them as primaryKey";
-    config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row is stored beside the old one. ${advice}, with updatePrimaryKey: true once the table exists.`);
+    config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row is stored beside the old one. ${advice}. If the table already exists, remove its repeated rows first and set updatePrimaryKey: true.`);
 }
 
 const looksDecimal = (data: DataRow[], column: string) =>

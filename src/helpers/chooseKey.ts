@@ -13,7 +13,7 @@ export function chooseKey(header: MetadataHeader, data: DataRow[], config: Datab
     const minRows = config.minRowsForKeyInference ?? DEFAULTS.minRowsForKeyInference;
     if (config.autoIndexing === false || data.length === 0 || data.length < minRows) return [];
 
-    const columns = Object.keys(header).filter(column => !header[column].calculated && !header[column].autoIncrement).sort();
+    const columns = Object.keys(header).filter(column => !header[column].calculated && !header[column].autoIncrement && !config.excludeKeyCandidates?.includes(column)).sort();
     const strong = columns.filter(column => strongKeyRank(column, table) > 0)
         .sort((a, b) => strongKeyRank(a, table) - strongKeyRank(b, table));
     const constant = (column: string) => data.every(row => row[column] === data[0][column]);
@@ -30,7 +30,7 @@ export function chooseKey(header: MetadataHeader, data: DataRow[], config: Datab
 
 function fitsKey(column: string, header: MetadataHeader, config: DatabaseConfig): boolean {
     const { type, length, decimal, allowNull } = header[column];
-    if (allowNull || (config.excludeKeyCandidates ?? []).includes(column)) return false;
+    if (allowNull) return false;
     if (type === "varchar") return (length ?? 0) < (config.maxKeyLength ?? DEFAULTS.maxKeyLength);
     return GROUPINGS.intGroup.includes(type ?? "") && type !== "decimal" && !decimal;
 }

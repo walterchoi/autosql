@@ -445,7 +445,7 @@ export function hasFraction(value: unknown): boolean {
     return value instanceof Date ? value.getTime() % 1000 !== 0 : typeof value === "string" && /:\d{2}\.\d*[1-9]/.test(value);
 }
 
-export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string) : Promise<MetadataHeader> {
+export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string, isParentKey = false) : Promise<MetadataHeader> {
     try {
         let validatedConfig: DatabaseConfig;
         let dbInstance: Database | undefined;
@@ -486,6 +486,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
                 excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
                 minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
                 table,
+                isParentKey,
             })
         } else {
             metaData = headers

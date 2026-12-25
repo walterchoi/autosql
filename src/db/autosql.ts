@@ -19,7 +19,7 @@ import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { fitToTable } from "../helpers/fitToTable";
-import { keysOf } from "../helpers/chooseKey";
+import { keysOf, withKey } from "../helpers/chooseKey";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -380,15 +380,18 @@ export class AutoSQLHandler {
             } else {
                 parsedSplitMetadata = { [table]: rawSplitMetadata as MetadataHeader };
             }
-            const newGroupedByTable = organizeSplitTable(table, metaData, parsedSplitMetadata, this.db.getDialectConfig())
+            // The unsplit table doesn't exist, so the key in metaData was guessed again and may not be the one the parts have.
+            const liveKey = Object.values(parsedSplitMetadata).map(keysOf).find(found => found.length > 0);
+            const keys = liveKey ?? keysOf(metaData);
+            if (keys.length === 0) throw new Error(`'${table}' is too wide for one table, and autoSplit needs a primary key to join its parts again. No column surely identifies a row, so pass primaryKey.`);
+            const newGroupedByTable = organizeSplitTable(table, withKey(metaData, keys), parsedSplitMetadata, this.db.getDialectConfig())
             const newGroupedData = organizeSplitData(data, newGroupedByTable)
-            const keys = keysOf(metaData);
             const transformedData = await Promise.all(
                 Object.keys(newGroupedByTable).map(async (tableName) => {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table);
+                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -463,7 +466,7 @@ export class AutoSQLHandler {
         return insertStatements;
     }
 
-    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions) {
+    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions, isParentKey = false) {
         // N1: `existingSchema` must carry the managed columns, or the timestamp step below re-adds them.
         const currentMetaData = options?.existingSchema
             ?? (await this.fetchTableMetadata(table)).currentMetaData;
@@ -481,7 +484,7 @@ export class AutoSQLHandler {
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table, isParentKey), currentMetaData, this.db.getConfig());
             newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
         const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
@@ -527,7 +530,6 @@ export class AutoSQLHandler {
             const exceedsColumnLimit = columnCount >= MAX_COLUMN_COUNT;
     
             if (exceedsLimit || exceedsColumnLimit) {
-                if (keysOf(mergedMetaData).length === 0) throw new Error(`'${table}' is too wide for one table, and autoSplit needs a primary key to join its parts again. No column surely identifies a row, so pass primaryKey.`);
                 return this.splitTableData(table, data, mergedMetaData);
             }
         }
@@ -755,7 +757,7 @@ export class AutoSQLHandler {
       
         for (const [nestedTable, nestedRows] of Object.entries(nestedMap)) {
             if (primaryMap[nestedTable].length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
-            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, primaryMap[nestedTable]);
+            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, primaryMap[nestedTable], undefined, true);
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {
                 comparedMetaData = compareMetaData(currentMetaData || null, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);

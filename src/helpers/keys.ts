@@ -131,6 +131,8 @@ export interface KeyInferenceOptions {
     minRowsForKeyInference?: number;
     /** Tells an id of the table's own rows from an id that points elsewhere. */
     table?: string;
+    /** The hint is a nested row's link to its parent, which can have more rows later. */
+    isParentKey?: boolean;
 }
 
 export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
@@ -235,7 +237,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
             const isUnique = createUniquenessChecker(data ?? []);
             // A caller's key that already works needs nothing added: an extra column would turn corrections into new rows.
-            if (!selectedPrimaryKey && hasRequiredHint && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
+            if (!selectedPrimaryKey && hasRequiredHint && !inferenceOptions?.isParentKey && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
                 selectedPrimaryKey = [...requiredPrimaryKeys];
             }
             if (!selectedPrimaryKey && data && data.length > 0) {
