@@ -70,7 +70,6 @@ export const SQL_SERVER_CONFIG: DialectConfig = {
   sqlize: [
     // datetime2/datetimeoffset take 'YYYY-MM-DD HH:MM:SS[.fff]', so drop the ISO 'T' and trailing 'Z'.
     { regex: "T", replace: " ", type: ["date", "datetime", "datetimetz"] },
-    { regex: "\\.\\d{4,}Z$", replace: "", type: ["date", "datetime"] },
     { regex: "Z$", replace: "", type: ["date", "datetime", "datetimetz"] },
   ],
   maxIndexCount: 250,

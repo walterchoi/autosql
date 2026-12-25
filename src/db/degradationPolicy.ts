@@ -1,7 +1,7 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, QueryResult, MetadataHeader, DataRow } from "../config/types";
-import { getInsertValues, tableChangesExist, throwIfFailedResults, sqlize } from "../helpers/utilities";
+import { getInsertValues, tableChangesExist, throwIfFailedResults, createRowBinder } from "../helpers/utilities";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { headerForRow } from "../helpers/absentFields";
 import { buildMergeGroup } from "../helpers/mergeGroup";
@@ -169,11 +169,12 @@ export class DegradationPolicy {
         }
         this.db.warn(`autoSQL: staged merge for '${input.table}' failed; retrying per-row atomically (before-image + merge in one transaction), diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
 
+        const bindKey = createRowBinder(Object.fromEntries(pkCols.map(pk => [pk, header[pk]])), dialectConfig, config, true);
         let inserted = 0;
         const rejected: DataRow[] = [];
         for (const row of input.data) {
-            const pkFilter: DataRow = {};
-            for (const pk of pkCols) pkFilter[pk] = sqlize(row[pk], header[pk].type, dialectConfig, config);
+            const keyValues = bindKey(row);
+            const pkFilter: DataRow = Object.fromEntries(pkCols.map((pk, i) => [pk, keyValues[i]]));
             const result = await this.db.runTransaction(buildMergeGroup(this.db, input, historyInput, pkFilter));
             this.throwIfCommitUnknown([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted

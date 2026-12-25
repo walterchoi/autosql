@@ -29,7 +29,7 @@ export const MySQLTableQueryBuilder = {
             }
     
             assertSafeTypeToken(columnType);
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
 
             // tinyint(1) is MySQL's boolean convention, so a width here would read back as boolean and re-type the column.
             if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -113,7 +113,7 @@ export const MySQLTableQueryBuilder = {
             }
             assertSafeTypeToken(columnType);
             // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
             } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -138,7 +138,7 @@ export const MySQLTableQueryBuilder = {
             }
             assertSafeTypeToken(columnType);
             // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
             } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -227,6 +227,7 @@ export const MySQLTableQueryBuilder = {
     c.DATA_TYPE,
     c.COLUMN_TYPE,
     c.EXTRA,
+    c.DATETIME_PRECISION AS FRACTION_DIGITS,
     CASE 
         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NOT NULL THEN CONCAT(c.NUMERIC_PRECISION,',',c.NUMERIC_SCALE)
         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NULL THEN c.NUMERIC_PRECISION

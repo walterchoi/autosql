@@ -22,6 +22,13 @@
   `excludeBlankColumns: true` for the old behaviour; `excludeBlankColumns` was documented before but did nothing.
 - **A required column becomes nullable when a load leaves it out or sends null.** The load used to fail. The column keeps
   its exact type, default and indexes. Primary keys and `safeMode` are unaffected.
+- **Dates such as `03/04/2026` are no longer guessed.** Postgres and SQL Server read them as 4 March without a warning, and
+  MySQL failed. autosql now works out the order from the rest of the load (`26/03/2026` means day first). If nothing
+  settles it, a new column stays text and an existing date column fails. The new `dateOrder` option sets it.
+- **SQL Server: a new table's integer key is `BIGINT`, and a text key has room to grow**, because SQL Server can't widen a
+  key later. Its driver returns `BIGINT` values as text (`'1'`). An existing key that is too small now fails with the steps
+  to widen it.
+- **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.
@@ -53,6 +60,16 @@
   `inferUnique: false`. It also never worked on Postgres or on SQL Server constraints. Now only repeated values in a
   single-column constraint cause a drop, and it works on all three. Loads into a table with a unique column no longer log
   a false duplicate warning or a false `schemaHistory` entry.
+- **Streams ignored time-zone offsets on Postgres and SQL Server.** `10:00+05:00` was stored as 10:00 UTC instead of 05:00.
+  **Zoned times with an offset other than `Z` that were streamed before need reloading.** Streams also read
+  European-format numbers (`1.234`) and `sourceTimeZone` differently from `autoSQL`. They now match.
+- **Fractional seconds were lost** when a time without a zone had three or more digits, and always on MySQL. New MySQL
+  columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
+  fraction, where `10:00:00.75` used to be rounded up to the next second.
+- **JavaScript `Date` values failed to load.**
+- **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
+- **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
+- **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
 - **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because
   the required `dwh_created_at` was left out.
 - **History no longer records a change to a column that the load didn't send.**

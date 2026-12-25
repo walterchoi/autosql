@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
-import type { QueryInput, QueryWithParams, DatabaseConfig, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
+import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
 import { normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
@@ -51,6 +51,8 @@ export abstract class Database {
     // Per operation, so one load's detected separators don't leak into another's.
     private separatorContext = new AsyncLocalStorage<{ thousands: string; decimal: string }>();
 
+    private dateOrderContext = new AsyncLocalStorage<Record<string, DateOrder | null>>();
+
     constructor(config: DatabaseConfig) {
         this.config = validateConfig(config);
     }
@@ -58,9 +60,11 @@ export abstract class Database {
     public getConfig() {
         const ctxSchema = this.schemaContext.getStore();
         const ctxSep = this.separatorContext.getStore();
-        if (ctxSchema === undefined && ctxSep === undefined) return this.config;
+        const columnDateOrders = this.dateOrderContext.getStore();
+        if (ctxSchema === undefined && ctxSep === undefined && columnDateOrders === undefined) return this.config;
         const cfg = { ...this.config };
         if (ctxSchema !== undefined) cfg.schema = ctxSchema;
+        if (columnDateOrders !== undefined) cfg.columnDateOrders = columnDateOrders;
         if (ctxSep !== undefined) {
             cfg.thousandsSeparator = ctxSep.thousands;
             cfg.decimalSeparator = ctxSep.decimal;
@@ -71,6 +75,10 @@ export abstract class Database {
     public runWithSchema<T>(schema: string | undefined, fn: () => T): T {
         if (!schema) return fn();
         return this.schemaContext.run(schema, fn);
+    }
+
+    public runWithDateOrders<T>(orders: Record<string, DateOrder | null>, fn: () => T): T {
+        return this.dateOrderContext.run(orders, fn);
     }
 
     public runWithSeparators<T>(separators: { thousands: string; decimal: string } | undefined, fn: () => T): T {

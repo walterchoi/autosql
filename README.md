@@ -58,11 +58,9 @@ const data = [
 const db = Database.create(config);
 await db.establishConnection();
 
-// Option 1: Direct insert if schema already exists or is managed externally
-await db.autoInsertData({ table: 'target_table', data });
-
-// Option 2: Fully automated schema + insert workflow
-await db.autoSQL('target_table', data);
+// Creates or alters the table to fit, then loads the rows
+const result = await db.autoSQL('target_table', data);
+if (!result.success) console.error(result.error); // autoSQL reports a failure here instead of throwing
 
 await db.closeConnection();
 ```

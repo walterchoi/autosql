@@ -24,6 +24,8 @@ export interface ColumnDefinition {
   /** DDL expression from the catalog. Kept out of `default`, which is bound as a row value and would store its text (A3). */
   ddlDefault?: string | null;
   decimal?: number;
+  /** Fractional second digits, when the column has fewer or more than the dialect's default (MySQL 0, others all). */
+  fractionDigits?: number;
   calculated?: boolean;
   updatedCalculated?: boolean;
   calculatedDefault?: string | number | bigint | boolean | null;
@@ -80,6 +82,7 @@ export interface AutoSQLPreview {
   rowCount: number;
 }
 
+export type DateOrder = "DMY" | "MDY";
 export type supportedDialects = "mysql" | "pgsql" | "sqlserver";
 
 export interface AlterTableChanges {
@@ -178,6 +181,10 @@ export interface DatabaseConfig {
       nestedTables?: string[];
       /** Default false: null clears the stored value. True leaves out a column that is null in every row of the load. */
       excludeBlankColumns?: boolean;
+      /** For dates such as 03/04/2026. Unset, the order is worked out from the load, and text is kept if nothing settles it. */
+      dateOrder?: DateOrder;
+      /** Internal: the order worked out for each column of the current load. Null means nothing settled it. */
+      columnDateOrders?: Record<string, DateOrder | null>;
       /** Default `'keep'`: a field missing from a row keeps the stored value when the row updates. `'null'` clears it. */
       absentFields?: "keep" | "null";
 

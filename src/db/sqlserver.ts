@@ -410,6 +410,10 @@ export class SqlServerDatabase extends Database {
             queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
 
+        const lockedKeys = Object.keys(alterTableChanges.modifyColumns).filter(column => alterTableChanges.modifyColumns[column].primary);
+        if (lockedKeys.length > 0 && !isStagingTable && !(alterPrimaryKey && alterTableChanges.primaryKeyChanges.length > 0)) {
+            throw new Error(SqlServerTableQueryBuilder.explainLockedKey(table, lockedKeys.map(column => ({ column, definition: alterTableChanges.modifyColumns[column] })), this.getConfig().schema));
+        }
         const alterQueries = SqlServerTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);
 

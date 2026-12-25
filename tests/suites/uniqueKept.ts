@@ -31,6 +31,8 @@ export const uniqueKeptSuite = (config: DatabaseConfig) => describe(`unique cons
         await run(`CREATE UNIQUE INDEX uq_tag ON ${ref} (tag)`);
         await run(`INSERT INTO ${ref} (id, a, b, code, tag) VALUES (1, 1, 1, 'c1', 't1')`);
     });
+    // All but the first, which the suite keeps: Postgres runs out of connections when every suite holds its own.
+    afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => {
         await admin.runQuery(admin.getDropTableQuery(TABLE));
         await Promise.all(opened.map(d => d.closeConnection()));

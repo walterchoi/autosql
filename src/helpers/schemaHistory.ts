@@ -16,7 +16,9 @@ function stableStringify(val: unknown): string {
 }
 
 export function computeChecksum(schema: MetadataHeader): string {
-    return crypto.createHash('sha256').update(stableStringify(schema)).digest('hex');
+    // Left out because checksums recorded by 3.x don't have it.
+    const comparable = Object.fromEntries(Object.entries(schema).map(([column, definition]) => [column, { ...definition, fractionDigits: undefined }]));
+    return crypto.createHash('sha256').update(stableStringify(comparable)).digest('hex');
 }
 
 function getAppliedBy(): string {

@@ -46,6 +46,8 @@ export const mergeRulesSuite = (config: DatabaseConfig) => describe(`merge rules
     ];
 
     beforeAll(async () => { admin = await open(); await admin.createSchema("test_schema"); });
+    // All but the first, which the suite keeps: Postgres runs out of connections when every suite holds its own.
+    afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => {
         for (const t of [TABLE, REJECTS, HISTORY]) await admin.runQuery(admin.getDropTableQuery(t));
         await Promise.all(opened.map(d => d.closeConnection()));

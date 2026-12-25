@@ -3,8 +3,8 @@ import type { PostgresDatabase } from "./pgsql";
 import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
-import type { InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, overlaySchema, fillColumnDefaults, keepBlankColumns, restrictInferredUniques } from "../helpers/metadata";
+import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
+import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
 import { DuplicateKeyError, NullKeyError } from "../errors";
@@ -17,6 +17,8 @@ import { RowStoreLoadStrategy } from "./loadStrategy";
 import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
+import { resolveDateOrders } from "../helpers/dateOrder";
+import { fitToTable } from "../helpers/fitToTable";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -87,7 +89,8 @@ export class AutoSQLHandler {
     /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
     async preview(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<AutoSQLPreview> {
         const separators = this.resolveSeparatorConsensus(data);
-        return this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
+        const dateOrders = resolveDateOrders(data, this.db.getConfig());
+        return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
             const insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
             const config = this.db.getConfig();
             const numberFormat = (config.thousandsSeparator !== undefined && config.decimalSeparator !== undefined)
@@ -120,7 +123,7 @@ export class AutoSQLHandler {
                 });
             }
             return { tables, numberFormat, rowCount: Array.isArray(data) ? data.length : 0 };
-        }));
+        })));
     }
 
     // Same gates as warnBlockedSchemaChanges, so a preview flags what a load would refuse.
@@ -245,7 +248,7 @@ export class AutoSQLHandler {
 
                 // The surrogate key must match the existing table, which is only known at this point.
                 updatedMetadata = applySurrogateKey(updatedMetadata, currentMetaData, this.db.getConfig());
-                if (inferredHere) updatedMetadata = restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig());
+                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig());
 
                 if (currentMetaData) {
                     const { changes, updatedMetaData: mergedMetadata } = compareMetaData(
@@ -382,13 +385,14 @@ export class AutoSQLHandler {
             const transformedData = await Promise.all(
                 Object.keys(newGroupedByTable).map(async (tableName) => {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
-                    const newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), newGroupedData[tableName] || []), parsedSplitMetadata[tableName], this.db.getConfig());
+                    const rows = newGroupedData[tableName] || [];
+                    const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
+                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
                         table: tableName,
-                        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same missing entry as above
-                        data: newGroupedData[tableName] || [],
+                        data: rows,
                         metaData: newMetaData,
                         previousMetaData: parsedSplitMetadata[tableName],
                         mergedMetaData: mergedMetaData
@@ -472,13 +476,13 @@ export class AutoSQLHandler {
                 newMetaData = provided;
             } else {
                 const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
-                newMetaData = overlaySchema(inferred, provided);
+                newMetaData = { ...fitToTable(inferred, data, currentMetaData, this.db.getConfig(), primaryKey), ...provided };
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
             newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
+            newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey);
         }
-        newMetaData = keepBlankColumns(newMetaData, data, currentMetaData, this.db.getConfig());
         // Sticky to the existing table, so re-ingestion stays idempotent.
         newMetaData = applySurrogateKey(newMetaData, currentMetaData, this.db.getConfig());
         this.db.updateTableMetadata(table, newMetaData, "metaData");
@@ -765,7 +769,8 @@ export class AutoSQLHandler {
     async autoSQL(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
       // Resolved once, before inference, so staging, inserts and workers all parse numbers the same way.
       const separators = this.resolveSeparatorConsensus(data);
-      return this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
+      const dateOrders = Array.isArray(data) ? resolveDateOrders(data, this.db.getConfig()) : {};
+      return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
         const start = new Date();
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
@@ -873,7 +878,7 @@ export class AutoSQLHandler {
             const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
             return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode, ...(keyError && { keyError }) };
         }
-      }));
+      })));
     }
 
     /** Later chunks only change the table when a value doesn't fit or a column is new.
@@ -905,7 +910,9 @@ export class AutoSQLHandler {
             }
         };
 
-        return this.db.runWithSeparators(separators, async () => {
+        // Filled in chunk by chunk: once a column's order is settled, later chunks follow it.
+        const dateOrders: Record<string, DateOrder | null> = {};
+        return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, async () => {
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
         const lockTimeout = config.schemaLockTimeout ?? DEFAULTS.schemaLockTimeout;
@@ -921,6 +928,7 @@ export class AutoSQLHandler {
             for await (const chunk of remaining) {
                 if (chunk.length === 0) continue;
                 totalRows += chunk.length;
+                Object.assign(dateOrders, resolveDateOrders(chunk, config, dateOrders));
 
                 let chunkInsertInput: InsertInput[];
 
@@ -944,7 +952,7 @@ export class AutoSQLHandler {
                     const lockedMeta = lockedInsertInput[0].metaData;
                     const tableMeta = { ...lockedInsertInput[0].comparedMetaData?.untouched, ...lockedMeta };
                     const tPrepare = perf();
-                    const inferred = keepBlankColumns(await getMetaData(config, chunk, primaryKey), chunk, tableMeta, config);
+                    const inferred = fitToTable(await getMetaData(config, chunk, primaryKey), chunk, tableMeta, config, primaryKey);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
                     const { changes, untouched } = compareMetaData(tableMeta, inferred, this.db.getDialectConfig(), config.logger);
@@ -1028,7 +1036,7 @@ export class AutoSQLHandler {
                 errorCode
             };
         }
-        });
+        }));
       });
     }
 

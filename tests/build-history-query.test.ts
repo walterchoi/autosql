@@ -11,7 +11,7 @@ const buildHistoryQuery: (...args: Parameters<typeof buildHistoryQueryRaw>) => Q
 const hooks: HistoryHooks = {
     quote: (n) => `[${n}]`,
     colDiff: (a, b) => `DIFF(${a},${b})`,
-    now: "NOW()",
+    now: () => "NOW()",
     placeholder: (n) => `$${n}`,
 };
 

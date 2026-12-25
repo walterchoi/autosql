@@ -215,6 +215,7 @@ export const PostgresTableQueryBuilder = {
                         WHEN l.prec IS NOT NULL THEN l.prec::varchar
                         ELSE l.chars::varchar
                     END AS LENGTH,
+                    CASE WHEN y.typid IN ('timestamp'::regtype, 'timestamptz'::regtype) AND y.typmod >= 0 THEN y.typmod END AS FRACTION_DIGITS,
                     CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS IS_NULLABLE,
                     CASE
                         WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisprimary) THEN 'PRIMARY'

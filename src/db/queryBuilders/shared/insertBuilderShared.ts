@@ -75,7 +75,7 @@ export interface HistoryHooks {
     quote: (name: string) => string;
     // Must be NULL-safe: a change to or from NULL counts as a difference.
     colDiff: (t1Col: string, t2Col: string) => string;
-    now: string;
+    now: (fractionDigits?: number) => string;
     placeholder: (n: number) => string; // 1-based; only used with pkFilter
 }
 
@@ -106,7 +106,7 @@ export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: strin
     }
 
     const query = `INSERT INTO ${schemaPrefix}${q(historyTable)} (${valuesCols}, ${q("dwh_as_at")})
-SELECT ${selectCols}, ${hooks.now}
+SELECT ${selectCols}, ${hooks.now("dwh_as_at" in header ? header["dwh_as_at"].fractionDigits : undefined)}
 FROM ${schemaPrefix}${q(table)} ${t1}
 INNER JOIN ${schemaPrefix}${q(tempTable)} ${t2}
   ON ${joinCondition}

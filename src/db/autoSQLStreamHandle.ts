@@ -3,8 +3,10 @@ import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
 import type { MetadataHeader, QueryResult, QueryStats, DataRow, OpenStreamOptions } from "../config/types";
 import { assertKeyIntegrity } from "../helpers/keyValidation";
-import { getMetaData, compareMetaData, keepBlankColumns, restrictInferredUniques } from "../helpers/metadata";
+import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
+import { resolveDateOrders } from "../helpers/dateOrder";
+import { fitToTable } from "../helpers/fitToTable";
 import { keepManagedColumns } from "../helpers/timestamps";
 import { writeRunAudit } from "../helpers/runAudit";
 import { appliedChanges } from "../helpers/utilities";
@@ -18,6 +20,7 @@ import {
     buildAddStreamStagingColumnsQuery,
     buildStagingStateQuery,
     isStagingMetaColumn,
+    needsConversion,
     STAGING_COLUMN_PREFIX,
     STAGING_SEQ_COLUMN,
     STAGING_NULLS_COLUMN,
@@ -221,13 +224,16 @@ export class AutoSQLStreamHandle {
 
             // The per-row fallback needs these too: the bulk merge casts in the DB, where "1,234" fails and lands per row.
             const separators = this.handler['resolveSeparatorConsensus'](stagingRows);
-            const flushConfig = separators
-                ? { ...config, thousandsSeparator: separators.thousands, decimalSeparator: separators.decimal }
-                : config;
+            const dateOrders = resolveDateOrders(stagingRows, config);
+            const flushConfig = {
+                ...config, columnDateOrders: dateOrders,
+                ...(separators && { thousandsSeparator: separators.thousands, decimalSeparator: separators.decimal })
+            };
+            const converted = <T>(fn: () => T) => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, fn));
 
             const tPrepare = perf();
             const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
-            const inferredMeta = keepBlankColumns(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config), stagingRows, currentMetaData, config);
+            const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey);
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             keepManagedColumns(updatedMetaData, currentMetaData);
             phases.prepare = perf() - tPrepare;
@@ -275,9 +281,9 @@ export class AutoSQLStreamHandle {
             // Any resumable stream, not just cursored ones: a resume can re-send staged rows.
             const { absentColumns, repeatedKeys } = prepareAbsentFields(sent, updatedMetaData, insertType, config);
             const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns });
-            // The SQL merge takes each row whole, so when a key repeats with gaps the rows are combined here and sent again.
-            const mergeResult = repeatedKeys
-                ? await this.db.runWithSeparators(separators, () => this.sendCombined(sent, updatedMetaData, insertType))
+            // The SQL merge takes each row whole, so a key that repeats with gaps is combined here and sent again.
+            const mergeResult = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig)
+                ? await converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType))
                 : await this.db.runTransaction([mergeQ]);
 
             let affectedRows = mergeResult.affectedRows ?? 0;
@@ -285,7 +291,7 @@ export class AutoSQLStreamHandle {
             if (!mergeResult.success) {
                 this.handler['degradation'].throwIfCommitUnknown([{ ...mergeResult, table: this.table }]);
                 // The separators let sqlize normalise values that the DB cast rejected.
-                affectedRows = await this.db.runWithSeparators(separators, () =>
+                affectedRows = await converted(() =>
                     this._perRowMerge(stagingRows, updatedMetaData, insertType, maxRetries));
             }
             phases.load = perf() - tLoad;
@@ -333,9 +339,9 @@ export class AutoSQLStreamHandle {
       });
     }
 
-    private async sendCombined(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {
+    private async sendRows(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {
         const keys = Object.keys(metaData).filter(column => metaData[column].primary);
-        const queries = await this.handler.autoInsertData({ table: this.table, data: mergeRepeatedKeys(rows, keys), metaData, previousMetaData: null, runQuery: false, insertType });
+        const queries = await this.handler.autoInsertData({ table: this.table, data: keys.length > 0 && insertType === 'UPDATE' ? mergeRepeatedKeys(rows, keys) : rows, metaData, previousMetaData: null, runQuery: false, insertType });
         return Array.isArray(queries) ? this.db.runTransaction(queries) : queries;
     }
 

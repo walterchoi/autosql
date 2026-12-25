@@ -55,6 +55,8 @@ export const commitUnknownSuite = (config: DatabaseConfig) => describe(`a lost C
         admin = await open();
         await admin.createSchema("test_schema");
     });
+    // All but the first, which the suite keeps: Postgres runs out of connections when every suite holds its own.
+    afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => {
         const left = await admin.runQuery("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'test_schema' AND table_name LIKE '%commit_unknown%'");
         await reset(...(left.results ?? []).map((r: DataRow) => String(r.name)));

@@ -6,6 +6,7 @@ import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
+import { keepUnsettledDatesAsText } from './dateOrder';
 import { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
@@ -190,6 +191,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     const trackColumns = (rowColumns: string[]) => {
         for (const column of rowColumns) {
             if (allColumns.has(column)) continue;
+            if (column === "__proto__") throw new Error('A field named "__proto__" can\'t be stored. Rename it before loading.');
             allColumns.add(column);
             const meta: ColumnDefinition = {
                 type: null, length: 0, allowNull: false, unique: false, index: false,
@@ -440,6 +442,10 @@ export function getDataHeaders(data: DataRow[], databaseConfig: DatabaseConfig):
     }
 }
 
+export function hasFraction(value: unknown): boolean {
+    return value instanceof Date ? value.getTime() % 1000 !== 0 : typeof value === "string" && /:\d{2}\.\d*[1-9]/.test(value);
+}
+
 export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[]) : Promise<MetadataHeader> {
     try {
         let validatedConfig: DatabaseConfig;
@@ -466,6 +472,13 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         }
         
         const headers = await getDataHeaders(data, validatedConfig)
+        keepUnsettledDatesAsText(headers, validatedConfig);
+        for (const [column, header] of Object.entries(headers)) {
+            // Only MySQL needs a wider type for fractions; toISOString's ".000Z" isn't one.
+            if (validatedConfig.sqlDialect === "mysql" && ["datetime", "datetimetz"].includes(header.type ?? "") && data.some(row => hasFraction(row[column]))) header.fractionDigits = 6;
+            // No database can index or compare JSON as a key.
+            if (header.type === "json") header.unique = undefined;
+        }
         const effectivePrimaryKey = primaryKey || validatedConfig.primaryKey;
         let metaData : MetadataHeader
         if(validatedConfig.autoIndexing) {
@@ -583,6 +596,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 logger?.warn?.(`Converting ${columnName}: ${oldType} → ${recommendedType}`);
                 modifiedColumn.type = recommendedType;
                 modifiedColumn.previousType = oldType;
+                modifiedColumn.fractionDigits = newColumn.fractionDigits;
                 modified = true;
             } else {
                 modifiedColumn.type = recommendedType;
@@ -609,7 +623,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                     modifiedColumn.length = maxPreDecimal + maxDecimal;
                     modifiedColumn.decimal = maxDecimal;
                 } else {
-                    modifiedColumn.length = Math.max(oldLength, newLength);
+                    // A decimal's length counts digits only; as text it also needs its sign and dot.
+                    const width = (length: number, decimal: number) => decimal > 0 ? length + 2 : length;
+                    modifiedColumn.length = Math.max(width(oldLength, oldDecimal), width(newLength, newDecimal));
                     delete modifiedColumn.decimal;
                 }                
             }

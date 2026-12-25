@@ -5,6 +5,7 @@ import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
 import { sqlize } from './utilities';
+import { hasFraction } from './metadata';
 import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
 import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
 import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
@@ -136,6 +137,7 @@ function stringifyUnknown(v: unknown): string {
 
 function streamCell(v: unknown): string | null {
     if (v === null || v === undefined) return null;
+    if (v instanceof Date) return v.toISOString();
     if (typeof v === "object") return JSON.stringify(v);
     return stringifyUnknown(v);
 }
@@ -232,7 +234,8 @@ const PG_BIGINT  = ['bigint'];
 const PG_SMALL   = ['smallint', 'tinyint'];
 const PG_FLOAT   = ['float', 'double'];
 const PG_DATE    = ['date'];
-const PG_TS      = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
+const PG_TS      = ['datetime', 'timestamp'];
+const PG_TSTZ    = ['datetimetz', 'timestamptz'];
 const PG_TIME    = ['time'];
 const PG_BOOL    = ['boolean'];
 
@@ -242,7 +245,8 @@ const SS_BIGINT   = ['bigint'];
 const SS_SMALL    = ['smallint', 'tinyint'];
 const SS_FLOAT    = ['float', 'double'];
 const SS_DATE     = ['date'];
-const SS_DATETIME = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
+const SS_DATETIME = ['datetime', 'timestamp'];
+const SS_OFFSET   = ['datetimetz', 'timestamptz'];
 const SS_TIME     = ['time'];
 const SS_BOOL     = ['boolean'];
 
@@ -275,6 +279,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
             { types: PG_SMALL, target: 'SMALLINT' },
             { types: PG_FLOAT, target: 'FLOAT' },
             { types: PG_TS, target: 'TIMESTAMP' },
+            { types: PG_TSTZ, target: 'TIMESTAMPTZ' }, // TIMESTAMP would ignore the offset
             { types: PG_DATE, target: 'DATE' },
             { types: PG_TIME, target: 'TIME' },
             { types: PG_BOOL, target: 'BOOLEAN' },
@@ -290,6 +295,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
             { types: SS_SMALL, target: 'SMALLINT' },
             { types: SS_FLOAT, target: 'FLOAT' },
             { types: SS_DATETIME, target: 'DATETIME2' },
+            { types: SS_OFFSET, target: 'DATETIMEOFFSET' }, // DATETIME2 would ignore the offset
             { types: SS_DATE, target: 'DATE' },
             { types: SS_TIME, target: 'TIME' },
             { types: SS_BOOL, target: 'BIT' },
@@ -297,7 +303,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
     },
 };
 
-function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number }, expression?: string): string {
+function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number; fractionDigits?: number }, expression?: string): string {
     const cfg = CAST_DIALECTS[dialect];
     const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
@@ -307,9 +313,27 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
         return cfg.wrap(q, cfg.decimalTarget(len, dec));
     }
     for (const group of cfg.groups) {
-        if (group.types.includes(t)) return cfg.wrap(q, group.target);
+        if (group.types.includes(t)) return cfg.wrap(q, dialect === 'mysql' && colDef.fractionDigits ? `${group.target}(${assertSafeLength(colDef.fractionDigits)})` : group.target);
     }
     return q;
+}
+
+/** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
+export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
+    // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
+    if (config.thousandsSeparator === '.') return true;
+    return Object.keys(metaData).some(column => {
+        const { type, fractionDigits } = metaData[column];
+        if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
+        if (config.columnDateOrders && column in config.columnDateOrders) return true;
+        const cutsFractions = config.sqlDialect === 'mysql' ? !fractionDigits : fractionDigits !== undefined;
+        return rows.some(row => {
+            const text: unknown = row[column];
+            if (typeof text !== 'string') return false;
+            return (cutsFractions && hasFraction(text)) || (type !== 'datetimetz' && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
+                || (!!config.sourceTimeZone && !/(Z|[+-]\d{2}:?\d{2})$/.test(text));
+        });
+    });
 }
 
 export function buildMergeFromStreamQuery(

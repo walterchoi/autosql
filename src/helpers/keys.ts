@@ -176,7 +176,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             // Honour an explicit key even if long, text or decimal; skipping it would silently pick a different key or none.
             const isExplicitPrimaryKey = !!(primaryKey && primaryKey.includes(columnName));
 
-            if (!isExplicitPrimaryKey && isText) continue;
+            if (!isExplicitPrimaryKey && (isText || columnType === "json")) continue;
             if (!isExplicitPrimaryKey && columnLength >= maxKeyLength) continue;
             if (!isExplicitPrimaryKey && isDecimal) continue;
 

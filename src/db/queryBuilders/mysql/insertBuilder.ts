@@ -14,7 +14,8 @@ const q = (name: string) => escapeIdentifier(name, "mysql");
 const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
     colDiff: (a, b) => `${a} <=> ${b} = FALSE`,
-    now: "NOW()",
+    // NOW(6) would round up in a column without fractions.
+    now: (digits) => digits ? `NOW(${digits})` : "NOW()",
     placeholder: () => "?",
 };
 

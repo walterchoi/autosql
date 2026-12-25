@@ -20,7 +20,7 @@ export function upsertTail(columns: string[], header: MetadataHeader): string {
 const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
     colDiff: (a, b) => `${a} IS DISTINCT FROM ${b}`,
-    now: "CURRENT_TIMESTAMP",
+    now: () => "CURRENT_TIMESTAMP",
     placeholder: (n) => `$${n}`,
 };
 

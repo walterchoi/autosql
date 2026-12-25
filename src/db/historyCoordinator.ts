@@ -66,7 +66,10 @@ export class HistoryCoordinator {
                 cleanedMeta[col] = def;
               }
 
-              cleanedMeta["dwh_as_at"] = { type: "datetime", allowNull: false, primary: true };
+              // It is part of the key, so without fractions MySQL can't hold two changes to a row within a second.
+              const existingDigits = currentHistoryMetaData?.["dwh_as_at"]?.fractionDigits;
+              const fractionDigits = config.sqlDialect === "mysql" && !currentHistoryMetaData ? 6 : existingDigits;
+              cleanedMeta["dwh_as_at"] = { type: "datetime", allowNull: false, primary: true, fractionDigits };
 
               const automatedColumns = ['dwh_created_at', 'dwh_modified_at', 'dwh_loaded_at']
               for (const col in currentMetaData) {

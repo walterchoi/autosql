@@ -89,6 +89,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
 ### Time zones
 
+- `dateOrder?: 'DMY' | 'MDY'` — how to read dates such as `03/04/2026`. Usually not needed: one date that can only be read one way (`26/03/2026`) settles its column, and then the other columns if the whole load agrees. If nothing settles it, or a column contradicts itself, a new column stays text, and a load into an existing date column fails. A date that doesn't fit `dateOrder` fails the load; day and month are never swapped to make it fit. In `autoSQLChunked`, an order settled in one chunk holds for the later ones.
 - `sourceTimeZone?: string` — IANA zone (e.g. `"America/New_York"`) that **zoneless** datetime inputs are interpreted as. A value with no offset (e.g. `"2024-01-15 12:00:00"`) is treated as local time in that zone and stored as the corresponding UTC instant (DST-aware). Inputs that already carry a zone (`"…Z"` / `"+05:00"`) are unaffected, and `date`/`time` columns are never shifted. Omit it (default) to store zoneless values exactly as given. Never inferred from the host process; an invalid zone name is rejected up front. This normalises the stored *instant* — it does not by itself make a `timestamptz` column round-trip a source offset.
 
   ```ts

@@ -28,6 +28,8 @@ export const concurrentStagingSuite = (config: DatabaseConfig) => describe(`conc
         await db.establishConnection();
         await db.createSchema("test_schema");
     });
+    // All but the first, which the suite keeps: Postgres runs out of connections when every suite holds its own.
+    afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => {
         for (const t of [...await names(), "concurrent_staging_keyed", "concurrent_staging_keyless", "concurrent_staging_sweep"]) {
             await db.runQuery(db.getDropTableQuery(t));

@@ -220,6 +220,16 @@ export const SqlServerTableQueryBuilder = {
         return queries;
     },
 
+    explainLockedKey(table: string, columns: { column: string; definition: ColumnDefinition }[], schema?: string): string {
+        const qualified = `${schema ? `${q(schema)}.` : ""}${q(table)}`;
+        return [
+            `SQL Server can't change the type of a primary key column, and ${columns.map(c => q(c.column)).join(", ")} in ${qualified} is too small for this load. Run these steps, then load again:`,
+            `  ALTER TABLE ${qualified} DROP CONSTRAINT <primary key name>;`,
+            ...columns.map(c => `  ALTER TABLE ${qualified} ALTER COLUMN ${q(c.column)} ${renderColumnType(c.definition, DIALECT_CONFIG)} NOT NULL;`),
+            `  ALTER TABLE ${qualified} ADD PRIMARY KEY (<the same key columns>);`,
+        ].join("\n");
+    },
+
     getDropTableQuery(table: string, schema?: string): QueryInput {
         const schemaPrefix = schema ? `${q(schema)}.` : "";
         const qualified = `${schemaPrefix}${q(table)}`;
@@ -254,6 +264,7 @@ export const SqlServerTableQueryBuilder = {
                     c.COLUMN_NAME,
                     c.DATA_TYPE,
                     c.COLUMN_DEFAULT,
+                    c.DATETIME_PRECISION AS FRACTION_DIGITS,
                     CASE
                         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NOT NULL THEN CONCAT(c.NUMERIC_PRECISION, ',', c.NUMERIC_SCALE)
                         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NULL THEN CAST(c.NUMERIC_PRECISION AS VARCHAR)

@@ -14,7 +14,7 @@ const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
     // Expanded by hand because older SQL Server versions have no IS DISTINCT FROM.
     colDiff: (a, b) => `((${a} <> ${b}) OR (${a} IS NULL AND ${b} IS NOT NULL) OR (${a} IS NOT NULL AND ${b} IS NULL))`,
-    now: "CURRENT_TIMESTAMP",
+    now: () => "CURRENT_TIMESTAMP",
     // buildHistoryQuery counts from 1 but parameters start at @p0 (spec-4 §3.8).
     placeholder: (n) => `@p${n - 1}`,
 };

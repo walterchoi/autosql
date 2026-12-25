@@ -48,6 +48,8 @@ export const absentFieldsSuite = (config: DatabaseConfig) => describe(`missing f
     const load = async (l: Load, db: any, rows: DataRow[]) => { const r = await l(db, rows); expect(r.error).toBeUndefined(); return r; };
 
     beforeAll(async () => { admin = await open(); await admin.createSchema("test_schema"); });
+    // All but the first, which the suite keeps: Postgres runs out of connections when every suite holds its own.
+    afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => { await drop(); await Promise.all(opened.map(d => d.closeConnection())); });
 
     describe.each(PATHS)("%s", (label, options, via) => {

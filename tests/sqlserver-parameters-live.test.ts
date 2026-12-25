@@ -23,7 +23,7 @@ describe("SQL Server parameter limits (live)", () => {
         const loaded = await db.autoSQL(TABLE, rows, undefined, ["id"]);
         expect(loaded.error).toBeUndefined();
         const read = await db.runQuery({ query: `SELECT * FROM test_schema.${TABLE} ORDER BY id`, params: [] });
-        return read.results ?? [];
+        return (read.results ?? []).map((row): DataRow => ({ ...row, id: Number(row.id) })); // the driver returns BIGINT as text
     };
 
     test.each([
