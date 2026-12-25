@@ -127,7 +127,7 @@ export class DegradationPolicy {
         return { inserted: totalInserted, rejected: pendingRows };
     }
 
-    /** The atomic merge rolled back, so nothing landed; rows re-run as upserts to match merge semantics. */
+    /** The atomic merge rolled back, so nothing landed. */
     async applyStagingPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
         this.throwIfCommitUnknown(allInsertResults);
         const config = this.db.getConfig();
@@ -143,7 +143,7 @@ export class DegradationPolicy {
             const primaryKey = Object.keys(input.metaData).filter(col => input.metaData[col].primary);
             this.db.warn(`autoSQL: staged merge for '${input.table}' failed (${allInsertResults[i]?.error ?? 'unknown error'}); retrying per-row, diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
             const { inserted } = await this.perRowInsertWithRetry(
-                input.table, input.data, input.metaData, 'UPDATE', maxRetries,
+                input.table, input.data, input.metaData, input.insertType ?? config.insertType ?? 'UPDATE', maxRetries,
                 primaryKey.length ? primaryKey : undefined
             );
             allInsertResults[i] = { ...allInsertResults[i], success: true, affectedRows: inserted, error: undefined };
@@ -153,7 +153,7 @@ export class DegradationPolicy {
 
     /** Before-image and merge share ONE transaction per PK, so a violation leaves neither history nor data.
      * No widening: `configureTables` already fitted the schema, so a failure is a data problem. */
-    async perPkAtomicStagingMerge(input: InsertInput, stagingInput: InsertInput, historyInput?: InsertInput): Promise<QueryResult> {
+    async perPkAtomicStagingMerge(input: InsertInput, historyInput?: InsertInput): Promise<QueryResult> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
         const header = input.comparedMetaData?.updatedMetaData || input.metaData;
@@ -170,7 +170,7 @@ export class DegradationPolicy {
             for (const pk of pkCols) pkFilter[pk] = sqlize(row[pk], header[pk].type, dialectConfig, config);
             const group: QueryInput[] = [];
             if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
-            group.push(this.db.getInsertFromStagingQuery(stagingInput, undefined, undefined, pkFilter));
+            group.push(this.db.getInsertFromStagingQuery(input, undefined, undefined, pkFilter));
             const result = await this.db.runTransaction(group);
             this.throwIfCommitUnknown([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted

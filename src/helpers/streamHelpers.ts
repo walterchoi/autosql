@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
 import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
 import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
+import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
+import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
 import { createStagingStamp, fitTableName, isExpiredStagingStamp } from './stagingNames';
 
 export function generateRunId(): string {
@@ -327,13 +329,7 @@ export function buildMergeFromStreamQuery(
         const castList = columns.map(c => castColumn('mysql', c, metaData[c])).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
-        if (insertType === 'UPDATE') {
-            const updateCols = columns.filter(c => !primaryKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            if (updateCols.length > 0) {
-                const set = updateCols.map(c => `${qi(c, dialect)} = VALUES(${qi(c, dialect)})`).join(', ');
-                q += ` ON DUPLICATE KEY UPDATE ${set}`;
-            }
-        }
+        if (replaySafe) q += mysqlUpsertTail(table, columns, metaData);
         return { query: q, params: [], replaySafe };
     } else if (dialect === 'sqlserver') {
         const castList = columns.map(c => castColumn('sqlserver', c, metaData[c])).join(', ');
@@ -355,16 +351,7 @@ export function buildMergeFromStreamQuery(
         const castList = columns.map(c => castColumn('pgsql', c, metaData[c])).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
-        if (insertType === 'UPDATE' && primaryKeys.length > 0) {
-            const updateCols = columns.filter(c => !primaryKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            const conflict = `ON CONFLICT (${primaryKeys.map(c => qi(c, dialect)).join(', ')})`;
-            if (updateCols.length > 0) {
-                const set = updateCols.map(c => `${qi(c, dialect)} = EXCLUDED.${qi(c, dialect)}`).join(', ');
-                q += ` ${conflict} DO UPDATE SET ${set}`;
-            } else {
-                q += ` ${conflict} DO NOTHING`;
-            }
-        }
+        if (replaySafe) q += pgsqlUpsertTail(columns, metaData);
         return { query: q, params: [], replaySafe };
     }
 }

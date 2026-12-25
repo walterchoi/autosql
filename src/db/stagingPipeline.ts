@@ -298,13 +298,7 @@ export class StagingPipeline {
     }
 
     async insertFromStagingTables(insertInput: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({
-            ...input,
-            insertType: "UPDATE"
-        }));
-        const stagingInsertQueries = (stagingInputs).map(stagingInput => {
-            return [this.db.getInsertFromStagingQuery(stagingInput)]
-        })
+        const stagingInsertQueries = insertInput.map(input => [this.db.getInsertFromStagingQuery(input)]);
         const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
 
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
@@ -324,13 +318,11 @@ export class StagingPipeline {
         for (const h of historyInputs) {
             historyByTable.set(getTrueTableName(h.table, h.stagingPrefix, h.historyTableSuffix), h);
         }
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({ ...input, insertType: "UPDATE" }));
-
-        const groups: QueryInput[][] = stagingInputs.map((stagingInput, i) => {
+        const groups: QueryInput[][] = insertInput.map(input => {
             const group: QueryInput[] = [];
-            const historyInput = historyByTable.get(insertInput[i].table);
+            const historyInput = historyByTable.get(input.table);
             if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput));
-            group.push(this.db.getInsertFromStagingQuery(stagingInput));
+            group.push(this.db.getInsertFromStagingQuery(input));
             return group;
         });
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
@@ -344,7 +336,7 @@ export class StagingPipeline {
 
         for (let i = 0; i < allResults.length; i++) {
             if (allResults[i]?.success) continue;
-            allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], stagingInputs[i], historyByTable.get(insertInput[i].table));
+            allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], historyByTable.get(insertInput[i].table));
         }
         return allResults;
     }

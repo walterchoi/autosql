@@ -3,6 +3,7 @@ import { Readable } from "stream";
 import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket } from "mysql2/promise";
 import type * as mysql2 from "mysql2/promise";
 import { Database } from "./database";
+import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { isMetadataHeader } from "../helpers/utilities";
@@ -279,7 +280,7 @@ export class MySQLDatabase extends Database {
         } catch (error) {
             // A pinned connection leaves its ROLLBACK to runTransaction, so the whole transaction aborts.
             if (!pinned && conn) { try { await conn.query("ROLLBACK;"); } catch { /* autocommit: nothing to roll back */ } }
-            throw error;
+            throw explainRefusedUpsert(error, query) ?? error;
         } finally {
             if (!pinned && conn) conn.release();
         }

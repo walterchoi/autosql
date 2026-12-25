@@ -107,7 +107,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
 ## Insert behavior
 
-- `insertType?: 'UPDATE' | 'INSERT'` — `'UPDATE'` upserts (replaces non-primary-key values on a duplicate key); `'INSERT'` appends and errors on a duplicate. Defaults to `'UPDATE'`.
+- `insertType?: 'UPDATE' | 'INSERT'` — `'UPDATE'` upserts: a row whose primary key is already stored replaces that row's other values. `'INSERT'` appends, and fails on a primary key that is already stored. Defaults to `'UPDATE'`. A table without a primary key always appends. Either way, a row that clashes with another `UNIQUE` index fails the load, or goes to `rejectedRowsTable` if you set one.
 - `insertStack?: number` — max rows per insert query. Defaults to `100`.
 - `safeMode?: boolean` — prevent any table alteration at runtime. Defaults to `false`.
 - `deleteColumns?: boolean` — allow dropping existing columns when altering. Defaults to `false`.

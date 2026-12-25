@@ -80,6 +80,9 @@ export const SqlServerInsertQueryBuilder = {
             // Scoped to one primary key so its before-image and merge can share a transaction (spec-4 §3.8).
             const params: unknown[] = [];
             const where = primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = @p${params.length - 1}`; }).join(" AND ");
+            if (insertType !== "UPDATE") {
+                return { query: `INSERT INTO ${target} (${escapedCols}) SELECT ${selectCols} FROM ${source} WHERE ${where};`, params };
+            }
             const scoped = `USING (SELECT ${selectCols} FROM ${source} WHERE ${where}) AS source (${escapedCols})`;
             return { query: buildMerge(target, scoped, columns, header, mergeKeys.length > 0 ? mergeKeys : primaryKeys), params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
         }

@@ -10,6 +10,13 @@ import {
 
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
+// Names the key columns, so a clash on another unique index still fails instead of dropping the row.
+export function upsertTail(columns: string[], header: MetadataHeader): string {
+    const keys = primaryKeysOf(header);
+    const updates = updatableColumns(columns, header, keys).map(col => `${q(col)} = EXCLUDED.${q(col)}`);
+    return ` ON CONFLICT (${keys.map(q).join(", ")}) ${updates.length > 0 ? `DO UPDATE SET ${updates.join(", ")}` : "DO NOTHING"}`;
+}
+
 const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
     colDiff: (a, b) => `${a} IS DISTINCT FROM ${b}`,
@@ -36,16 +43,9 @@ export const PostgresInsertQueryBuilder = {
         }).join(", ");
 
         let query = `INSERT INTO ${schemaPrefix}${q(table)} (${quotedCols}) VALUES ${valuePlaceholders}`;
-        if (insertType === "UPDATE") {
-            const primaryKeys = primaryKeysOf(header);
-            if (primaryKeys.length === 0) throw new Error(`Postgres requires primary key(s) to use ON CONFLICT for table "${table}"`);
-            const updateCols = updatableColumns(columns, header, primaryKeys);
-            const conflictClause = `ON CONFLICT (${primaryKeys.map(col => q(col)).join(", ")})`;
-            query += updateCols.length > 0
-                ? ` ${conflictClause} DO UPDATE SET ${updateCols.map(col => `${q(col)} = EXCLUDED.${q(col)}`).join(", ")}`
-                : ` ${conflictClause} DO NOTHING`;
-        }
-        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
+        const keyed = isKeyedUpsert(insertType, header, databaseConfig);
+        if (keyed) query += upsertTail(columns, header);
+        return { query, params, replaySafe: keyed };
     },
 
     getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
@@ -64,16 +64,9 @@ export const PostgresInsertQueryBuilder = {
             const pkCols = primaryKeysOf(header);
             query += " WHERE " + pkCols.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = $${params.length}`; }).join(" AND ");
         }
-        if (insertType === "UPDATE") {
-            const primaryKeys = primaryKeysOf(header);
-            const updateCols = updatableColumns(columns, header, primaryKeys);
-            if (primaryKeys.length > 0 && updateCols.length > 0) {
-                query += ` ON CONFLICT (${primaryKeys.map(pk => q(pk)).join(", ")}) DO UPDATE SET ${updateCols.map(col => `${q(col)} = EXCLUDED.${q(col)}`).join(", ")}`;
-            } else {
-                query += ` ON CONFLICT DO NOTHING`;
-            }
-        }
-        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
+        const keyed = isKeyedUpsert(insertType, header, databaseConfig);
+        if (keyed) query += upsertTail(columns, header);
+        return { query, params, replaySafe: keyed };
     },
 
     getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, pkFilter?: DataRow): QueryInput {

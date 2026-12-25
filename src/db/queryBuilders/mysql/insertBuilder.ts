@@ -1,27 +1,15 @@
 import type { MetadataHeader, QueryInput, DatabaseConfig, InsertInput, DataRow } from "../../../config/types";
 import { getTempTableName } from "../../../helpers/utilities";
 import { escapeIdentifier } from "../../utils/escape";
+import { upsertTail } from "./upsertTail";
 import type { HistoryHooks} from "../shared/insertBuilderShared";
 import {
     resolveStatementInput, resolveStagingInput, resolveHistoryInput,
-    insertColumns, isKeyedUpsert, primaryKeysOf, updatableColumns, flattenInsertParams,
+    insertColumns, isKeyedUpsert, primaryKeysOf, flattenInsertParams,
     buildHistoryQuery
 } from "../shared/insertBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "mysql");
-
-// With no updatable columns, a no-op self-update skips the duplicate key, like DO NOTHING on Postgres (A11).
-function upsertTail(columns: string[], header: MetadataHeader): string {
-    const primaryKeys = primaryKeysOf(header);
-    const updateCols = updatableColumns(columns, header, primaryKeys);
-    if (updateCols.length > 0) {
-        return ` ON DUPLICATE KEY UPDATE ${updateCols.map(col => `${q(col)} = VALUES(${q(col)})`).join(", ")}`;
-    }
-    if (primaryKeys.length > 0) {
-        return ` ON DUPLICATE KEY UPDATE ${q(primaryKeys[0])} = ${q(primaryKeys[0])}`;
-    }
-    return "";
-}
 
 const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
@@ -46,8 +34,9 @@ export const MySQLInsertQueryBuilder = {
         const valuePlaceholders = rows.map(() => `(${columns.map(() => `?`).join(", ")})`).join(", ");
 
         let query = `INSERT INTO ${schemaPrefix}${q(table)} (${escapedCols}) VALUES ${valuePlaceholders}`;
-        if (insertType === "UPDATE") query += upsertTail(columns, header);
-        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
+        const keyed = isKeyedUpsert(insertType, header, databaseConfig);
+        if (keyed) query += upsertTail(table, columns, header);
+        return { query, params, replaySafe: keyed };
     },
 
     getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
@@ -66,8 +55,9 @@ export const MySQLInsertQueryBuilder = {
             const pkCols = primaryKeysOf(header);
             query += " WHERE " + pkCols.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = ?`; }).join(" AND ");
         }
-        if (insertType === "UPDATE") query += upsertTail(columns, header);
-        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
+        const keyed = isKeyedUpsert(insertType, header, databaseConfig);
+        if (keyed) query += upsertTail(table, columns, header);
+        return { query, params, replaySafe: keyed };
     },
 
     getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, pkFilter?: DataRow): QueryInput {
