@@ -25,7 +25,7 @@ export async function setSSH(sshKeys: SSHKeys, logger?: DatabaseConfig["logger"]
     // Lazy require, not a static import: ssh2 is an OPTIONAL peer dependency, only needed when
     // a caller actually sets sshConfig.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    SSHClient = require("ssh2").Client;
+    SSHClient = (require("ssh2") as typeof ssh2).Client;
   } catch {
     throw new Error(
       `SSH tunnel config specified but 'ssh2' is not installed. Please run: npm install ssh2`

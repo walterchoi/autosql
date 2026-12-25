@@ -2,6 +2,7 @@ import { parentPort, workerData } from "worker_threads";
 import { Database } from "../db/database";
 import { driverErrorCode } from "../db/database";
 import type { AutoSQLHandler } from "../db/autosql";
+import type { DatabaseConfig } from "../config/types";
 import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
 
 // This IIFE is the whole worker_thread entry script, run once at startup; every path inside
@@ -10,11 +11,11 @@ import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
 // synchronous throw is still caught by the try/catch right below.
 (() => {
   try {
-    if (!workerData || !workerData.dbConfig) {
+    if (!workerData || !(workerData as { dbConfig?: DatabaseConfig }).dbConfig) {
       throw new Error("workerData is missing or invalid! Ensure it's passed correctly.");
     }
 
-    const { dbConfig } = workerData;
+    const { dbConfig } = workerData as { dbConfig: DatabaseConfig };
     const db: Database = Database.create(dbConfig);
     const autoSQL = db.autoSQLHandler;
 
@@ -34,7 +35,7 @@ import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
                 return;
             }
 
-            const normalizedParams = Array.isArray(params) ? params : [params];
+            const normalizedParams: unknown[] = Array.isArray(params) ? params : [params];
 
             let resultMsg: WorkerResultMessage;
             if (method === "test") {

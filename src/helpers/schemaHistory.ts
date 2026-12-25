@@ -291,7 +291,7 @@ export async function detectSchemaDrift(
     }
 
     const result = await db.runQuery({ query, params: [table] });
-    const expected: string | null = (result.success && result.results?.length) ? (result.results[0].checksum ?? null) : null;
+    const expected = (result.success && result.results?.length) ? ((result.results[0].checksum ?? null) as string | null) : null;
     if (expected === null) {
         return { drifted: false, expected: null, actual: '' };
     }
@@ -352,7 +352,7 @@ export async function getSchemaAt(
     const result = await db.runQuery({ query, params });
     if (!result.success || !result.results?.length) return null;
 
-    const raw = result.results[0].new_schema;
+    const raw: unknown = result.results[0].new_schema;
     if (!raw) return null;
 
     return (typeof raw === 'string' ? JSON.parse(raw) : raw) as MetadataHeader;

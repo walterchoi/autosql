@@ -19,7 +19,7 @@ function keyCell(value: unknown): string {
 
 /** Resolve a row's key cells, through `normalize` (e.g. `sqlize`) when given. */
 function keyCells(row: DataRow, keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): unknown[] {
-    return keyColumns.map(col => normalize ? normalize(col, row[col]) : row[col]);
+    return keyColumns.map((col): unknown => normalize ? normalize(col, row[col]) : row[col]);
 }
 
 /** Indexes of rows with a nullish value in any key column, ascending. */

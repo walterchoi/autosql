@@ -43,7 +43,7 @@ export function applySurrogateKey(
         // Respect the existing schema's key strategy; only stay sticky to an existing surrogate.
         if (!existingSurrogate) return metaData;
 
-        const result: MetadataHeader = JSON.parse(JSON.stringify(metaData));
+        const result: MetadataHeader = JSON.parse(JSON.stringify(metaData)) as MetadataHeader;
         for (const col in result) {
             if (result[col].primary) result[col].primary = false;
         }
@@ -155,7 +155,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
     // columns (O(2^N)), each scanned over all rows — a real hang on a wide, key-less table.
     const maxComposite = Math.max(1, maxCompositeKeyColumns ?? 4);
     try {
-        const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data));
+        const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data)) as MetadataHeader;
         const maxKeyLength = maxKeyLengthInput || DEFAULTS.maxKeyLength;
         let primaryKeyFound = false;
         const excludedFromKey = new Set(inferenceOptions?.excludeKeyCandidates ?? []);
@@ -175,7 +175,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         if (data && data.length) {
             for (const row of data) {
                 for (const col in row) {
-                    const v = row[col];
+                    const v = row[col] as string | number | null | undefined;
                     if (v === null || v === undefined) continue;
                     const text = typeof v === "string" ? v : String(v);
                     const max = maxByteLenByColumn[col] ?? 0;

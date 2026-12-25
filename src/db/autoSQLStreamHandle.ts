@@ -27,7 +27,7 @@ import {
 function dedupByKeyKeepingLast(rows: DataRow[], primaryKey: string[]): DataRow[] {
     const bySeq = new Map<string, DataRow>();
     for (const row of rows) {
-        const key = JSON.stringify(primaryKey.map(k => row[k] ?? null));
+        const key = JSON.stringify(primaryKey.map((k): unknown => row[k] ?? null));
         const held = bySeq.get(key);
         if (!held || Number(row[STAGING_SEQ_COLUMN] ?? 0) >= Number(held[STAGING_SEQ_COLUMN] ?? 0)) {
             bySeq.set(key, row);
@@ -250,7 +250,7 @@ export class AutoSQLStreamHandle {
             // Strip after: `_autosql_*` describes the load, not the data.
             const stagingRows: DataRow[] = rawRows.map((r: DataRow) => {
                 const out: DataRow = {};
-                for (const k of Object.keys(r)) if (!isStagingMetaColumn(k)) out[k] = r[k];
+                for (const k of Object.keys(r)) if (!isStagingMetaColumn(k)) out[k] = r[k] as unknown;
                 return out;
             });
             if (stagingRows.length === 0) {
@@ -399,7 +399,7 @@ export class AutoSQLStreamHandle {
         return this.db.runWithSchema(this.schema, async () => {
             const result = await this.db.runQuery(buildStagingStateQuery(this.stagingTable, this.db.getConfig()));
             if (!result.success || !result.results?.length) return empty;
-            const pick = (r: DataRow, k: string) => r[k] ?? r[k.toUpperCase()];
+            const pick = (r: DataRow, k: string) => (r[k] ?? r[k.toUpperCase()]) as string | number | Date | null | undefined;
             const rows = result.results;
             let stagedRows = 0;
             const cursors: string[] = [];

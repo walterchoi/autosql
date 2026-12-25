@@ -178,12 +178,12 @@ export class StagingPipeline {
 
                 const structure = tableStructure[table] ?? { uniques: {}, primary: [] };
                 normalizedUniques.forEach(result => {
-                    structure.uniques[result.index_name] = (result.columns as string)
+                    structure.uniques[result.index_name as string] = (result.columns as string)
                         .split(",")
                         .map(col => col.trim());
                 });
                 normalizedPrimary.forEach(result => {
-                    structure.primary.push(result.column_name);
+                    structure.primary.push(result.column_name as string);
                 });
                 tableStructure[table] = structure;
             }

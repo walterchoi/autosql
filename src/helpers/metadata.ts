@@ -370,14 +370,14 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             let valueCount = metaDataInterim[column].valueCount;
             let duplicate = false;
             for (const row of remainingData) {
-                const value = row[column];
+                const value: unknown = row[column];
                 if (isNullish(value)) continue;
                 let normalized: unknown;
                 if (forceStringSet.has(column)) {
-                    normalized = String(value);
+                    normalized = stringifyUnknown(value);
                 } else {
                     const t = predictType(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
-                    normalized = t ? sqlize(value, t, dialectConfig, databaseConfig) : String(value);
+                    normalized = t ? sqlize(value, t, dialectConfig, databaseConfig) : stringifyUnknown(value);
                 }
                 valueCount++;
                 if (seen.has(normalized)) {
@@ -400,7 +400,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
 
     for (const row of remainingData) {
         for (const column of allColumns) {
-            const value = row[column]
+            const value: unknown = row[column]
             if (value === null || value === undefined) continue;
             // booleanColumns: validate non-sampled values too (type forced to boolean at recollation below).
             assertBooleanColumn(column, value);
@@ -581,8 +581,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             updatedMetaData: newHeadersOriginal
         }
     }
-    const newHeaders : MetadataHeader = JSON.parse(JSON.stringify(newHeadersOriginal));
-    const oldHeaders : MetadataHeader = JSON.parse(JSON.stringify(oldHeadersOriginal));
+    const newHeaders : MetadataHeader = JSON.parse(JSON.stringify(newHeadersOriginal)) as MetadataHeader;
+    const oldHeaders : MetadataHeader = JSON.parse(JSON.stringify(oldHeadersOriginal)) as MetadataHeader;
     const addColumns: MetadataHeader = {};
     const modifyColumns: MetadataHeader = {};
     const dropColumns: string[] = [];

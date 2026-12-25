@@ -395,14 +395,14 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
 
     rows.forEach((row) => {
         const normalizedRow = Object.keys(row).reduce<DataRow>((acc, key) => {
-            acc[key.toLowerCase()] = row[key];
+            acc[key.toLowerCase()] = row[key] as unknown;
             return acc;
         }, {});
 
         if (!normalizedRow.column_name) return;
 
         const lengthInfo = parseDatabaseLength(String(normalizedRow["length"]));
-        const serverType = normalizedRow["data_type"].toLowerCase();
+        const serverType = (normalizedRow["data_type"] as string).toLowerCase();
         // MySQL has no native boolean: `tinyint(1)` is the convention, plain `tinyint` is a small
         // integer. DATA_TYPE is "tinyint" for both, so mapping on it made every tinyint boolean, a
         // spurious conversion that collapsed values to 0/1. Use COLUMN_TYPE's display width instead.
@@ -411,7 +411,7 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
         const dataType = isNonBooleanTinyint
             ? "tinyint"
             : (dialectConfig?.translate.serverToLocal[serverType] || serverType);
-        const columnKey = (normalizedRow["column_key"] || "").toUpperCase();
+        const columnKey = ((normalizedRow["column_key"] || "") as string).toUpperCase();
 
         let normalizedLength: number | undefined = lengthInfo.length;
         if (dialectConfig?.noLength.includes(dataType)) {
@@ -425,7 +425,7 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
             String(normalizedRow["column_default"] || "").includes("nextval") ||      // Postgres SERIAL/IDENTITY
             String(normalizedRow["is_identity"]) === "1" || normalizedRow["is_identity"] === true; // SQL Server IDENTITY
 
-        const tableName = normalizedRow.table_name || "noTableName"; // Default for single-table case
+        const tableName = (normalizedRow.table_name || "noTableName") as string; // Default for single-table case
 
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key; noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
         if (!metadata[tableName]) {
@@ -434,9 +434,9 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
 
         // Real DB name of a non-primary unique index the column belongs to (when supplied) — from the
         // same catalog view as getUniqueIndexesQuery so it matches getDropUniqueConstraintQuery. "" → absent.
-        const uniqueIndexName = normalizedRow["unique_index_name"];
+        const uniqueIndexName = normalizedRow["unique_index_name"] as string | number | null | undefined;
 
-        metadata[tableName][normalizedRow.column_name] = {
+        metadata[tableName][normalizedRow.column_name as string] = {
             type: dataType,
             length: normalizedLength,
             allowNull: normalizedRow["is_nullable"] === "YES",
@@ -449,7 +449,7 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
             // Introspected DDL default expression → ddlDefault, NOT default. `default` feeds
             // getInsertValues' missing-value substitution; an expression string bound as a row value
             // corrupts stored data (A3). DDL builders read ddlDefault instead.
-            ddlDefault: normalizedRow["column_default"],
+            ddlDefault: normalizedRow["column_default"] as ColumnDefinition["ddlDefault"],
         };
     });
 
@@ -477,7 +477,7 @@ export function isCombinationUnique(data: DataRow[], columns: string[]): boolean
     for (const row of data) {
         // JSON-encode the tuple (A24) so the composite key is unambiguous: a plain "|" join collides on
         // an embedded "|", conflates null with "", and reads 1 the same as "1".
-        const key = JSON.stringify(columns.map(col => row[col] ?? null));
+        const key = JSON.stringify(columns.map((col): unknown => row[col] ?? null));
         if (seenValues.has(key)) return false;
         seenValues.add(key);
     }
@@ -601,7 +601,7 @@ export function isValidDataFormat(data: unknown): boolean {
 export const normalizeKeysArray = (data: DataRow[]): DataRow[] => {
     return data.map(obj =>
         Object.keys(obj).reduce<DataRow>((acc, key) => {
-            acc[key.toLowerCase()] = obj[key];
+            acc[key.toLowerCase()] = obj[key] as unknown;
             return acc;
         }, {})
     );
@@ -703,7 +703,7 @@ export function organizeSplitData(data: DataRow[], splitMetaData: Record<string,
 
             Object.keys(columns).forEach((columnName) => {
                 if (row.hasOwnProperty(columnName)) {
-                    rowDataByTable[tableName][columnName] = row[columnName];
+                    rowDataByTable[tableName][columnName] = row[columnName] as unknown;
                 }
             });
 
@@ -774,7 +774,7 @@ export function createRowBinder(metaData: MetadataHeader, dialectConfig?: Dialec
         memo: sqlizeValues && meta.type !== null && GROUPINGS.dateGroup.includes(meta.type) ? new Map<string, unknown>() : null,
       }));
     return (row) => plan.map(({ column, meta, memo }) => {
-      let value = row[column];
+      let value: unknown = row[column];
 
       if (value === null || value === undefined) {
         if (meta.calculatedDefault !== undefined) {
@@ -945,7 +945,7 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
                 if (typeof value === "string") {
                     try {
                         // Parse first (in case it's a JSON string), store re-stringified
-                        const parsed = JSON.parse(value);
+                        const parsed: unknown = JSON.parse(value);
                         return JSON.stringify(parsed);
                     } catch {
                         return value; // Not parseable: return original string

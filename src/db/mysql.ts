@@ -54,7 +54,7 @@ export class MySQLDatabase extends Database {
                 // Lazy require, not a static import: mysql2 is an OPTIONAL peer dependency — a static
                 // import would force every consumer to install all three drivers.
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
-                mysql = require("mysql2/promise");
+                mysql = require("mysql2/promise") as typeof mysql2;
             } catch {
                 throw new Error("Missing required dependency 'mysql2'. Please install it to use MySQLDatabase.");
             }
@@ -163,7 +163,7 @@ export class MySQLDatabase extends Database {
         try {
             client = await (this.connection as Pool).getConnection();
             const [rows] = await client.query<RowDataPacket[]>('SELECT GET_LOCK(?, ?) AS acquired', [lockKey, timeoutSeconds]);
-            const acquired = rows[0]?.acquired;
+            const acquired: unknown = rows[0]?.acquired;
             if (!acquired) {
                 // Don't release here — the catch below releases exactly once (map not set for this
                 // table, so its guard fires); releasing here too would double-release on timeout.
@@ -376,8 +376,8 @@ export class MySQLDatabase extends Database {
                 .filter(row => row.columns);
         
             const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => columns.split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name, "mysql")}`);
+                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
+                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "mysql")}`);
         
             if (indexesToDrop.length > 0) {
                 queries.push({

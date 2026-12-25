@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import type { Pool, PoolClient, QueryResult as PgResult } from "pg";
+import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
 import { Database, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
@@ -37,7 +37,7 @@ export class PostgresDatabase extends Database {
                 // Lazy require, not a static import: pg is an OPTIONAL peer dependency — a static import
                 // would force every consumer to install all three drivers.
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
-                Pg = require("pg");
+                Pg = require("pg") as typeof pg;
             } catch {
                 throw new Error("Missing required dependency 'pg'. Please install it to use PgDatabase.");
             }
@@ -81,13 +81,12 @@ export class PostgresDatabase extends Database {
         if (rows.length === 0) {
             return { start, end: new Date(), duration: 0, success: true, affectedRows: 0 };
         }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pg-copy-streams ships no TypeScript types; same optional-peer-dependency reasoning as the no-require-imports exception just below.
-        let copyFrom: any;
+        let copyFrom: (sql: string) => Submittable & NodeJS.WritableStream;
         try {
             // Lazy require, not a static import: pg-copy-streams is an OPTIONAL peer dependency,
             // only needed for Postgres bulk loads.
             // eslint-disable-next-line @typescript-eslint/no-require-imports
-            copyFrom = require("pg-copy-streams").from;
+            copyFrom = (require("pg-copy-streams") as { from: typeof copyFrom }).from;
         } catch {
             throw new Error("Missing optional dependency 'pg-copy-streams' (required for bulkLoad on PostgreSQL).");
         }
@@ -132,7 +131,7 @@ export class PostgresDatabase extends Database {
             const deadline = Date.now() + timeoutSeconds * 1000;
             let acquired = false;
             while (Date.now() < deadline) {
-                const result = await client.query('SELECT pg_try_advisory_lock($1, $2) AS acquired', [lockKey1, lockKey2]);
+                const result = await client.query<{ acquired: unknown }>('SELECT pg_try_advisory_lock($1, $2) AS acquired', [lockKey1, lockKey2]);
                 if (result.rows[0]?.acquired === true) {
                     acquired = true;
                     break;
@@ -249,7 +248,7 @@ export class PostgresDatabase extends Database {
         let conn: PoolClient | null = client ?? null;
         try {
             if (!conn) conn = await (this.connection as Pool).connect();
-            const result = await conn.query(query, params);
+            const result = await conn.query<DataRow>(query, params);
 
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- node-postgres only returns `.rows` for the extended protocol (params.length > 0); with no params it uses the simple protocol, and a multi-statement string can come back without `.rows`.
             const rows = result.rows || [];
@@ -379,8 +378,8 @@ export class PostgresDatabase extends Database {
                 .filter(row => row.columns);
         
             const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => columns.split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name, "pgsql")}`);
+                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
+                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name as string, "pgsql")}`);
         
                 if (indexesToDrop.length > 0) {
                     queries.push({

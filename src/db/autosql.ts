@@ -1146,7 +1146,7 @@ export class AutoSQLHandler {
         if (!result.results?.length) return null;
         // The handle tracks the CALLER's shape; these would look like data downstream.
         return result.results
-            .map((r: DataRow) => r.column_name ?? r.COLUMN_NAME)
+            .map((r: DataRow) => (r.column_name ?? r.COLUMN_NAME) as string)
             .filter((c: string) => !isStagingMetaColumn(c));
     }
 
@@ -1165,7 +1165,7 @@ export class AutoSQLHandler {
         if (!result.success || !result.results?.length) return;
 
         for (const row of result.results) {
-            const name: string = row.table_name || row.TABLE_NAME;
+            const name = (row.table_name || row.TABLE_NAME) as string;
             // Session-keyed tables are supposed to outlive their creating run. Dropping one here
             // would delete the table a resume is about to adopt, and since this sweep is keyed on
             // the target, another session key's in-progress load into the same target too.
