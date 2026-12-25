@@ -70,6 +70,20 @@ Database.create({ ...config, ssl: { rejectUnauthorized: false } });
 - Pick **one** encrypted path — a direct TLS connection **or** an SSH tunnel (`sshConfig`), not both.
 - Works on **all three dialects**. MySQL/Postgres receive `ssl` as the driver's `ssl` object; **SQL Server** maps it automatically onto the `mssql` driver's `encrypt` / `trustServerCertificate` / `cryptoCredentialsDetails` (custom CA, mutual TLS, SNI) options — so the same `{ ca, rejectUnauthorized }` config works everywhere.
 
+### MySQL logins without TLS
+
+MySQL 8+ accounts use `caching_sha2_password` by default. Without TLS, the first login after a server restart or
+password change encrypts the password with a key the server sends. From 3.26.0 `mysql2` refuses to ask for
+that key unencrypted, because someone on the network path could substitute their own and read the
+password. The connection then fails with `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`. It can look intermittent, because
+a login the server has cached still works.
+
+- **Preferred:** set `ssl`.
+- **On a path you trust** (localhost, a private network, an SSH tunnel): set `allowPublicKeyRetrieval: true`.
+  An `sshConfig` tunnel needs this too, since the driver cannot see that the tunnel is encrypted.
+
+AutoSQL leaves the driver's default in place and never enables this for you.
+
 ## Operating safely (least-privilege / BYOD)
 
 AutoSQL is safe to run inside a database you don't own — e.g. a customer's server where it loads

@@ -17,6 +17,8 @@ export const DB_CONFIG: Record<string, DatabaseConfig> = fs.existsSync(CONFIG_PA
               database: "mysql",
               schema: "test_schema",
               port: 3306,
+              // The test server has no TLS, and a fresh container has no cached logins (docs/security.md).
+              allowPublicKeyRetrieval: true,
               updatePrimaryKey: true,
               addTimestamps: true
           },

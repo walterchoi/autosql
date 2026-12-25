@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
-import type { QueryInput, DatabaseConfig, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
+import type { QueryInput, QueryWithParams, DatabaseConfig, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
 import { validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
@@ -26,6 +26,13 @@ export function driverErrorCode(err: unknown): string | undefined {
     if (typeof code === "string") return code !== "" ? code : undefined;
     if (typeof code === "number") return String(code);
     return undefined;
+}
+
+export type ArrayInsertBuilder = (rows: unknown[][]) => QueryInput | null;
+
+/** True when every cell is null or a string that survives JSON and array encoding unchanged. */
+export function isPlainTextBatch(rows: unknown[][]): boolean {
+    return rows.every(row => row.every(cell => cell === null || (typeof cell === "string" && !cell.includes("\0") && cell.isWellFormed())));
 }
 
 export abstract class Database {
@@ -364,6 +371,31 @@ export abstract class Database {
         return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : caughtErrorMessage(_error), errorCode: driverErrorCode(_error) };
     }
 
+    /**
+     * True when START/COMMIT would add round trips but no guarantee: a lone SELECT or DDL statement is
+     * already atomic. A lone INSERT/UPDATE must NOT qualify — runTransaction retries, and without an
+     * explicit COMMIT an ambiguous connection loss could apply the rows twice (A15).
+     */
+    protected canAutocommit(queries: QueryWithParams[]): boolean {
+        // Nothing to run (e.g. every pending change is blocked by its opt-in flag), so nothing to commit.
+        if (queries.every(q => !q.query.trim())) return true;
+        return queries.length === 1
+            && /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(queries[0].query)
+            && isValidSingleQuery(queries[0].query);
+    }
+
+    /** Run one statement outside an explicit transaction, on the connection `acquireConnection` returned. */
+    protected executeAutocommit(query: QueryInput, client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
+        return this.executeQuery(query, client);
+    }
+
+    /** True when the dialect can send the whole transaction (START…COMMIT) as one message. */
+    protected canScriptTransaction(_queries: QueryWithParams[]): boolean { return false; }
+
+    protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
+        return Promise.reject(new Error("executeTransactionScript is not supported by this dialect."));
+    }
+
     public async runTransaction(queriesOrStrings: QueryInput[]): Promise<QueryResult> {
         const start = new Date();
         // Establishing the connection can fail (bad creds, host down, SSH tunnel failure). Keep it
@@ -390,6 +422,8 @@ export abstract class Database {
         // before each DDL and re-running would re-apply the already-committed DML.
         const containsDDL = queries.some(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query || ""));
         const maxAttempts = containsDDL ? 1 : MAX_QUERY_ATTEMPTS;
+        const autocommit = this.canAutocommit(queries);
+        const scripted = !autocommit && this.canScriptTransaction(queries);
 
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             let client: unknown;
@@ -401,16 +435,22 @@ export abstract class Database {
                 // dropped between establish and acquire must become a {success:false} QueryResult
                 // rather than an unhandled rejection, since callers rely on never-rejects (A16).
                 client = await this.acquireConnection();
-                await this.startTransaction(client);
+                if (scripted) {
+                    ({ rows: results, affectedRows: totalAffectedRows } = await this.executeTransactionScript(queries, client));
+                } else {
+                    if (!autocommit) await this.startTransaction(client);
 
-                for (const query of queries) {
-                    if (!query.query.trim()) continue;
-                    const { rows, affectedRows } = await this.executeQuery(query, client);
-                    results = results.concat(rows);
-                    totalAffectedRows += affectedRows || 0;
+                    for (const query of queries) {
+                        if (!query.query.trim()) continue;
+                        const { rows, affectedRows } = autocommit
+                            ? await this.executeAutocommit(query, client)
+                            : await this.executeQuery(query, client);
+                        results = results.concat(rows);
+                        totalAffectedRows += affectedRows || 0;
+                    }
+
+                    if (!autocommit) await this.commit(client);
                 }
-
-                await this.commit(client);
                 end = new Date();
                 return {
                     start,
@@ -422,7 +462,7 @@ export abstract class Database {
                 };
             } catch (error) {
                 this.error(`Transaction error (attempt ${attempt}/${maxAttempts}): ${error instanceof Error ? error.message : String(error)}`);
-                if (client) {
+                if (client && !autocommit) {
                     try {
                         await this.rollback(client);
                     } catch (rollbackError) {
@@ -570,6 +610,18 @@ export abstract class Database {
     public abstract getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput;
 
     public abstract getMaxConnections(): number;
+
+    /**
+     * A builder that sends one batch of sqlized rows as arrays instead of one placeholder per cell, or null
+     * when the dialect or table can't do that with results identical to the VALUES form. The builder itself
+     * returns null for a batch it can't represent exactly. Only for plain INSERTs into staging.
+     */
+    public getArrayInsertBuilder(_table: string, _columns: string[], _rowCount: number): Promise<ArrayInsertBuilder | null> {
+        return Promise.resolve(null);
+    }
+
+    /** Rows one plain INSERT should carry at most, whatever `insertStack` says (driver parameter limits). */
+    public getMaxRowsPerInsert(_columnCount: number): number { return Infinity; }
 
     /**
      * How many schema locks this instance holds (each pins a pool connection or transaction).

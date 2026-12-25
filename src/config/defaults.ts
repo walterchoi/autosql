@@ -10,6 +10,8 @@ export const DEFAULTS = {
     maxCompositeKeyColumns: 4,
     autoIndexing: true,
     preferCompositeKeys: false,
+    extendHintWithUniqueId: false,
+    minRowsForKeyInference: 0,
     inferUnique: true,
     inferAdditionalUniques: true,
     insertType: "UPDATE",

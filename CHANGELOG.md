@@ -1,3 +1,87 @@
+## [3.3.0] - 2026-12-25
+
+> **Performance and security.** One new option, no default changes in autosql itself. Figures and method: `docs/performance.md`.
+
+### ⚡ Performance
+- **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
+  table rows × load rows: 1,000 rows into a 100,000-row MySQL table took 42 s and now takes 0.15 s.
+- **SQL Server statements reuse their plans**, and staging batches are bound as one JSON parameter
+  (`OPENJSON`, compatibility level 130+). Postgres binds them as arrays (`unnest`). Both fall back to
+  `VALUES` for anything not provably equivalent.
+- **Fewer round trips:** no transaction around an empty group, a lone SELECT or a lone DDL statement;
+  Postgres sends all-DDL transactions as one message; MySQL adds a new table's indexes in one ALTER.
+- **Cheaper introspection, type inference, value conversion and composite-key search.**
+
+### 🐛 Bug Fixes
+- **SQL Server: a staged load of 100 rows failed above ~40 columns** ("exceeds the maximum allowed number of
+  4096 elements"). It now loads. `useStagingInsert: false` still has the limit.
+
+### 🔒 Security
+- **`mysql2` peer floor raised `^3.23.1` → `^3.25.0`** for GHSA-f763-mv98-7rv9 (SQL injection when the server
+  runs in the non-default `NO_BACKSLASH_ESCAPES` mode). **Upgrade `mysql2` alongside autosql.**
+  `mysql2` 3.26.0+ also refuses `caching_sha2_password` logins without TLS unless the server has that login
+  cached (`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`). Set `ssl`, or the new option below; `sshConfig` users need the
+  option. See `docs/security.md`.
+- **New `allowPublicKeyRetrieval` (MySQL).** Passed to `mysql2`; unset keeps the driver's default.
+- **SQL Server users should be on `tedious` 20.4.1 or later** (GHSA-2mw9-3rwf-qwcg, a malicious server can hang
+  the client). It comes with `mssql`; refresh your lockfile. The `mssql` peer range is unchanged.
+
+### 🔧 Development
+- Dev dependencies updated; `glob`, `minimatch` and `test-exclude` are overridden to their next majors to clear
+  advisories in Jest's tooling. `npm audit` reports 0. TypeScript stays on 6 until `ts-jest` and
+  `typescript-eslint` support 7.
+
+### Notes
+- MySQL column metadata now comes back in table order. The order was previously left to the query planner.
+
+## [3.2.0] - 2026-12-05
+
+> **Opt-in key validation and key-inference quality options, all additive.** Nothing changes unless
+> you set an option: `onDuplicateKey` defaults to `'last_wins'` (no check), `onNullKey` to
+> `'driver'` (the database decides), `extendHintWithUniqueId` to `false`, `minRowsForKeyInference`
+> to `0`, and `excludeKeyCandidates` to unset. Existing `predictIndexes` behaviour is byte-for-byte
+> unchanged by default.
+
+### ✨ Features
+- **`onDuplicateKey: 'last_wins' | 'error'`** on `autoSQL(…, options)` and `openStream(…, opts)`.
+  `'error'` fails the load with a typed `DuplicateKeyError { keyColumns, rowIndexes }` when two rows
+  of ONE `autoSQL` call (or one `write()` chunk) share a primary key, before any DDL or write. The
+  message and error carry column names and row indexes only, never a key value. `autoSQL` still
+  never throws, so the error arrives as `result.errorCode === 'AUTOSQL_DUPLICATE_KEY'` plus
+  `result.keyError`; `write()` rejects with the error itself. Keys compare as the database receives
+  them (`7` and `'7'` collide); collation and number-format collisions are not visible to it.
+- **`onNullKey: 'driver' | 'error'`.** `'error'` fails with `NullKeyError { keyColumns, rowIndexes }`
+  (`errorCode` `AUTOSQL_NULL_KEY`) for a `null`, `undefined`, `''`, `'null'` or `'\N'` key cell,
+  before any statement, identically on the per-row, staging and bulk-copy paths. It cannot see a
+  blank under a caller that hashes or encrypts the key before calling autosql: `''` has already
+  become a constant, non-null value.
+- **`extendHintWithUniqueId` (default `false`).** A `primaryKey` hint that is not unique on its own
+  (a constant tenant column) plus a lone unique `id` / `*_id` column becomes `{hint} + id` instead of
+  the hint alone, which merges every row of the tenant into one. Only an id-named column qualifies, so
+  the 3.1.0 guarantee holds: a unique metric is never dragged into a hinted key.
+- **`excludeKeyCandidates: string[]`.** Columns inference must never pick as a key, alone or in a
+  composite (random-IV ciphertext is perfectly unique and so the ideal false key). An explicit
+  `primaryKey` hint naming one still wins.
+- **`minRowsForKeyInference` (default `0`).** Below it, no key is inferred: the table is left keyless
+  (or gets the `surrogateKey`), an explicit hint is still honoured, and an existing table keeps its
+  live key.
+- **`DuplicateKeyError` and `NullKeyError`** are exported from the package root.
+
+### 📝 Documentation
+- **A re-sent stream page cannot be told from a source duplicate, and now that is written down.**
+  A stream keeps one row per key (the last staged) so a resumed run can re-send a page; the same
+  rule silently collapses a duplicate that is really in the source. `docs/streaming.md` has the
+  table, and `tests/resent-page-vs-source-duplicate-live.test.ts` pins every case on MySQL, Postgres
+  and SQL Server so a change is deliberate. Also pinned: a one-shot `autoSQL` with a source
+  duplicate is NOT deduplicated (MySQL keeps the last row; Postgres and SQL Server fail the
+  statement). `onDuplicateKey: 'error'` closes this only inside one `write()` chunk.
+
+### Not included
+- A driver-free `autosql/infer` entry point (the profile and key pick without `Database`, for a
+  Worker or browser consumer) needs `getMetaData`'s flag computation split out of `metadata.ts`. It
+  is a separate, optional release.
+- `autoSQLChunked` and `preview` do not take the key-validation options.
+
 ## [3.1.0] - 2026-11-11
 
 > **A caller-provided partial primary-key hint is no longer diluted by an unrelated column, and

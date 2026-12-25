@@ -67,7 +67,90 @@ export function applySurrogateKey(
     return { [name]: surrogateColumnDefinition(), ...metaData };
 }
 
-export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean): MetadataHeader {
+interface EncodedColumn { ids: Uint32Array; distinct: number }
+
+/** Map each row's cell to a small integer such that two cells share one exactly when their JSON is equal (A24). */
+function encodeColumn(data: DataRow[], column: string): EncodedColumn {
+    const ids = new Uint32Array(data.length);
+    const primitives = new Map<unknown, number>();
+    const objects = new Map<string, number>();
+    let distinct = 0;
+    for (let i = 0; i < data.length; i++) {
+        let cell: unknown = data[i][column] ?? null;
+        let map: Map<unknown, number> = primitives;
+        if (typeof cell === "number") {
+            if (!Number.isFinite(cell)) cell = null;
+        } else if (cell !== null && typeof cell !== "string" && typeof cell !== "boolean") {
+            const json = JSON.stringify([cell]);
+            cell = (JSON.parse(json) as unknown[])[0];
+            if (typeof cell === "object" && cell !== null) { cell = json; map = objects; }
+        }
+        let id = map.get(cell);
+        if (id === undefined) map.set(cell, id = distinct++);
+        ids[i] = id;
+    }
+    return { ids, distinct };
+}
+
+/**
+ * `isCombinationUnique` for many column sets over one dataset. Columns are encoded once, so a set is
+ * rejected by counting alone when it has fewer possible tuples than rows, and otherwise needs one
+ * integer lookup per row instead of a JSON tuple.
+ */
+function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
+    const encoded = new Map<string, EncodedColumn | null>();
+    const results = new Map<string, boolean>();
+    const encode = (column: string): EncodedColumn | null => {
+        let entry = encoded.get(column);
+        if (entry === undefined) {
+            // Unserialisable cell (e.g. a BigInt): defer to the reference check, which throws only if it reaches it.
+            try { entry = encodeColumn(data, column); } catch { entry = null; }
+            encoded.set(column, entry);
+        }
+        return entry;
+    };
+    const check = (columns: string[]): boolean => {
+        const cols: EncodedColumn[] = [];
+        let tuples = 1;
+        for (const column of columns) {
+            const entry = encode(column);
+            if (entry === null) return isCombinationUnique(data, columns);
+            cols.push(entry);
+            tuples *= entry.distinct;
+        }
+        if (tuples < data.length) return false;
+        if (tuples > Number.MAX_SAFE_INTEGER) return isCombinationUnique(data, columns);
+        const seen = new Set<number>();
+        for (let i = 0; i < data.length; i++) {
+            let key = 0;
+            for (const { ids, distinct } of cols) key = key * distinct + ids[i];
+            if (seen.has(key)) return false;
+            seen.add(key);
+        }
+        return true;
+    };
+    return (columns) => {
+        const id = JSON.stringify(columns);
+        let result = results.get(id);
+        if (result === undefined) results.set(id, result = check(columns));
+        return result;
+    };
+}
+
+/** Inference-only knobs for `predictIndexes` (none of them touch an explicit `primaryKey` hint). */
+export interface KeyInferenceOptions {
+    /** See `DatabaseConfig.extendHintWithUniqueId`. */
+    extendHintWithUniqueId?: boolean;
+    /** See `DatabaseConfig.excludeKeyCandidates`. */
+    excludeKeyCandidates?: string[];
+    /** See `DatabaseConfig.minRowsForKeyInference`. */
+    minRowsForKeyInference?: number;
+}
+
+/** A column named exactly "id" or ending in "_id". Anchored so words ending in "id" (paid, void, grid) don't match. */
+const ID_LIKE_NAME = /(^id$|_id$)/i;
+
+export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
     // P4: bound the composite-key search. Without a cap it tries every subset of pseudo-unique
     // columns (O(2^N)), each scanned over all rows — a real hang on a wide, key-less table.
     const maxComposite = Math.max(1, maxCompositeKeyColumns ?? 4);
@@ -75,6 +158,10 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data));
         const maxKeyLength = maxKeyLengthInput || DEFAULTS.maxKeyLength;
         let primaryKeyFound = false;
+        const excludedFromKey = new Set(inferenceOptions?.excludeKeyCandidates ?? []);
+        // Too few rows to say anything about uniqueness: leave the key to the hint (or to nothing).
+        const minRows = inferenceOptions?.minRowsForKeyInference ?? 0;
+        const inferenceSuppressed = minRows > 0 && (data?.length ?? 0) < minRows;
 
         const requiredPrimaryKeys: string[] = [];
         const potentialPrimaryKeys: string[] = [];
@@ -90,8 +177,11 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 for (const col in row) {
                     const v = row[col];
                     if (v === null || v === undefined) continue;
-                    const b = Buffer.byteLength(String(v), "utf8");
-                    if (b > (maxByteLenByColumn[col] ?? 0)) maxByteLenByColumn[col] = b;
+                    const text = typeof v === "string" ? v : String(v);
+                    const max = maxByteLenByColumn[col] ?? 0;
+                    if (text.length * 3 <= max) continue; // UTF-8 needs at most 3 bytes per UTF-16 unit
+                    const b = Buffer.byteLength(text, "utf8");
+                    if (b > max) maxByteLenByColumn[col] = b;
                 }
             }
         }
@@ -125,6 +215,9 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 } else {
                     requiredPrimaryKeys.push(columnName);
                 }
+            } else if (excludedFromKey.has(columnName)) {
+                // Never a key candidate (still indexed above): e.g. random-IV ciphertext is perfectly unique.
+                continue;
             } else if (column.unique && !column.allowNull) {
                 potentialPrimaryKeys.push(columnName);
             } else if ((column.pseudounique || column.categorical) && !column.allowNull) {
@@ -134,7 +227,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             }
         }
         
-        if (!primaryKeyFound) {
+        if (!primaryKeyFound && !inferenceSuppressed) {
             // Pick the one best-guess unique column by the old heuristic (exactly "id"/"_id", else
             // numeric, else shortest name). This alone has no notion of `requiredPrimaryKeys` — a
             // caller's partial key hint — so it must never be allowed to run BEFORE the composite
@@ -152,7 +245,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
                   // Prefer a key exactly "id" or ending in "_id". Anchored so words ending in "id"
                   // (paid, void, valid, grid, rapid) aren't mistaken for identifier columns.
-                  if (!idLikeKey && /(^id$|_id$)/i.test(key)) {
+                  if (!idLikeKey && ID_LIKE_NAME.test(key)) {
                     idLikeKey = key;
                   }
 
@@ -181,12 +274,20 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
             let selectedPrimaryKey: string[] | null = trySingleKeyFirst ? singleKeyFallback() : null;
 
+            // Opt-in: a hint that isn't unique alone (a constant tenant column) plus a lone unique
+            // id-named column. Name-gated on purpose: a unique metric must never join a hint (3.1.0).
+            if (!selectedPrimaryKey && hasRequiredHint && inferenceOptions?.extendHintWithUniqueId === true) {
+                const idKey = potentialPrimaryKeys.find(key => ID_LIKE_NAME.test(key));
+                if (idKey) selectedPrimaryKey = [...requiredPrimaryKeys, idKey];
+            }
+
             // If no unique column exists, try pseudo-unique combinations using data
             let foundUniqueCombination = false;
             const dateColumns = Object.keys(headers).filter(
-                col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true
+                col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
             );
 
+            const isUnique = createUniquenessChecker(data ?? []);
             if (!selectedPrimaryKey && data && data.length > 0) {
                 // Find the smallest set of pseudo-unique columns that together are unique
                 const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
@@ -195,7 +296,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (isCombinationUnique(data, fullCombo)) {
+                        if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;
                             break;
@@ -214,7 +315,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
     
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (isCombinationUnique(data, fullCombo)) {
+                        if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;
                             break;

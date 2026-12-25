@@ -6,6 +6,9 @@ import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
 const lit = (value: string | number | boolean) => escapeLiteral(value, "sqlserver");
 
+/** Row pairs (live x staged) up to which the pairwise conflict scan beats the indexed one. */
+const PAIRWISE_LIMIT = 100_000;
+
 // A namespace of related query builders, not a data constant — see no-extraneous-class.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const SqlServerIndexQueryBuilder = {
@@ -112,27 +115,32 @@ export const SqlServerIndexQueryBuilder = {
         const t1 = "t1";
         const t2 = "t2";
 
-        const conflictColumns = Object.entries(structure.uniques).map(([index_name, cols]) => {
-            const condition = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
-            const alias = index_name;
-
-            return `  SUM(CASE WHEN ${condition} THEN 1 ELSE 0 END) AS ${q(alias)}`;
-        });
-
-        // NULL-safe "distinct" test for T-SQL (no IS DISTINCT FROM): a column differs if the
-        // values are unequal, or exactly one side is NULL.
         const primaryMismatch = structure.primary.length
             ? structure.primary
                 .map(col => `((${t1}.${q(col)} <> ${t2}.${q(col)}) OR (${t1}.${q(col)} IS NULL AND ${t2}.${q(col)} IS NOT NULL) OR (${t1}.${q(col)} IS NOT NULL AND ${t2}.${q(col)} IS NULL))`)
                 .join(" OR ")
             : "1=0";
 
-        const query = `SELECT
-            ${conflictColumns.join(",\n")}
-            FROM ${schemaPrefix}${q(table)} ${t1}
-            JOIN ${schemaPrefix}${q(tempTable)} ${t2}
-            ON (${primaryMismatch});
-            `.trim();
+        const live = `${schemaPrefix}${q(table)}`;
+        const staged = `${schemaPrefix}${q(tempTable)}`;
+        const uniques = Object.entries(structure.uniques).map(([indexName, cols]) => ({
+            alias: q(indexName),
+            sameUnique: cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND "),
+        }));
+
+        // Join on the unique columns (indexed, near-linear) and filter on the PK mismatch. Joining on
+        // the mismatch itself visits every (live, staged) row pair, which is quadratic in load size.
+        const indexed = `SELECT ${uniques.map(({ alias, sameUnique }) =>
+            `(SELECT COUNT(*) FROM ${live} ${t1} JOIN ${staged} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${alias}`).join(", ")}`;
+        const pairwise = `SELECT ${uniques.map(({ alias, sameUnique }) =>
+            `SUM(CASE WHEN ${sameUnique} THEN 1 ELSE 0 END) AS ${alias}`).join(", ")} FROM ${live} ${t1} JOIN ${staged} ${t2} ON (${primaryMismatch})`;
+
+        // Joining a brand-new staging table on a column makes SQL Server build statistics for it (~10ms
+        // each), so for a handful of row pairs the plain pairwise scan wins. Same counts either way.
+        // EXEC so only the chosen branch is compiled; an unreadable row count falls to the safe branch.
+        const rowCount = (qualified: string) => `(SELECT SUM(rows) FROM sys.partitions WHERE object_id = OBJECT_ID(${escapeLiteral(qualified, "sqlserver")}) AND index_id IN (0, 1))`;
+        const exec = (sql: string) => `EXEC(N${escapeLiteral(sql, "sqlserver")})`;
+        const query = `IF ${rowCount(live)} * ${rowCount(staged)} <= ${PAIRWISE_LIMIT} ${exec(pairwise)} ELSE ${exec(indexed)};`;
 
         return {
             query,

@@ -1,9 +1,10 @@
 import crypto from "crypto";
-import type { Pool, PoolClient } from "pg";
+import type { Pool, PoolClient, QueryResult as PgResult } from "pg";
 import type * as pg from "pg";
-import { Database } from "./database";
+import { Database, isPlainTextBatch } from "./database";
+import type { ArrayInsertBuilder } from "./database";
 import { PGSQL_PERMANENT_ERRORS } from './permanentErrors/pgsql';
-import type { QueryInput, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { PGSQL_CONFIG } from "./config/pgsqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
 import { escapeIdentifier, escapeLiteral } from './utils/escape';
@@ -16,6 +17,8 @@ import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = PGSQL_CONFIG
+
+const ARRAY_INSERT_MIN_ROWS = 300;
 
 export class PostgresDatabase extends Database {
     private schemaLockConnections: Map<string, PoolClient> = new Map();
@@ -261,6 +264,50 @@ export class PostgresDatabase extends Database {
         } finally {
             if (!pinned && conn) conn.release();
         }
+    }
+
+    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
+        // Costs a catalog lookup, so it only pays from a few statements up.
+        if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
+        const schema = this.getConfig().schema;
+        const target = `${schema ? `${escapeIdentifier(schema, "pgsql")}.` : ""}${escapeIdentifier(table, "pgsql")}`;
+        // The column's REAL type, never the inferred one: a VALUES placeholder is parsed as the column's
+        // type, and casting to anything else could round or reject differently. Typmod -1 matters too:
+        // format_type(bpchar, NULL) is `character`, which as a cast means character(1).
+        const result = await this.runQuery({
+            query: `SELECT a.attname AS name, format_type(a.atttypid, -1) AS type FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND t.typtype IN ('b', 'e') AND t.typcategory <> 'A'`,
+            params: [target],
+        });
+        const types = new Map((result.results ?? []).map(row => [String(row.name), String(row.type)]));
+        if (!result.success || columns.some(column => !types.has(column))) return null;
+        const query = `INSERT INTO ${target} (${columns.map(c => escapeIdentifier(c, "pgsql")).join(", ")}) `
+            + `SELECT * FROM unnest(${columns.map((c, i) => `$${i + 1}::${types.get(c) ?? ""}[]`).join(", ")})`;
+        return (rows) => isPlainTextBatch(rows) ? { query, params: columns.map((_, i) => rows.map(row => row[i])) } : null;
+    }
+
+    // The simple protocol takes several statements per message but no bound parameters. Limited to DDL
+    // and INSERT…SELECT, the shapes autosql generates in multi-statement groups.
+    protected canScriptTransaction(queries: QueryWithParams[]): boolean {
+        return queries.length > 0
+            && queries.every(q => !q.params?.length && /^\s*(create|alter|drop|insert)\b/i.test(q.query));
+    }
+
+    protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number }> {
+        // "\n;" so a statement ending in a line comment, or lacking its own semicolon, still terminates.
+        const script = `START TRANSACTION;\n${queries.map(q => q.query).join("\n;\n")}\n;`;
+        // A group that writes rows is retried after a lost connection, so its COMMIT must wait until the
+        // rows are acknowledged: a server already holding it could commit alone and the retry would insert
+        // again (A15). An all-DDL group runs exactly once, so its COMMIT can travel with it.
+        const writesRows = queries.some(q => /^\s*insert\b/i.test(q.query));
+        const results = await client.query(writesRows ? script : `${script}\nCOMMIT;`) as unknown as PgResult<DataRow>[];
+        let rows: DataRow[] = [];
+        let affectedRows = 0;
+        for (const r of results) {
+            if (r.rows.length) rows = rows.concat(r.rows);
+            affectedRows += r.rowCount ?? r.rows.length;
+        }
+        if (writesRows) await this.commit(client);
+        return { rows, affectedRows };
     }
 
     getCreateSchemaQuery(schemaName: string): QueryInput {

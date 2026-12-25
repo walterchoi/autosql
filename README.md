@@ -82,6 +82,7 @@ For a dry run that reports what a load **would** do without writing anything, se
 
 - **Automatic schema inference & evolution** — types, primary/composite keys, unique and pseudo-unique constraints, indexes, locale-aware number parsing, and safe `ALTER TABLE` diffing. See [Configuration](docs/configuration.md).
 - **Streaming & large datasets** — `openStream` for chunked writes with resumable staging across runs (cursors included), and `autoSQLChunked` for `AsyncIterable` sources. See [Streaming & large datasets](docs/streaming.md).
+- **Key validation** — opt-in `onDuplicateKey: 'error'` / `onNullKey: 'error'` fail a load on a duplicate or blank primary key before anything is written, naming columns and row indexes (never a value). See [Key validation](docs/api.md#key-validation), and read [how a re-sent stream page differs from a source duplicate](docs/streaming.md#a-re-sent-page-versus-a-source-duplicate) first: a stream silently keeps one row per key.
 - **Schema history, drift detection & multi-writer safety** — an audit trail of every DDL change, with advisory locks to serialize concurrent schema changes. See [Schema history & multi-writer safety](docs/schema-history.md).
 - **Security & safe operation** — SSH tunneling, TLS, and least-privilege/BYOD guarantees (nothing outside your configured schema, no destructive DDL by default). See [Security & safe operation](docs/security.md).
 - **Graceful degradation** — an opt-in rejected-rows table so one bad row doesn't sink a whole batch, plus run auditing and structured per-run metrics.

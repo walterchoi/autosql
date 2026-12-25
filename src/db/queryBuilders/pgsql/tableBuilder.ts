@@ -211,65 +211,54 @@ export const PostgresTableQueryBuilder = {
     },
 
     getTableMetaDataQuery(schema: string, table: string): QueryInput {
+        // Reads pg_catalog directly: planning INFORMATION_SCHEMA.COLUMNS costs more than running it.
+        // The expressions, relkind filter and privilege check are copied from that view's definition.
+        // attgenerated goes through jsonb because the column only exists from Postgres 12.
         return {
-            query: `SELECT 
-                    DISTINCT ON (c.COLUMN_NAME) 
-                    c.COLUMN_NAME, 
-                    c.DATA_TYPE,
-                    c.COLUMN_DEFAULT,
+            query: `SELECT
+                    a.attname AS COLUMN_NAME,
                     CASE
-                        WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NOT NULL THEN CONCAT(c.NUMERIC_PRECISION,',',c.NUMERIC_SCALE)
-                        WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NULL THEN c.NUMERIC_PRECISION::varchar
-                        WHEN c.CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN c.CHARACTER_MAXIMUM_LENGTH::varchar
-                        ELSE NULL
+                        WHEN COALESCE(bt.typelem, t.typelem) <> 0 AND COALESCE(bt.typlen, t.typlen) = -1 THEN 'ARRAY'
+                        WHEN COALESCE(bt.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace THEN format_type(COALESCE(bt.oid, a.atttypid), NULL)
+                        ELSE 'USER-DEFINED'
+                    END AS DATA_TYPE,
+                    CASE WHEN COALESCE(to_jsonb(a) ->> 'attgenerated', '') = '' THEN pg_get_expr(ad.adbin, ad.adrelid) END AS COLUMN_DEFAULT,
+                    CASE
+                        WHEN l.prec IS NOT NULL AND l.scale IS NOT NULL THEN CONCAT(l.prec, ',', l.scale)
+                        WHEN l.prec IS NOT NULL THEN l.prec::varchar
+                        ELSE l.chars::varchar
                     END AS LENGTH,
-                    c.IS_NULLABLE, 
-                    CASE 
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM pg_index pi 
-                            JOIN pg_attribute pa ON pa.attrelid = pi.indrelid 
-                            AND pa.attnum = ANY(pi.indkey) 
-                            AND pa.attname = c.COLUMN_NAME
-                            WHERE pi.indrelid = t.oid 
-                            AND pi.indisprimary = TRUE
-                        ) THEN 'PRIMARY'
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM pg_constraint pc 
-                            JOIN pg_attribute pa ON pa.attrelid = pc.conrelid 
-                            AND pa.attnum = ANY(pc.conkey)
-                            AND pa.attname = c.COLUMN_NAME
-                            WHERE pc.conrelid = t.oid 
-                            AND pc.contype = 'u'
-                        ) THEN 'UNIQUE'
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM pg_index pi
-                            JOIN pg_attribute pa ON pa.attrelid = pi.indrelid 
-                            AND pa.attnum = ANY(pi.indkey) 
-                            AND pa.attname = c.COLUMN_NAME
-                            WHERE pi.indrelid = t.oid 
-                            AND pi.indisunique = FALSE
-                            AND pi.indisprimary = FALSE
-                        ) THEN 'INDEX'
-                        ELSE NULL
+                    CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS IS_NULLABLE,
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisprimary) THEN 'PRIMARY'
+                        WHEN EXISTS (SELECT 1 FROM pg_constraint pc WHERE pc.conrelid = c.oid AND a.attnum = ANY(pc.conkey) AND pc.contype = 'u') THEN 'UNIQUE'
+                        WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND NOT pi.indisunique AND NOT pi.indisprimary) THEN 'INDEX'
                     END AS COLUMN_KEY,
                     (
-                        SELECT string_agg(DISTINCT i.relname, ',' ORDER BY i.relname)
+                        SELECT string_agg(i.relname, ',' ORDER BY i.relname)
                         FROM pg_index ix
                         JOIN pg_class i ON i.oid = ix.indexrelid
-                        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
-                        WHERE ix.indrelid = t.oid
-                          AND ix.indisunique = TRUE
-                          AND ix.indisprimary = FALSE
-                          AND a.attname = c.COLUMN_NAME
+                        WHERE ix.indrelid = c.oid AND a.attnum = ANY(ix.indkey) AND ix.indisunique AND NOT ix.indisprimary
                     ) AS UNIQUE_INDEX_NAME
-                FROM INFORMATION_SCHEMA.COLUMNS AS c
-                LEFT JOIN pg_class AS t
-                    ON t.relname = c.TABLE_NAME
-                    AND t.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = c.TABLE_SCHEMA)
-                WHERE c.TABLE_SCHEMA = $1 AND c.TABLE_NAME = $2;
+                FROM pg_namespace n
+                JOIN pg_class c ON c.relnamespace = n.oid
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                JOIN pg_type t ON t.oid = a.atttypid
+                LEFT JOIN pg_type bt ON t.typtype = 'd' AND bt.oid = t.typbasetype
+                LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                CROSS JOIN LATERAL (
+                    SELECT information_schema._pg_truetypid(a.*, t.*) AS typid, information_schema._pg_truetypmod(a.*, t.*) AS typmod
+                ) y
+                CROSS JOIN LATERAL (
+                    SELECT information_schema._pg_numeric_precision(y.typid, y.typmod) AS prec,
+                           information_schema._pg_numeric_scale(y.typid, y.typmod) AS scale,
+                           information_schema._pg_char_max_length(y.typid, y.typmod) AS chars
+                ) l
+                WHERE n.nspname = $1 AND c.relname = $2
+                  AND c.relkind IN ('r', 'v', 'f', 'p')
+                  AND NOT pg_is_other_temp_schema(n.oid)
+                  AND (pg_has_role(c.relowner, 'USAGE') OR has_column_privilege(c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))
+                ORDER BY a.attname;
                 `,
             params: [schema, table],
         };

@@ -4,7 +4,7 @@ import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket 
 import type * as mysql2 from "mysql2/promise";
 import { Database } from "./database";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
-import type { QueryInput, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
@@ -17,6 +17,26 @@ import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
 import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = MYSQL_CONFIG
+
+const CREATE_INDEX = /^CREATE INDEX (`(?:[^`]|``)+`) ON ((?:`(?:[^`]|``)+`\.)?`(?:[^`]|``)+`) (\(`(?:[^`]|``)+`\));$/;
+
+/**
+ * Rewrite autosql's `CREATE TABLE` + N×`CREATE INDEX` list so the indexes are added by one ALTER: each
+ * MySQL DDL statement is its own durable commit. Null when the list is any other shape.
+ */
+function foldCreateIndexes(queries: QueryInput[]): QueryInput[] | null {
+    const texts = queries.map(query => typeof query === "string" ? query : query.query);
+    if (texts.length < 3 || !texts[0].startsWith("CREATE TABLE IF NOT EXISTS ")) return null;
+    const indexes = texts.slice(1).map(text => CREATE_INDEX.exec(text));
+    const clauses: string[] = [];
+    let table = "";
+    for (const match of indexes) {
+        if (!match || (table !== "" && match[2] !== table)) return null;
+        table = match[2];
+        clauses.push(`ADD INDEX ${match[1]} ${match[3]}`);
+    }
+    return [queries[0], { query: `ALTER TABLE ${table} ${clauses.join(", ")};`, params: [] }];
+}
 
 export class MySQLDatabase extends Database {
     private schemaLockConnections: Map<string, PoolConnection> = new Map();
@@ -64,6 +84,7 @@ export class MySQLDatabase extends Database {
                 // `ssl: false` == omitting it (plaintext/driver default); only truthy `ssl` is threaded.
                 // mysql2 rejects `ssl: true`, so normalise it to `{}`.
                 ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
+                ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
                 ...(this.config.sshStream ? { stream: this.config.sshStream } : {})
             });
             return Promise.resolve();
@@ -266,6 +287,22 @@ export class MySQLDatabase extends Database {
         } finally {
             if (!pinned && conn) conn.release();
         }
+    }
+
+    // MySQL commits implicitly before and after every DDL statement, so START/COMMIT around an all-DDL
+    // group never made it atomic; it only cost two round trips.
+    protected canAutocommit(queries: QueryWithParams[]): boolean {
+        return super.canAutocommit(queries)
+            || (queries.length > 0 && queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query) && isValidSingleQuery(q.query)));
+    }
+
+    public async runTransaction(queriesOrStrings: QueryInput[]): Promise<QueryResult> {
+        const folded = foldCreateIndexes(queriesOrStrings);
+        if (folded === null) return super.runTransaction(queriesOrStrings);
+        const result = await super.runTransaction(folded);
+        // One bad index fails the whole ALTER. Replaying the original list (its CREATE TABLE is IF NOT
+        // EXISTS) leaves exactly the indexes and error that statement-by-statement execution would.
+        return result.success ? result : super.runTransaction(queriesOrStrings);
     }
 
     getCreateSchemaQuery(schemaName: string): QueryInput {

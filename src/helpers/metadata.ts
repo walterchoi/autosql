@@ -98,6 +98,62 @@ export function fillColumnDefaults(schema: MetadataHeader): MetadataHeader {
     return result;
 }
 
+interface ColumnState {
+    column: string;
+    meta: ColumnDefinition;
+    interim: metaDataInterim[string];
+    forceString: boolean;
+    /** Primitive raw values already processed; null once the column proves mostly distinct. */
+    seen: Set<unknown> | null;
+    repeats: number;
+}
+
+// Distinct values after which a column with fewer repeats than this stops paying for its `seen` set.
+const SEEN_TRIAL = 512;
+
+function rememberValue(state: ColumnState, value: unknown): void {
+    if (state.seen === null || typeof value === "object") return;
+    state.seen.add(value);
+    if (state.seen.size >= SEEN_TRIAL && state.repeats < state.seen.size) state.seen = null;
+}
+
+function trackTextLength(interim: metaDataInterim[string], text: string): void {
+    if (text.length > interim.length) interim.length = text.length;
+    // UTF-8 needs at most 3 bytes per UTF-16 unit, so most values can't raise the max: skip measuring.
+    if (text.length * 3 > interim.byteLength) {
+        interim.byteLength = Math.max(interim.byteLength, Buffer.byteLength(text, "utf8"));
+    }
+}
+
+/** Fold one typed value into the column's running length/precision maxes. */
+function trackLengths(interim: metaDataInterim[string], value: unknown, type: string, config: DatabaseConfig, decimalScaleCap: number): void {
+    // `exponent` is a specialInt but normalizeNumber() returns null for "1.23e10", so the
+    // numeric length branch would compute a bogus decimal length. It maps to a no-length
+    // DOUBLE anyway, so route it to the plain string-length branch.
+    if (!NUMERIC_LENGTH_TYPES.has(type)) {
+        trackTextLength(interim, stringifyUnknown(value));
+        return;
+    }
+    const valueStr = normalizeNumber(value, config.thousandsSeparator, config.decimalSeparator) || stringifyUnknown(value).trim();
+    // Digits between the first and second dot, matching split(".")[1] for non-canonical text.
+    const dot = valueStr.indexOf(".");
+    const nextDot = dot === -1 ? -1 : valueStr.indexOf(".", dot + 1);
+    const decimalLen = dot === -1 ? 0 : (nextDot === -1 ? valueStr.length : nextDot) - dot - 1;
+    const integerLen = dot === -1 ? valueStr.length : dot;
+    interim.intLen = Math.max(interim.intLen ?? 0, integerLen);
+    interim.decimal = Math.max(interim.decimal, decimalLen);
+    interim.trueMaxDecimal = Math.max(interim.trueMaxDecimal, interim.decimal);
+    interim.decimal = Math.min(interim.decimal, decimalScaleCap);
+
+    // Precision = max integer digits + max scale, tracked as independent running maxes
+    // (summing this row's integer length with the running scale under-counts when the
+    // widest-integer and widest-scale values are different rows, e.g. decimal(3,2)
+    // overflowing on 10.5).
+    interim.length = Math.max(interim.length, interim.intLen + interim.decimal);
+}
+
+const NUMERIC_LENGTH_TYPES = new Set([...GROUPINGS.intGroup, ...GROUPINGS.specialIntGroup].filter(t => t !== "exponent"));
+
 // Entirely synchronous (type inference over an in-memory array), but callers rely on the
 // exported getDataHeaders() rejecting rather than throwing — so it's wrapped below instead of
 // exported directly.
@@ -162,46 +218,44 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         if (ambiguitySeparatorColumn !== null) ambiguousSeparatorColumns.add(ambiguitySeparatorColumn);
     };
 
-    for (const row of sampleData) {
-        const rowColumns = Object.keys(row);
-        rowColumns.forEach(column => allColumns.add(column))
-        for (const column of allColumns) {
-            const value = row[column]
+    // One record per column in first-seen order, holding what the per-value loop needs so it does no
+    // keyed lookups. `interim`/`meta` are the same objects as metaDataInterim[column]/metaData[column].
+    const columnStates: ColumnState[] = [];
+    const trackColumns = (rowColumns: string[]) => {
+        for (const column of rowColumns) {
+            if (allColumns.has(column)) continue;
+            allColumns.add(column);
+            const meta: ColumnDefinition = {
+                type: null, length: 0, allowNull: false, unique: false, index: false,
+                pseudounique: false, primary: false, autoIncrement: false, default: undefined, decimal: 0
+            };
+            const interim: metaDataInterim[string] = {
+                uniqueSet: new Set(), uniqueSaturated: false, valueCount: 0, nullCount: 0, types: new Set(),
+                length: 0, byteLength: 0, decimal: 0, trueMaxDecimal: 0, intLen: 0
+            };
+            metaData[column] = meta;
+            metaDataInterim[column] = interim;
+            columnStates.push({ column, meta, interim, forceString: forceStringSet.has(column), seen: new Set(), repeats: 0 });
+        }
+    };
 
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key (column may be new to metaData/metaDataInterim); noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
-            if(metaData[column] == undefined) {
-                metaData[column] = {
-                    type: null,
-                    length: 0,
-                    allowNull: false,
-                    unique: false,
-                    index: false,
-                    pseudounique: false,
-                    primary: false,
-                    autoIncrement: false,
-                    default: undefined,
-                    decimal: 0
-                }
-            }
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same lazy-init case as metaData above.
-            if(metaDataInterim[column] == undefined) {
-                metaDataInterim[column] = {
-                    uniqueSet: new Set(),
-                    uniqueSaturated: false,
-                    valueCount: 0,
-                    nullCount: 0,
-                    types: new Set(),
-                    length: 0,
-                    byteLength: 0,
-                    decimal: 0,
-                    trueMaxDecimal: 0,
-                    intLen: 0
-                }
-            }
+    for (const row of sampleData) {
+        trackColumns(Object.keys(row));
+        for (const state of columnStates) {
+            const { column, interim } = state;
+            const value: unknown = row[column];
 
             if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
-                metaData[column].allowNull = true;
-                metaDataInterim[column].nullCount++;
+                state.meta.allowNull = true;
+                interim.nullCount++;
+                continue;
+            }
+
+            // Everything below is idempotent per distinct value except this count, so a primitive the
+            // column has already processed needs nothing more.
+            if (state.seen?.has(value)) {
+                interim.valueCount++;
+                state.repeats++;
                 continue;
             }
 
@@ -209,56 +263,29 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             assertBooleanColumn(column, value);
 
             // forceStringColumns: skip type inference, track only raw string length
-            if (forceStringSet.has(column)) {
-                const strValue = String(value);
-                metaDataInterim[column].valueCount++;
-                if (!metaDataInterim[column].uniqueSaturated) {
-                    metaDataInterim[column].uniqueSet.add(strValue);
-                    if (metaDataInterim[column].uniqueSet.size >= uniqueSetCap) {
-                        metaDataInterim[column].uniqueSaturated = true;
-                    }
+            if (state.forceString) {
+                const strValue = stringifyUnknown(value);
+                interim.valueCount++;
+                if (!interim.uniqueSaturated) {
+                    interim.uniqueSet.add(strValue);
+                    if (interim.uniqueSet.size >= uniqueSetCap) interim.uniqueSaturated = true;
                 }
-                metaDataInterim[column].length = Math.max(metaDataInterim[column].length, strValue.length);
-                metaDataInterim[column].byteLength = Math.max(metaDataInterim[column].byteLength, Buffer.byteLength(strValue, "utf8"));
+                trackTextLength(interim, strValue);
+                rememberValue(state, value);
                 continue;
             }
 
             ambiguitySeparatorColumn = column;
             const type = predictType(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator, noteAmbiguousSeparator)
             if(!type) continue;
-            const sqlizedValue = sqlize(value, type, dialectConfig, databaseConfig)
-            metaDataInterim[column].valueCount++;
-            if (!metaDataInterim[column].uniqueSaturated) {
-                metaDataInterim[column].uniqueSet.add(sqlizedValue);
-                if (metaDataInterim[column].uniqueSet.size >= uniqueSetCap) {
-                    metaDataInterim[column].uniqueSaturated = true;
-                }
+            interim.valueCount++;
+            if (!interim.uniqueSaturated) {
+                interim.uniqueSet.add(sqlize(value, type, dialectConfig, databaseConfig));
+                if (interim.uniqueSet.size >= uniqueSetCap) interim.uniqueSaturated = true;
             }
-            metaDataInterim[column].types.add(type);
-            // `exponent` is a specialInt but normalizeNumber() returns null for "1.23e10", so the
-            // numeric length branch would compute a bogus decimal length. It maps to a no-length
-            // DOUBLE anyway, so route it to the plain string-length branch.
-            if ((GROUPINGS.intGroup.includes(type) || GROUPINGS.specialIntGroup.includes(type)) && type !== "exponent") {
-                let valueStr = normalizeNumber(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
-                if(!valueStr) {
-                    valueStr = String(value).trim();
-                }
-                const decimalLen = valueStr.includes(".") ? valueStr.split(".")[1].length : 0;
-                const integerLen = valueStr.split(".")[0].length;
-                metaDataInterim[column].intLen = Math.max(metaDataInterim[column].intLen ?? 0, integerLen);
-                metaDataInterim[column].decimal = Math.max(metaDataInterim[column].decimal, decimalLen);
-                metaDataInterim[column].trueMaxDecimal = Math.max(metaDataInterim[column].trueMaxDecimal, metaDataInterim[column].decimal, decimalLen);
-                metaDataInterim[column].decimal = Math.min(metaDataInterim[column].decimal, decimalScaleCap);
-
-                // Precision = max integer digits + max scale, tracked as independent running maxes
-                // (summing this row's integer length with the running scale under-counts when the
-                // widest-integer and widest-scale values are different rows, e.g. decimal(3,2)
-                // overflowing on 10.5).
-                metaDataInterim[column].length = Math.max(metaDataInterim[column].length, (metaDataInterim[column].intLen ?? 0) + metaDataInterim[column].decimal);
-            } else {
-                metaDataInterim[column].length = Math.max(metaDataInterim[column].length, String(value).length);
-                metaDataInterim[column].byteLength = Math.max(metaDataInterim[column].byteLength, Buffer.byteLength(String(value), "utf8"));
-            }
+            interim.types.add(type);
+            trackLengths(interim, value, type, databaseConfig, decimalScaleCap);
+            rememberValue(state, value);
         }
     }
 
@@ -383,25 +410,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             const valueType = predictType(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
             if(!valueType) continue;
             metaDataInterim[column].types.add(valueType);
-            if ((GROUPINGS.intGroup.includes(valueType) || GROUPINGS.specialIntGroup.includes(valueType)) && valueType !== "exponent") {
-                let valueStr = normalizeNumber(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
-                if(!valueStr) {
-                    valueStr = String(value).trim();
-                }
-                const decimalLen = valueStr.includes(".") ? valueStr.split(".")[1].length : 0;
-                const integerLen = valueStr.split(".")[0].length;
-
-                metaDataInterim[column].intLen = Math.max(metaDataInterim[column].intLen ?? 0, integerLen);
-                metaDataInterim[column].decimal = Math.max(metaDataInterim[column].decimal, decimalLen);
-                metaDataInterim[column].trueMaxDecimal = Math.max(metaDataInterim[column].trueMaxDecimal, metaDataInterim[column].decimal, decimalLen);
-                metaDataInterim[column].decimal = Math.min(metaDataInterim[column].decimal, decimalScaleCap);
-
-                // Precision = max integer digits + max scale (independent running maxes); see sample-loop comment above.
-                metaDataInterim[column].length = Math.max(metaDataInterim[column].length, (metaDataInterim[column].intLen ?? 0) + metaDataInterim[column].decimal);
-            } else {
-                metaDataInterim[column].length = Math.max(metaDataInterim[column].length, String(value).length);
-                metaDataInterim[column].byteLength = Math.max(metaDataInterim[column].byteLength, Buffer.byteLength(String(value), "utf8"));
-            }
+            trackLengths(metaDataInterim[column], value, valueType, databaseConfig, decimalScaleCap);
         }
     }
 
@@ -513,7 +522,11 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         const effectivePrimaryKey = primaryKey || validatedConfig.primaryKey;
         let metaData : MetadataHeader
         if(validatedConfig.autoIndexing) {
-            metaData = predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys)
+            metaData = predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys, {
+                extendHintWithUniqueId: validatedConfig.extendHintWithUniqueId,
+                excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
+                minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
+            })
         } else {
             metaData = headers
         }
