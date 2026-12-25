@@ -8,6 +8,7 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
     const db: any = {
         getConfig: () => ({ useStagingInsert: true, addHistory: false }),
         error: dbError,
+        runWithSignal: (_signal: any, fn: any) => fn(),
     };
     const removeStagingTables = overrides.removeStagingTablesThrows
         ? jest.fn().mockRejectedValue(overrides.removeStagingTablesThrows)

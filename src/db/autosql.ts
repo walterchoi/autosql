@@ -7,7 +7,7 @@ import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryRe
 import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
-import { DuplicateKeyError, NullKeyError } from "../errors";
+import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
 import { HistoryCoordinator } from "./historyCoordinator";
@@ -90,14 +90,13 @@ export class AutoSQLHandler {
     async preview(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<AutoSQLPreview> {
         const separators = this.resolveSeparatorConsensus(data);
         const dateOrders = resolveDateOrders(data, this.db.getConfig());
-        return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
+        return this.db.runWithReport(report => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
             const insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
             const config = this.db.getConfig();
             const numberFormat = (config.thousandsSeparator !== undefined && config.decimalSeparator !== undefined)
                 ? { thousands: config.thousandsSeparator, decimal: config.decimalSeparator }
                 : undefined;
 
-            // TODO: surface the per-column A24c ambiguity warning here. Needs a way to capture log output.
             const tables: TablePreview[] = [];
             for (const input of insertInput) {
                 const { currentMetaData, tableExists } = await this.fetchTableMetadata(input.table);
@@ -122,8 +121,8 @@ export class AutoSQLHandler {
                     blockedChanges: this.deriveBlockedChanges(changes, config),
                 });
             }
-            return { tables, numberFormat, rowCount: Array.isArray(data) ? data.length : 0 };
-        })));
+            return { tables, numberFormat, rowCount: Array.isArray(data) ? data.length : 0, warnings: report.summary().warnings };
+        }))));
     }
 
     // Same gates as warnBlockedSchemaChanges, so a preview flags what a load would refuse.
@@ -483,6 +482,10 @@ export class AutoSQLHandler {
             newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
             newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey);
         }
+        const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
+        const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
+        const report = this.db.getReport();
+        if (report) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
         // Sticky to the existing table, so re-ingestion stays idempotent.
         newMetaData = applySurrogateKey(newMetaData, currentMetaData, this.db.getConfig());
         this.db.updateTableMetadata(table, newMetaData, "metaData");
@@ -766,7 +769,22 @@ export class AutoSQLHandler {
         return nestedInputs;
     } 
     
+    /** Adds what the load had to report, whether it succeeded or not. */
+    withReport(signal: AbortSignal | undefined, load: () => Promise<QueryResult>): Promise<QueryResult> {
+        return this.db.runWithSignal(signal, () => this.db.runWithReport(async report => {
+            const result = { ...await load(), ...report.summary() };
+            // Every failure after an abort is a consequence of it, whatever the statement in progress reported.
+            if (result.success || !signal?.aborted || result.errorCode === COMMIT_UNKNOWN) return result;
+            const { message, code } = new LoadAbortedError();
+            return { ...result, error: message, errorCode: code };
+        }));
+    }
+
     async autoSQL(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
+        return this.withReport(options?.signal, () => this.loadRows(table, data, schema, primaryKey, options));
+    }
+
+    private async loadRows(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
       // Resolved once, before inference, so staging, inserts and workers all parse numbers the same way.
       const separators = this.resolveSeparatorConsensus(data);
       const dateOrders = Array.isArray(data) ? resolveDateOrders(data, this.db.getConfig()) : {};
@@ -874,7 +892,7 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
+            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, errorCode });
             const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
             return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode, ...(keyError && { keyError }) };
         }
@@ -887,8 +905,13 @@ export class AutoSQLHandler {
         table: string,
         chunks: AsyncIterable<DataRow[]>,
         schema?: string,
-        primaryKey?: string[]
+        primaryKey?: string[],
+        options?: { signal?: AbortSignal }
     ): Promise<QueryResult> {
+        return this.withReport(options?.signal, () => this.loadChunks(table, chunks, schema, primaryKey));
+    }
+
+    private async loadChunks(table: string, chunks: AsyncIterable<DataRow[]>, schema?: string, primaryKey?: string[]): Promise<QueryResult> {
       return this.db.runWithSchema(schema, async () => {
         const start = new Date();
 
@@ -1025,12 +1048,13 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            await writeRunAudit(this.db, { table, success: false, rows: totalRows, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!this.db.getConfig().useStagingInsert, bulkLoad: !!this.db.getConfig().bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
+            await writeRunAudit(this.db, { table, success: false, rows: totalRows, affectedRows: totalAffectedRows, durationMs, rowsPerSecond: 0, staged: !!this.db.getConfig().useStagingInsert, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
+            // Earlier chunks are already committed.
             return {
                 start,
                 end,
                 duration: durationMs,
-                affectedRows: 0,
+                affectedRows: totalAffectedRows,
                 success: false,
                 error: error instanceof Error ? error.message : String(error),
                 errorCode

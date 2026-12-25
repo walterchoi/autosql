@@ -58,6 +58,8 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             stagingPrefix: DEFAULTS.stagingPrefix,
             historyTableSuffix: DEFAULTS.historyTableSuffix,
             sanitizeInvalidChars: DEFAULTS.sanitizeInvalidChars,
+            redactErrors: DEFAULTS.redactErrors,
+            onKeyCollision: DEFAULTS.onKeyCollision,
             bulkLoad: DEFAULTS.bulkLoad,
             upgradeCharset: DEFAULTS.upgradeCharset,
             surrogateKey: DEFAULTS.surrogateKey,
@@ -89,6 +91,9 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
         }
         if (merged.categorical !== undefined && (merged.categorical <= 0 || merged.categorical >= 1)) {
             throw new Error("categorical must be between 0 (exclusive) and 1 (exclusive).");
+        }
+        if (merged.onKeyCollision === "error" && !merged.useStagingInsert) {
+            throw new Error("onKeyCollision: 'error' requires useStagingInsert to be enabled.");
         }
         if (merged.addHistory && !merged.useStagingInsert) {
             throw new Error("addHistory requires useStagingInsert to be enabled.");
@@ -909,12 +914,18 @@ function compiledRules(rules: SqlizeRule[], type: string): CompiledRule[] {
     return compiled;
 }
 
+const NULL_VALUES = ["", "null", "\\N"];
+
+export function isNullValue(value: unknown, config?: DatabaseConfig): boolean {
+    return value === null || value === undefined || (typeof value === "string" && (config?.nullValues ?? NULL_VALUES).includes(value));
+}
+
 /** What a column without a declared precision keeps. The rest is cut, because the server would round it up. */
 const FRACTION_DIGITS = { mysql: 0, pgsql: 6, sqlserver: 7 };
 
 export function sqlize(value: unknown, columnType: string | null, dialectConfig: DialectConfig, databaseConfig?: DatabaseConfig, fractionDigits?: number): unknown {
     try {
-        if (value === null) return null;
+        if (value === null || isNullValue(value, databaseConfig)) return null;
         if(!columnType) {return value};
 
         const type = columnType.toLowerCase();
@@ -935,7 +946,7 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
                     return JSON.stringify({ value });
                 }
             } catch (err) {
-                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${JSON.stringify({ value, error: err instanceof Error ? err.message : String(err) })}`);
+                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${err instanceof Error ? err.message : String(err)}`);
                 return null;
             }
         }
@@ -977,7 +988,8 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
             });
         }
 
-        if(strValue === '' || strValue === 'null') {
+        // Text can hold these exactly; no other type can.
+        if (!GROUPINGS.textGroup.includes(type) && (strValue === '' || strValue === 'null')) {
             return null
         }
 

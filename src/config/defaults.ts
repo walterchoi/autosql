@@ -33,6 +33,8 @@ export const DEFAULTS = {
     excludeBlankColumns: false,
     absentFields: "keep" as "keep" | "null",
     sanitizeInvalidChars: false,
+    redactErrors: false,
+    onKeyCollision: "database" as "database" | "error",
     bulkLoad: false,
     upgradeCharset: false,
     surrogateKey: false,

@@ -5,6 +5,7 @@ import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
 import { sqlize } from './utilities';
+import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
 import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
 import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
@@ -321,7 +322,7 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
 /** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
 export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
     // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
-    if (config.thousandsSeparator === '.') return true;
+    if (config.thousandsSeparator === '.' || config.nullValues) return true;
     return Object.keys(metaData).some(column => {
         const { type, fractionDigits } = metaData[column];
         if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
@@ -343,7 +344,7 @@ export function buildMergeFromStreamQuery(
     insertType: 'UPDATE' | 'INSERT',
     config: DatabaseConfig,
     dedupOnPrimaryKey?: boolean,
-    gaps?: { stagedColumns?: string[]; absentColumns?: string[] }
+    gaps?: { stagedColumns?: string[]; absentColumns?: string[]; comparisons?: KeyComparisons }
 ): QueryInput {
     const dialect = config.sqlDialect;
     const schemaPrefix = schemaPrefixFor(config);
@@ -367,8 +368,9 @@ export function buildMergeFromStreamQuery(
     const absent = replaySafe ? gaps?.absentColumns ?? [] : [];
     const stored = (column: string) => qi(`_autosql_k${absent.indexOf(column)}`, dialect);
     const s = qi('_autosql_s', dialect), t = qi('_autosql_t', dialect), x = qi('_autosql_x', dialect);
+    const like = (k: string, expression: string) => gaps?.comparisons && k in gaps.comparisons ? gaps.comparisons[k](expression) : expression;
     const sameKey = (target: string, source: string) => dedupKeys.map(k =>
-        `${target}.${qi(k, dialect)} = ${castColumn(dialect, k, metaData[k], `${source}.${qi(k, dialect)}`)}`).join(' AND ');
+        `${target}.${qi(k, dialect)} = ${like(k, castColumn(dialect, k, metaData[k], `${source}.${qi(k, dialect)}`))}`).join(' AND ');
     // Locked, so another load can't change a stored value between this read and the merge. MySQL locks what it reads here.
     const storedRows = dialect === 'pgsql'
         ? `(SELECT ${x}.* FROM ${mainRef} ${x} JOIN ${dedupedRef} ${s} ON ${sameKey(x, s)} FOR UPDATE OF ${x}) ${t}`

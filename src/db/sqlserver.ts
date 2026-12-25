@@ -210,6 +210,11 @@ export class SqlServerDatabase extends Database {
         // mssql releases the pooled connection itself on commit()/rollback().
     }
 
+    private running = new WeakMap<object, { cancel: () => void }>();
+
+    // mssql refuses to roll back while a request runs, so that has to be cancelled first.
+    protected interrupt(client: MssqlTransaction): void { this.running.get(client)?.cancel(); }
+
     protected destroyConnection(_client: MssqlTransaction): void {
         // mssql exposes no per-client handle to destroy; the pool manages connection health (A24).
     }
@@ -277,6 +282,7 @@ export class SqlServerDatabase extends Database {
         const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
 
         const request = client ? new this.sql.Request(client) : pool.request();
+        if (client) this.running.set(client, request as unknown as { cancel: () => void });
         // By default a string is declared at its own length, so each batch would recompile; one fixed width reuses the plan.
         params.forEach((value: unknown, i: number) => {
             if (value === null || value === undefined || (typeof value === "string" && value.length <= 4000)) {

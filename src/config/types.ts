@@ -46,9 +46,12 @@ export interface AutoSQLOptions {
   /** Default `'driver'` leaves it to the database. `'error'` fails with `NullKeyError` before any DDL or write.
    * Cannot see a blank that the caller hashed or encrypted first. */
   onNullKey?: 'driver' | 'error';
+  signal?: AbortSignal;
 }
 
 export interface OpenStreamOptions {
+  /** Covers every `write()` and `end()`. */
+  signal?: AbortSignal;
   /** Identifies the load session, not one run: a run id would give each retry a fresh table and restart the load.
    * One writer per key: autosql does not serialise them. See docs/streaming.md. */
   sessionKey?: string;
@@ -75,6 +78,7 @@ export interface TablePreview {
 
 /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
 export interface AutoSQLPreview {
+  warnings: string[];
   /** More than one entry when `autoSplit` or nested extraction applies. */
   tables: TablePreview[];
   /** Omitted when the default heuristic applies. */
@@ -82,6 +86,7 @@ export interface AutoSQLPreview {
   rowCount: number;
 }
 
+export type KeySource = "caller" | "table" | "inferred" | "none";
 export type DateOrder = "DMY" | "MDY";
 export type supportedDialects = "mysql" | "pgsql" | "sqlserver";
 
@@ -183,6 +188,12 @@ export interface DatabaseConfig {
       excludeBlankColumns?: boolean;
       /** For dates such as 03/04/2026. Unset, the order is worked out from the load, and text is kept if nothing settles it. */
       dateOrder?: DateOrder;
+      /** Text that means null. Default `['', 'null', '\\N']`. `[]` stores text exactly as sent. */
+      nullValues?: string[];
+      /** `'error'` fails a load whose keys differ only in ways the database ignores (ABC and abc). Needs staging. */
+      onKeyCollision?: "database" | "error";
+      /** Default false. True keeps the database's own messages, which can quote row values, out of results and logs. */
+      redactErrors?: boolean;
       /** Internal: the order worked out for each column of the current load. Null means nothing settled it. */
       columnDateOrders?: Record<string, DateOrder | null>;
       /** Default `'keep'`: a field missing from a row keeps the stored value when the row updates. `'null'` clears it. */
@@ -358,6 +369,12 @@ export interface InsertInput {
 }
 
 export interface QueryResult {
+    /** Loads only. Everything a logger's `warn` would have been told. */
+    warnings?: string[];
+    /** Loads only: rows written to `rejectedRowsTable` instead of the target. */
+    rejectedRows?: number;
+    /** Loads only: who chose the primary key. */
+    keySource?: KeySource;
     start: Date; 
     end: Date; 
     duration: number;

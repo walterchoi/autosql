@@ -95,6 +95,7 @@ const OK_RESULT = { start: new Date(), end: new Date(), duration: 0, success: tr
 function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
+        runWithSignal: (_signal: any, fn: any) => fn(),
         getConfig: () => ({
             sqlDialect: "mysql" as const,
             useSchemaLock: false,

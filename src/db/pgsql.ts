@@ -223,6 +223,10 @@ export class PostgresDatabase extends Database {
         client.release();
     }
 
+    protected interrupt(client: PoolClient): void {
+        this.cancelStatement(`SELECT pg_cancel_backend(${(client as unknown as { processID: number }).processID})`);
+    }
+
     protected destroyConnection(client: PoolClient): void {
         // release(true) discards the client: a failed rollback leaves it in an aborted transaction (A24).
         try { client.release(true); } catch { /* already broken */ }

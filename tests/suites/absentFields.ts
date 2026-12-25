@@ -78,6 +78,15 @@ export const absentFieldsSuite = (config: DatabaseConfig) => describe(`missing f
             expect(await stored()).toEqual([[1, "Oslo", 7], [2, null, 8]]);
         });
 
+        test("a text key works too, in a table with another collation", async () => {
+            await drop();
+            const text = { mysql: "VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci", pgsql: "VARCHAR(20)", sqlserver: "NVARCHAR(20) COLLATE Latin1_General_BIN2" }[config.sqlDialect];
+            await run(`CREATE TABLE ${ref(TABLE)} (id ${text} NOT NULL PRIMARY KEY, city VARCHAR(20) NULL, v INT NULL)`);
+            await run(`INSERT INTO ${ref(TABLE)} (id, city, v) VALUES ('k1', 'Perth', 1), ('k2', 'Paris', 2)`);
+            await load(via, await open({ ...options, addTimestamps: false }), [{ id: "k1", v: 9 }, { id: "k2", city: "Rome", v: 8 }]);
+            expect((await run(`SELECT id, city, v FROM ${ref(TABLE)} ORDER BY id`)).map(r => [r.id, r.city, Number(r.v)])).toEqual([["k1", "Perth", 9], ["k2", "Rome", 8]]);
+        });
+
         test("absentFields 'null' stores null for a field missing from some rows", async () => {
             await load(via, await open({ ...options, absentFields: "null" }), [{ id: 2, city: "Rome", v: 8 }, { id: 1, v: 9 }]);
             expect(await stored()).toEqual([[1, null, 9], [2, "Rome", 8]]);

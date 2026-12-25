@@ -3,6 +3,7 @@ import { Readable } from "stream";
 import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket } from "mysql2/promise";
 import type * as mysql2 from "mysql2/promise";
 import { Database } from "./database";
+import type { KeyComparisons } from "./database";
 import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
@@ -10,7 +11,7 @@ import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
-import { escapeIdentifier, escapeLiteral } from './utils/escape';
+import { assertSafeTypeToken, escapeIdentifier, escapeLiteral } from './utils/escape';
 import { compareMetaData, applyPendingPrimaryKeyFlags } from '../helpers/metadata';
 import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
@@ -198,6 +199,13 @@ export class MySQLDatabase extends Database {
         return Promise.resolve(MYSQL_PERMANENT_ERRORS);
     }
 
+    public async getKeyComparisons(table: string, keys: string[]): Promise<KeyComparisons> {
+        const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
+        const text = (found.results ?? []).filter(column => keys.includes(String(column.name)) && column.charset);
+        return Object.fromEntries(text.map(column => [String(column.name), (expression: string) =>
+            `CONVERT(${expression} USING ${assertSafeTypeToken(String(column.charset))}) COLLATE ${assertSafeTypeToken(String(column.collation))}`]));
+    }
+
     protected isServerRefusal(error: unknown): boolean {
         // Only server errors carry a sqlState. These four end the session, possibly after the commit went through.
         const { sqlState, code } = error as { sqlState?: unknown; code?: string };
@@ -245,6 +253,8 @@ export class MySQLDatabase extends Database {
     protected releaseConnection(client: PoolConnection): void {
         client.release();
     }
+
+    protected interrupt(client: PoolConnection): void { this.cancelStatement(`KILL QUERY ${client.threadId}`); }
 
     protected destroyConnection(client: PoolConnection): void {
         // Never return it to the pool: after a failed rollback the connection may be dirty (A24).

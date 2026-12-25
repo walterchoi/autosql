@@ -1,11 +1,24 @@
 import type { AutoSQLHandler } from "./autosql";
-import type { Database } from "./database";
+import type { Database, KeyComparisons } from "./database";
 import type { StagingPipeline } from "./stagingPipeline";
 import type { HistoryCoordinator } from "./historyCoordinator";
-import type { InsertInput, QueryResult } from "../config/types";
+import type { InsertInput, MetadataHeader, QueryResult } from "../config/types";
+import { KeyCollisionError } from "../errors";
+import { buildKeyCollisionQuery } from "../helpers/keyCollision";
+import { getTempTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { prepareAbsentFields } from "../helpers/absentFields";
 import { createLoadStagingPrefix } from "../helpers/stagingNames";
+
+export async function assertNoKeyCollision(db: Database, table: string, stagingTable: string, header: MetadataHeader, comparisons?: KeyComparisons): Promise<void> {
+    const config = db.getConfig();
+    const query = config.onKeyCollision === "error" ? buildKeyCollisionQuery(table, stagingTable, header, config, comparisons) : null;
+    if (!query) return;
+    const result = await db.runQuery(query);
+    if (!result.success) throw new Error(`Could not check '${table}' for colliding keys: ${result.error ?? "unknown error"}`);
+    const clashes = Number(result.results?.[0]?.clashes ?? 0);
+    if (clashes > 0) throw new KeyCollisionError(table, clashes);
+}
 
 /** `table` and `label` are only for the staging-cleanup error message. */
 export interface LoadContext {
@@ -53,6 +66,7 @@ export class RowStoreLoadStrategy implements LoadStrategy {
         try {
             await this.staging.prepareStagingTables(input);
             await this.staging.insertStagingTables(input);
+            for (const i of input) await assertNoKeyCollision(this.db, i.table, getTempTableName(i.table, i.stagingPrefix), i.comparedMetaData?.updatedMetaData ?? i.metaData);
             await this.staging.resolveConflicts(input);
             if (useAtomicHistory) {
                 const historyInputs = await this.history.configureHistoryTables(input);
@@ -62,7 +76,7 @@ export class RowStoreLoadStrategy implements LoadStrategy {
             return await this.staging.insertFromStagingTables(input, options);
         } finally {
             // Runs even if a step above threw, so a failed load leaves no orphaned staging table.
-            await this.staging.removeStagingTables(input).catch((e: unknown) => { this.db.error(`${ctx.label}: failed to drop staging table(s) for '${ctx.table}': ${e instanceof Error ? e.message : String(e)}`); });
+            await this.db.runWithSignal(undefined, () => this.staging.removeStagingTables(input)).catch((e: unknown) => { this.db.error(`${ctx.label}: failed to drop staging table(s) for '${ctx.table}': ${e instanceof Error ? e.message : String(e)}`); });
         }
     }
 }

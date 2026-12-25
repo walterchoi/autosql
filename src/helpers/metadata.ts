@@ -1,5 +1,5 @@
 import type { DatabaseConfig, DataRow } from '../config/types';
-import { normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
+import { isNullValue, normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
 import { GROUPINGS, isNumeric } from '../config/groupings';
 import { collateTypes } from './columnTypes';
 import { predictType } from './columnTypes';
@@ -170,12 +170,12 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     const booleanSet = new Set<string>(databaseConfig.booleanColumns ?? []);
     // Values outside true/false, 0/1 and null are rejected, because forcing them to boolean loses data.
     const isBooleanDomainValue = (v: unknown): boolean => {
-        if (v === '' || v === null || v === undefined || v === '\\N' || v === 'null') return true;
+        if (isNullValue(v, databaseConfig)) return true;
         return ["0", "1", "true", "false"].includes(stringifyUnknown(v).trim().toLowerCase());
     };
     const assertBooleanColumn = (column: string, value: unknown) => {
         if (booleanSet.has(column) && !isBooleanDomainValue(value)) {
-            throw new Error(`Column "${column}" is declared in booleanColumns but received a non-boolean value: ${JSON.stringify(value)}. Allowed: true/false, 0/1, or null.`);
+            throw new Error(`Column "${column}" is declared in booleanColumns but row ${data.findIndex(row => row[column] === value) + 1} has a non-boolean value. Allowed: true/false, 0/1, or null.`);
         }
     };
 
@@ -213,7 +213,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             const { column, interim } = state;
             const value: unknown = row[column];
 
-            if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
+            if (isNullValue(value, databaseConfig)) {
                 state.meta.allowNull = true;
                 interim.nullCount++;
                 continue;
@@ -304,7 +304,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     // A column unique in the sample but duplicated in the rest would get a UNIQUE constraint (maybe a PK)
     // at CREATE TABLE and then fail on insert.
     if (remainingData.length > 0) {
-        const isNullish = (v: unknown) => v === '' || v === null || v === undefined || v === '\\N' || v === 'null';
         for (const column in metaData) {
             if (!metaData[column].unique) continue;
             const seen = new Set(metaDataInterim[column].uniqueSet);
@@ -312,7 +311,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             let duplicate = false;
             for (const row of remainingData) {
                 const value: unknown = row[column];
-                if (isNullish(value)) continue;
+                if (isNullValue(value, databaseConfig)) continue;
                 let normalized: unknown;
                 if (forceStringSet.has(column)) {
                     normalized = stringifyUnknown(value);
@@ -343,7 +342,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         trackColumns(Object.keys(row));
         for (const { column, meta, interim } of columnStates) {
             const value: unknown = row[column]
-            if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
+            if (isNullValue(value, databaseConfig)) {
                 meta.allowNull = true;
                 interim.nullCount++;
                 continue;

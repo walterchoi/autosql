@@ -331,7 +331,7 @@ export class StagingPipeline {
         const groups = insertInput.map(input => buildMergeGroup(this.db, input, historyByTable.get(input.table)));
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
 
-        this.handler['degradation'].throwIfCommitUnknown(allResults);
+        this.handler['degradation'].throwIfFinal(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
         if (!(options?.perRowFallback && this.db.getConfig().rejectedRowsTable)) {
             throwIfFailedResults(allResults, 'insert from staging table queries');

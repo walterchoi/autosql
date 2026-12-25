@@ -60,6 +60,9 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
         runWithSchema: (_s: any, fn: any) => fn(),
         runWithSeparators: (_sep: any, fn: any) => fn(),
         runWithDateOrders: (_orders: any, fn: any) => fn(),
+        runWithSignal: (_signal: any, fn: any) => fn(),
+        runWithReport: (fn: any) => fn({ summary: () => ({}) }),
+        getReport: () => undefined,
         getConfig: () => ({
             sqlDialect: "mysql" as const,
             useSchemaLock: false,

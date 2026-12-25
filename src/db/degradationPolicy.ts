@@ -7,7 +7,7 @@ import { headerForRow } from "../helpers/absentFields";
 import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
-import { COMMIT_UNKNOWN } from "../errors";
+import { ABORTED, COMMIT_UNKNOWN } from "../errors";
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -19,9 +19,14 @@ export class DegradationPolicy {
         this.db = db;
     }
 
+    private noteRejected(rows: number): void {
+        const report = this.db.getReport();
+        if (report) report.rejectedRows += rows;
+    }
+
     /** Re-inserting every row cannot double-insert: the failed batch ran as a transaction and rolled back. */
     async applyPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
-        this.throwIfCommitUnknown(allInsertResults);
+        this.throwIfFinal(allInsertResults);
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
@@ -45,9 +50,9 @@ export class DegradationPolicy {
         return allInsertResults;
     }
 
-    /** Such rows may already be stored, so a fallback could store them twice or list them as rejected too. */
-    throwIfCommitUnknown(results: QueryResult[]): void {
-        throwIfFailedResults(results.filter(r => r.errorCode === COMMIT_UNKNOWN), "write queries");
+    /** After a lost commit the rows may already be stored, and after an abort nothing more may be. Neither rejects a row. */
+    throwIfFinal(results: QueryResult[]): void {
+        throwIfFailedResults(results.filter(r => r.errorCode === COMMIT_UNKNOWN || r.errorCode === ABORTED), "write queries");
     }
 
     /** Rows still failing after `maxRetries` rounds go to `rejectedRowsTable`; without one, this throws. */
@@ -76,7 +81,7 @@ export class DegradationPolicy {
                 const normalisedRow = getInsertValues(header, row, this.db.getDialectConfig(), this.db.getConfig(), true);
                 const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], header, insertType);
                 const result = await this.db.runWriteOnce(typeof insertQ === "string" ? { query: insertQ } : insertQ);
-                this.throwIfCommitUnknown([{ ...result, table }]);
+                this.throwIfFinal([{ ...result, table }]);
                 if (result.success) {
                     totalInserted += result.affectedRows ?? 1;
                 } else {
@@ -124,6 +129,7 @@ export class DegradationPolicy {
                 if (!divert.success) {
                     throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
                 }
+                this.noteRejected(pendingRows.length);
                 this.db.warn(`${label}: ${pendingRows.length} row(s) could not be inserted and were written to '${config.rejectedRowsTable}'.`);
             } else {
                 throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert after ${maxRetries} retry round(s). Configure rejectedRowsTable to capture them instead of throwing.`);
@@ -135,7 +141,7 @@ export class DegradationPolicy {
 
     /** The atomic merge rolled back, so nothing landed. */
     async applyStagingPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
-        this.throwIfCommitUnknown(allInsertResults);
+        this.throwIfFinal(allInsertResults);
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
@@ -176,7 +182,7 @@ export class DegradationPolicy {
             const keyValues = bindKey(row);
             const pkFilter: DataRow = Object.fromEntries(pkCols.map((pk, i) => [pk, keyValues[i]]));
             const result = await this.db.runTransaction(buildMergeGroup(this.db, input, historyInput, pkFilter));
-            this.throwIfCommitUnknown([{ ...result, table: input.table }]);
+            this.throwIfFinal([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted
             else rejected.push(row);
         }
@@ -195,6 +201,7 @@ export class DegradationPolicy {
             if (!divert.success) {
                 throw new Error(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
             }
+            this.noteRejected(rejected.length);
             this.db.warn(`autoSQL: ${rejected.length} row(s) could not be merged into '${input.table}' and were written to '${config.rejectedRowsTable}'.`);
         }
         const now = new Date();

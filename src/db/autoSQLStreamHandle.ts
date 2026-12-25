@@ -8,6 +8,7 @@ import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields"
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { fitToTable } from "../helpers/fitToTable";
 import { keepManagedColumns } from "../helpers/timestamps";
+import { assertNoKeyCollision } from "./loadStrategy";
 import { writeRunAudit } from "../helpers/runAudit";
 import { appliedChanges } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
@@ -44,6 +45,7 @@ export class AutoSQLStreamHandle {
     private columns: string[] | null = null;
     private columnSet: Set<string> | null = null;
     private recordsNulls: boolean;
+    private readonly signal: AbortSignal | undefined;
     private stagingCreated = false;
     private ended = false;
     /** Opened with a `sessionKey`, so staging may outlive this run. */
@@ -74,6 +76,7 @@ export class AutoSQLStreamHandle {
         this.primaryKey = primaryKey;
         this.resumable = resume?.resumable ?? false;
         this.recordsNulls = resume?.recordsNulls ?? true;
+        this.signal = options?.signal;
         this.keyChecks = { onDuplicateKey: options?.onDuplicateKey, onNullKey: options?.onNullKey };
 
         // Stops write() from creating a table that already exists.
@@ -107,6 +110,10 @@ export class AutoSQLStreamHandle {
 
     /** Must be awaited. After a failure, retry the chunk or {@link abort}: {@link end} would merge without those rows. */
     async write(chunk: DataRow[], opts?: { cursor?: string }): Promise<void> {
+        return this.db.runWithSignal(this.signal, () => this.stage(chunk, opts));
+    }
+
+    private async stage(chunk: DataRow[], opts?: { cursor?: string }): Promise<void> {
         if (this.ended) throw new Error(`autoSQLStream: write() called after end()/abort()`);
         if (chunk.length === 0) return;
         const cursor = opts?.cursor;
@@ -190,6 +197,10 @@ export class AutoSQLStreamHandle {
 
     /** Never rejects: check `.success`, or a failed merge goes unnoticed. */
     async end(): Promise<QueryResult> {
+        return this.handler.withReport(this.signal, () => this.promote());
+    }
+
+    private async promote(): Promise<QueryResult> {
       return this.db.runWithSchema(this.schema, async () => {
         const start = new Date();
         this.ended = true;
@@ -236,6 +247,9 @@ export class AutoSQLStreamHandle {
             const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey);
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             keepManagedColumns(updatedMetaData, currentMetaData);
+            const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
+            const report = this.db.getReport();
+            if (report) report.keySource = this.primaryKey?.length ? "caller" : has(currentMetaData) ? "table" : has(updatedMetaData) ? "inferred" : "none";
             phases.prepare = perf() - tPrepare;
 
             const insertInput = [{
@@ -280,7 +294,11 @@ export class AutoSQLStreamHandle {
             const tLoad = perf();
             // Any resumable stream, not just cursored ones: a resume can re-send staged rows.
             const { absentColumns, repeatedKeys } = prepareAbsentFields(sent, updatedMetaData, insertType, config);
-            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns });
+            const textKeys = Object.keys(updatedMetaData).filter(column => updatedMetaData[column].primary && ['varchar', 'text'].includes(updatedMetaData[column].type ?? ''));
+            const comparisons = textKeys.length > 0 && (absentColumns.length > 0 || config.onKeyCollision === 'error')
+                ? await this.db.getKeyComparisons(this.table, textKeys) : {};
+            await assertNoKeyCollision(this.db, this.table, this.stagingTable, updatedMetaData, comparisons);
+            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns, comparisons });
             // The SQL merge takes each row whole, so a key that repeats with gaps is combined here and sent again.
             const mergeResult = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig)
                 ? await converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType))
@@ -289,7 +307,7 @@ export class AutoSQLStreamHandle {
             let affectedRows = mergeResult.affectedRows ?? 0;
 
             if (!mergeResult.success) {
-                this.handler['degradation'].throwIfCommitUnknown([{ ...mergeResult, table: this.table }]);
+                this.handler['degradation'].throwIfFinal([{ ...mergeResult, table: this.table }]);
                 // The separators let sqlize normalise values that the DB cast rejected.
                 affectedRows = await converted(() =>
                     this._perRowMerge(stagingRows, updatedMetaData, insertType, maxRetries));
@@ -321,14 +339,14 @@ export class AutoSQLStreamHandle {
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
             // The failure may precede the staging read, so the row count is unknown.
-            await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
+            await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
             return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode };
         } finally {
             // The failure may be transient, and dropping would lose rows staged by earlier runs.
             const keepForResume = this.resumable && !promoted;
             if (this.stagingCreated && !keepForResume) {
                 const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
-                await this.db.runTransaction([dropQ]).catch((e: unknown) => {
+                await this.db.runWithSignal(undefined, () => this.db.runTransaction([dropQ])).catch((e: unknown) => {
                     this.db.error(`autoSQLStream: failed to drop staging table '${this.stagingTable}': ${e instanceof Error ? e.message : String(e)}`);
                 });
             } else if (keepForResume) {

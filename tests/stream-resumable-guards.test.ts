@@ -9,6 +9,7 @@ import {
 function makeMockDb(listedTables: string[], dropCalls: string[], stagingColumns: string[] = []) {
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
+        runWithSignal: (_signal: any, fn: any) => fn(),
         getConfig: () => ({
             sqlDialect: "mysql" as const,
             schema: "s",

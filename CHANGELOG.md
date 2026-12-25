@@ -33,6 +33,16 @@
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.
 
+- **`runAudit` no longer stores the database's error message**, which can quote row values. It keeps the error code.
+
+### ✨ Features
+- **Results say more:** `warnings`, `rejectedRows` and `keySource` (who chose the primary key). A failed `autoSQLChunked`
+  reports the rows it had already saved instead of 0. See `docs/api.md`.
+- **`signal`** stops a load: the running statement is cancelled, its transaction rolled back and staging dropped.
+- **`nullValues`** sets which text means null; `[]` stores text exactly.
+- **`redactErrors`** keeps the database's messages out of results and logs.
+- **`onKeyCollision: 'error'`** refuses keys that the database can't tell apart, such as `ABC` and `abc` on MySQL.
+
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
   table rows × load rows: 1,000 rows into a 100,000-row MySQL table took 42 s and now takes 0.15 s.
@@ -66,6 +76,9 @@
 - **Fractional seconds were lost** when a time without a zone had three or more digits, and always on MySQL. New MySQL
   columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
   fraction, where `10:00:00.75` used to be rounded up to the next second.
+- **`'\N'` was read as null but stored as text.** It is now stored as null.
+- **`runAudit` stored MySQL times in the host's time zone**, not UTC, and its warning said a failed load had succeeded.
+- **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
 - **JavaScript `Date` values failed to load.**
 - **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
 - **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
