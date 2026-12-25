@@ -10,6 +10,27 @@ function stringifyUnknown(v: unknown): string {
     return String(v);
 }
 
+function textTypeForLength(length: number): string {
+    if (length < 6553) return "varchar";
+    if (length < 65535) return "text";
+    if (length < 16777215) return "mediumtext";
+    if (length < 4294967295) return "longtext";
+    throw new Error("data_too_long: Data is too long for longtext field");
+}
+
+/**
+ * True when the first few characters rule out every non-text pattern in REGEX_PATTERNS, so the regex
+ * chain can be skipped. Only a filter: false means "run the chain", never "not text".
+ */
+function isPlainText(s: string): boolean {
+    if (s.length === 0) return false;
+    const c = s.charCodeAt(0) | 32; // ASCII lower-case
+    if (c < 97 || c > 122 || s.charCodeAt(0) < 65) return false;
+    // Letter-led candidates: true/false, and "Mon Jan 01 2024 …" / "Jan 01, 2024 …" (space at index 3).
+    if (s.charCodeAt(3) === 32) return false;
+    return !((c === 116 && s.length === 4) || (c === 102 && s.length === 5));
+}
+
 // Using regex, when provided a data point, predict what data type this will be.
 // thousandsSeparator/decimalSeparator disambiguate locale-specific number formats (e.g.
 // whether "1.000" is 1 or 1000) — see normalizeNumber. Omit both to use the auto-heuristic.
@@ -42,11 +63,16 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
         } else {
         if (typeof data === "object") {
             strData = JSON.stringify(data);
+            // Serialised objects/arrays are valid JSON by construction; no other pattern starts { or [.
+            // (A Date serialises to a quoted string, so it still takes the full path.)
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- JSON.stringify returns undefined when a toJSON() does, despite its declared type.
+            if ((strData?.[0] === "{" || strData?.[0] === "[") && strData.length <= 4294967295) return "json";
         } else if (typeof data === "string") {
             strData = data
         } else {
             strData = stringifyUnknown(data);
         }
+        if (isPlainText(strData)) return textTypeForLength(strData.length);
         // Gate the JSON.parse attempt on the first char (`[`/`{`/`"`) instead of always trying it:
         // behaviour-identical since only those shapes can parse, but skips the try/catch exception
         // throw (slow in V8) that a non-JSON string triggered on every value otherwise.
@@ -130,18 +156,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
             return "json";
         }
         if (currentType === "varchar") {
-            const length = strData.length;
-            if (length < 6553) {
-                return currentType;
-            } else if (length < 65535) {
-                return "text";
-            } else if (length < 16777215) {
-                return "mediumtext";
-            } else if (length < 4294967295) {
-                return "longtext";
-            } else {
-                throw new Error("data_too_long: Data is too long for longtext field");
-            }
+            return textTypeForLength(strData.length);
         }
 
         if (["datetime", "date", "time"].includes(currentType) && strData === "Invalid Date") {

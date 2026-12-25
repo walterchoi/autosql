@@ -67,6 +67,76 @@ export function applySurrogateKey(
     return { [name]: surrogateColumnDefinition(), ...metaData };
 }
 
+interface EncodedColumn { ids: Uint32Array; distinct: number }
+
+/** Map each row's cell to a small integer such that two cells share one exactly when their JSON is equal (A24). */
+function encodeColumn(data: DataRow[], column: string): EncodedColumn {
+    const ids = new Uint32Array(data.length);
+    const primitives = new Map<unknown, number>();
+    const objects = new Map<string, number>();
+    let distinct = 0;
+    for (let i = 0; i < data.length; i++) {
+        let cell: unknown = data[i][column] ?? null;
+        let map: Map<unknown, number> = primitives;
+        if (typeof cell === "number") {
+            if (!Number.isFinite(cell)) cell = null;
+        } else if (cell !== null && typeof cell !== "string" && typeof cell !== "boolean") {
+            const json = JSON.stringify([cell]);
+            cell = (JSON.parse(json) as unknown[])[0];
+            if (typeof cell === "object" && cell !== null) { cell = json; map = objects; }
+        }
+        let id = map.get(cell);
+        if (id === undefined) map.set(cell, id = distinct++);
+        ids[i] = id;
+    }
+    return { ids, distinct };
+}
+
+/**
+ * `isCombinationUnique` for many column sets over one dataset. Columns are encoded once, so a set is
+ * rejected by counting alone when it has fewer possible tuples than rows, and otherwise needs one
+ * integer lookup per row instead of a JSON tuple.
+ */
+function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
+    const encoded = new Map<string, EncodedColumn | null>();
+    const results = new Map<string, boolean>();
+    const encode = (column: string): EncodedColumn | null => {
+        let entry = encoded.get(column);
+        if (entry === undefined) {
+            // Unserialisable cell (e.g. a BigInt): defer to the reference check, which throws only if it reaches it.
+            try { entry = encodeColumn(data, column); } catch { entry = null; }
+            encoded.set(column, entry);
+        }
+        return entry;
+    };
+    const check = (columns: string[]): boolean => {
+        const cols: EncodedColumn[] = [];
+        let tuples = 1;
+        for (const column of columns) {
+            const entry = encode(column);
+            if (entry === null) return isCombinationUnique(data, columns);
+            cols.push(entry);
+            tuples *= entry.distinct;
+        }
+        if (tuples < data.length) return false;
+        if (tuples > Number.MAX_SAFE_INTEGER) return isCombinationUnique(data, columns);
+        const seen = new Set<number>();
+        for (let i = 0; i < data.length; i++) {
+            let key = 0;
+            for (const { ids, distinct } of cols) key = key * distinct + ids[i];
+            if (seen.has(key)) return false;
+            seen.add(key);
+        }
+        return true;
+    };
+    return (columns) => {
+        const id = JSON.stringify(columns);
+        let result = results.get(id);
+        if (result === undefined) results.set(id, result = check(columns));
+        return result;
+    };
+}
+
 /** Inference-only knobs for `predictIndexes` (none of them touch an explicit `primaryKey` hint). */
 export interface KeyInferenceOptions {
     /** See `DatabaseConfig.extendHintWithUniqueId`. */
@@ -107,8 +177,11 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 for (const col in row) {
                     const v = row[col];
                     if (v === null || v === undefined) continue;
-                    const b = Buffer.byteLength(String(v), "utf8");
-                    if (b > (maxByteLenByColumn[col] ?? 0)) maxByteLenByColumn[col] = b;
+                    const text = typeof v === "string" ? v : String(v);
+                    const max = maxByteLenByColumn[col] ?? 0;
+                    if (text.length * 3 <= max) continue; // UTF-8 needs at most 3 bytes per UTF-16 unit
+                    const b = Buffer.byteLength(text, "utf8");
+                    if (b > max) maxByteLenByColumn[col] = b;
                 }
             }
         }
@@ -214,6 +287,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
             );
 
+            const isUnique = createUniquenessChecker(data ?? []);
             if (!selectedPrimaryKey && data && data.length > 0) {
                 // Find the smallest set of pseudo-unique columns that together are unique
                 const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
@@ -222,7 +296,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (isCombinationUnique(data, fullCombo)) {
+                        if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;
                             break;
@@ -241,7 +315,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
     
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (isCombinationUnique(data, fullCombo)) {
+                        if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;
                             break;

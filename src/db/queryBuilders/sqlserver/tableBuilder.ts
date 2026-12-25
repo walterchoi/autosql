@@ -269,8 +269,7 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
 
     getTableMetaDataQuery(schema: string, table: string): QueryInput {
         // COLUMN_KEY derived from sys.* per column. LENGTH mirrors pg CONCAT/precision rules;
-        // nvarchar(max) reports CHARACTER_MAXIMUM_LENGTH -1, mapped to NULL. Deduped via GROUP BY
-        // (SQL Server has no DISTINCT ON).
+        // nvarchar(max) reports CHARACTER_MAXIMUM_LENGTH -1, mapped to NULL.
         return {
             query: `SELECT
                     c.COLUMN_NAME,
@@ -284,54 +283,30 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
                     END AS LENGTH,
                     c.IS_NULLABLE,
                     CASE
-                        WHEN EXISTS (
-                            SELECT 1
-                            FROM sys.indexes i
-                            JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                            JOIN sys.columns sc ON sc.object_id = ic.object_id AND sc.column_id = ic.column_id
-                            WHERE i.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
-                              AND i.is_primary_key = 1
-                              AND sc.name = c.COLUMN_NAME
-                        ) THEN 'PRIMARY'
-                        WHEN EXISTS (
-                            SELECT 1
-                            FROM sys.indexes i
-                            JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                            JOIN sys.columns sc ON sc.object_id = ic.object_id AND sc.column_id = ic.column_id
-                            WHERE i.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
-                              AND (i.is_unique_constraint = 1 OR (i.is_unique = 1 AND i.is_primary_key = 0))
-                              AND sc.name = c.COLUMN_NAME
-                        ) THEN 'UNIQUE'
-                        WHEN EXISTS (
-                            SELECT 1
-                            FROM sys.indexes i
-                            JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                            JOIN sys.columns sc ON sc.object_id = ic.object_id AND sc.column_id = ic.column_id
-                            WHERE i.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
-                              AND i.type_desc = 'NONCLUSTERED'
-                              AND i.is_primary_key = 0
-                              AND i.is_unique_constraint = 0
-                              AND sc.name = c.COLUMN_NAME
-                        ) THEN 'INDEX'
+                        WHEN k.IS_PRIMARY = 1 THEN 'PRIMARY'
+                        WHEN k.IS_UNIQUE = 1 THEN 'UNIQUE'
+                        WHEN k.IS_INDEXED = 1 THEN 'INDEX'
                         ELSE NULL
                     END AS COLUMN_KEY,
-                    (
-                        SELECT STRING_AGG(i.name, ',') WITHIN GROUP (ORDER BY i.name)
-                        FROM sys.indexes i
-                        JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-                        JOIN sys.columns sc ON sc.object_id = ic.object_id AND sc.column_id = ic.column_id
-                        WHERE i.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
-                          AND i.is_unique = 1
-                          AND i.is_primary_key = 0
-                          AND sc.name = c.COLUMN_NAME
-                    ) AS UNIQUE_INDEX_NAME,
-                    -- IDENTITY flag (SQL Server's AUTO_INCREMENT/nextval analogue), MAX()'d since
-                    -- it's constant per grouped column; normalizeResultKeys lowercases this to
-                    -- is_identity for deriveColumnMetadata.
-                    MAX(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), c.COLUMN_NAME, 'IsIdentity')) AS IS_IDENTITY
+                    k.UNIQUE_INDEX_NAME,
+                    -- IDENTITY flag (SQL Server's AUTO_INCREMENT/nextval analogue); normalizeResultKeys
+                    -- lowercases this to is_identity for deriveColumnMetadata.
+                    COLUMNPROPERTY(OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1)), c.COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY
                 FROM INFORMATION_SCHEMA.COLUMNS AS c
+                LEFT JOIN (
+                    SELECT sc.name,
+                        MAX(CASE WHEN i.is_primary_key = 1 THEN 1 ELSE 0 END) AS IS_PRIMARY,
+                        MAX(CASE WHEN i.is_unique_constraint = 1 OR (i.is_unique = 1 AND i.is_primary_key = 0) THEN 1 ELSE 0 END) AS IS_UNIQUE,
+                        MAX(CASE WHEN i.type_desc = 'NONCLUSTERED' AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 THEN 1 ELSE 0 END) AS IS_INDEXED,
+                        STRING_AGG(CASE WHEN i.is_unique = 1 AND i.is_primary_key = 0 THEN i.name END, ',') WITHIN GROUP (ORDER BY i.name) AS UNIQUE_INDEX_NAME
+                    FROM sys.indexes i
+                    JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                    JOIN sys.columns sc ON sc.object_id = ic.object_id AND sc.column_id = ic.column_id
+                    WHERE i.object_id = OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1))
+                    GROUP BY sc.name
+                ) AS k ON k.name = c.COLUMN_NAME
                 WHERE c.TABLE_SCHEMA = @p0 AND c.TABLE_NAME = @p1
-                GROUP BY c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_DEFAULT, c.NUMERIC_PRECISION, c.NUMERIC_SCALE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.TABLE_SCHEMA, c.TABLE_NAME;
+                ORDER BY c.COLUMN_NAME;
                 `,
             params: [schema, table],
         };

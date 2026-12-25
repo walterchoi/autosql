@@ -14,7 +14,7 @@ import { HistoryCoordinator } from "./historyCoordinator";
 import { DegradationPolicy } from "./degradationPolicy";
 import { StagingPipeline } from "./stagingPipeline";
 import { RowStoreLoadStrategy } from "./loadStrategy";
-import { parseDatabaseMetaData, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, getInsertValues, throwIfFailedResults } from "../helpers/utilities";
+import { parseDatabaseMetaData, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { ensureTimestamps } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
@@ -447,15 +447,19 @@ export class AutoSQLHandler {
             throw new Error(`insertData: no data rows provided for table "${table}"`);
         }          
 
-        const splitData: DataRow[][] = splitInsertData(data, this.db.getConfig())
         const effectiveMetaData = comparedMetaData?.updatedMetaData || metaData;
+        const config = this.db.getConfig();
+        // Only a plain INSERT may be split further: an upsert's duplicate handling is per statement.
+        const insertStack = insertType === "INSERT"
+            ? Math.min(config.insertStack ?? DEFAULTS.insertStack, this.db.getMaxRowsPerInsert(Object.keys(effectiveMetaData).length))
+            : config.insertStack;
+        const splitData: DataRow[][] = splitInsertData(data, { ...config, insertStack });
         
         // getInsertStatementQuery is synchronous on every dialect — no await-worthy work happens
         // per chunk, so this is a plain map, not a Promise.all over non-Promise values.
+        const bindRow = createRowBinder(effectiveMetaData, this.db.getDialectConfig(), this.db.getConfig(), true);
         const insertStatements: QueryInput[] = splitData.map((chunk) => {
-            const normalisedChunk = chunk.map((row) =>
-              getInsertValues(effectiveMetaData, row, this.db.getDialectConfig(), this.db.getConfig(), true)
-            );
+            const normalisedChunk = chunk.map(bindRow);
             return this.db.getInsertStatementQuery(table, normalisedChunk, effectiveMetaData, insertType);
           });
 

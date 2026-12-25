@@ -1,7 +1,8 @@
 import crypto from "crypto";
-import { Database } from "./database";
+import { Database, isPlainTextBatch } from "./database";
+import type { ArrayInsertBuilder } from "./database";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
-import type { QueryInput, ColumnDefinition, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, ColumnDefinition, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { SQL_SERVER_CONFIG } from "./config/sqlServerConfig";
 import { isValidSingleQuery } from "./utils/validateQuery";
 import { escapeIdentifier, escapeLiteral } from "./utils/escape";
@@ -83,6 +84,25 @@ function sqlServerBulkCoerce(v: unknown, meta: ColumnDefinition): number | boole
     return stringifyScalar(v);
 }
 
+/** Below this a VALUES statement is as quick (its cost grows with the parameter count). */
+const ARRAY_INSERT_MIN_ROWS = 10;
+
+/** sp_executesql takes 2,100 parameters, two of which are the statement and its declarations. */
+const MAX_RPC_PARAMETERS = 2098;
+
+const NAME = String.raw`(?:\[(?:[^\]]|\]\])+\]\.)?\[(?:[^\]]|\]\])+\]`;
+const TEXT = String.raw`'(?:[^']|'')+'`;
+/**
+ * autosql's guarded staging DROP, empty clone, and read-only conflict count, matched in full. Each is
+ * one statement and safe to repeat, so a transaction around them (even around DROP + clone, which only
+ * touch a throwaway table) adds round trips without adding a guarantee.
+ */
+const REPEATABLE_STAGING_STATEMENTS = [
+    new RegExp(String.raw`^\s*IF OBJECT_ID\(${TEXT}, 'U'\) IS NOT NULL DROP TABLE ${NAME};\s*$`),
+    new RegExp(String.raw`^\s*IF OBJECT_ID\(${TEXT}, 'U'\) IS NULL SELECT \* INTO ${NAME} FROM ${NAME} WHERE 1=0;\s*$`),
+    new RegExp(String.raw`^IF \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) \* \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) <= \d+ EXEC\(N${TEXT}\) ELSE EXEC\(N${TEXT}\);$`),
+];
+
 /**
  * SQL Server / Azure SQL adapter (Class A row-store, T-SQL). Uses the `mssql` driver.
  *
@@ -98,6 +118,7 @@ export class SqlServerDatabase extends Database {
     // accesses below keep compiling.
     protected declare connection: MssqlDriver;
     private sql: MssqlDriver;
+    private compatibilityLevel: Promise<number> | undefined;
     private schemaLockTx: Map<string, MssqlDriver> = new Map();
 
     constructor(config: DatabaseConfig) {
@@ -229,6 +250,41 @@ export class SqlServerDatabase extends Database {
         return new this.sql.Transaction(this.connection);
     }
 
+    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
+        if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
+        // OPENJSON needs SQL Server 2016+ AND database compatibility level 130+.
+        this.compatibilityLevel ??= this.runQuery({ query: "SELECT compatibility_level AS level FROM sys.databases WHERE database_id = DB_ID()", params: [] })
+            .then(r => Number(r.results?.[0]?.level ?? 0));
+        if (await this.compatibilityLevel < 130) return null;
+        const schema = this.getConfig().schema;
+        const target = `${schema ? `${escapeIdentifier(schema, "sqlserver")}.` : ""}${escapeIdentifier(table, "sqlserver")}`;
+        const head = `INSERT INTO ${target} (${columns.map(c => escapeIdentifier(c, "sqlserver")).join(", ")}) SELECT ${columns.map((_, i) => `c${i}`).join(", ")} FROM OPENJSON(@p0) WITH (`;
+        // Cells stay nvarchar until the INSERT converts them, exactly as nvarchar parameters would be.
+        // A cell past 4,000 characters reads as NULL from nvarchar(4000), hence the per-batch width.
+        return (rows) => isPlainTextBatch(rows) ? {
+            query: `${head}${columns.map((_, i) => `c${i} nvarchar(${rows.some(row => typeof row[i] === "string" && row[i].length > 4000) ? "max" : "4000"}) '$[${i}]'`).join(", ")})`,
+            params: [JSON.stringify(rows)],
+        } : null;
+    }
+
+    public getMaxRowsPerInsert(columnCount: number): number {
+        return Math.max(1, Math.floor(MAX_RPC_PARAMETERS / Math.max(1, columnCount)));
+    }
+
+    // The acquired client is a Transaction that was never begun, so go straight to the pool.
+    protected executeAutocommit(query: QueryInput): Promise<{ rows: DataRow[]; affectedRows: number }> {
+        return this.executeQuery(query);
+    }
+
+    // Stricter than the base rule: T-SQL needs no semicolons, so "one statement" can't be established by
+    // separators. Only blank lists, read-only SELECTs and autosql's own staging statements qualify.
+    protected canAutocommit(queries: QueryWithParams[]): boolean {
+        if (queries.length > 0 && queries.every(q => REPEATABLE_STAGING_STATEMENTS.some(re => re.test(q.query)))) return true;
+        return super.canAutocommit(queries)
+            && queries.every(({ query }) => !query.trim() || (/^\s*select\b/i.test(query)
+                && !/\b(insert|update|delete|merge|into|exec|execute|create|alter|drop|truncate)\b/i.test(query)));
+    }
+
     protected releaseConnection(_client: MssqlDriver): void {
         // mssql releases the underlying pooled connection on commit()/rollback(); nothing to do.
     }
@@ -300,12 +356,21 @@ export class SqlServerDatabase extends Database {
 
         // Bind to the pinned transaction when running inside runTransaction; otherwise a pool request.
         const request = client ? new this.sql.Request(client) : this.connection.request();
-        params.forEach((value: unknown, i: number) => request.input(`p${i}`, value));
+        // A string parameter is declared at its own length by default, so every batch of rows had a new
+        // signature and SQL Server recompiled the statement each time. One fixed width reuses the plan.
+        params.forEach((value: unknown, i: number) => {
+            if (value === null || value === undefined || (typeof value === "string" && value.length <= 4000)) {
+                request.input(`p${i}`, this.sql.NVarChar(4000), value);
+            } else {
+                request.input(`p${i}`, value);
+            }
+        });
 
         try {
             // .batch() supports multi-statement T-SQL (needed for the guarded CREATE/DDL blocks and
-            // the DECLARE-based drop-PK). Parameters are still bound.
-            const result = await request.batch(query);
+            // the DECLARE-based drop-PK). With parameters it inlines each one as DECLARE/SET text, which
+            // defeats the plan cache, so those go through .query() (sp_executesql) up to its limit.
+            const result = params.length > 0 && params.length <= MAX_RPC_PARAMETERS ? await request.query(query) : await request.batch(query);
             const rows = result.recordset || [];
             const affectedRows = Array.isArray(result.rowsAffected)
                 ? result.rowsAffected.reduce((a: number, b: number) => a + b, 0)

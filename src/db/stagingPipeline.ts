@@ -1,8 +1,9 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, QueryResult, QueryInput, AlterTableChanges } from "../config/types";
-import { getTempTableName, getInsertValues, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
+import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
+import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
 /**
  * Staging pipeline collaborator: create, populate, resolve conflicts, merge, clean up. Holds a
@@ -55,7 +56,29 @@ export class StagingPipeline {
         if (this.db.getConfig().bulkLoad) {
             return this.bulkLoadStaging(stagingInputs)
         }
+        if (stagingInputs.length === 1) {
+            const loaded = await this.arrayInsertStaging(stagingInputs[0]);
+            if (loaded) return loaded;
+        }
         return this.handler['insertData'](stagingInputs)
+    }
+
+    /** The INSERT path with each batch bound as arrays (see getArrayInsertBuilder). Null = use plain VALUES. */
+    private async arrayInsertStaging(input: InsertInput): Promise<QueryResult[] | null> {
+        const config = this.db.getConfig();
+        const header = input.comparedMetaData?.updatedMetaData || input.metaData;
+        const build = await this.db.getArrayInsertBuilder(input.table, insertColumns(header, config), input.data.length);
+        if (!build) return null;
+        const bindRow = createRowBinder(header, this.db.getDialectConfig(), config, true);
+        const queries: QueryInput[] = [];
+        for (const chunk of splitInsertData(input.data, config)) {
+            const query = build(chunk.map(bindRow));
+            if (!query) return null;
+            queries.push(query);
+        }
+        const results = await this.db.runTransactionsWithConcurrency([queries]);
+        throwIfFailedResults(results, "data insert queries");
+        return results;
     }
 
     /**
@@ -73,7 +96,7 @@ export class StagingPipeline {
             // Same column set as the INSERT path: drop auto-increment (surrogate) columns so the DB
             // assigns them. getInsertValues drops the same columns per row, keeping columns/values aligned.
             const columns = Object.keys(header).filter(col => !(excludeAutoIncrement && header[col].autoIncrement === true));
-            const valueRows = input.data.map(row => getInsertValues(header, row, dialectConfig, config, true));
+            const valueRows = input.data.map(createRowBinder(header, dialectConfig, config, true));
             try {
                 results.push(await this.db.bulkLoadRows(input.table, columns, valueRows, header));
             } catch (err) {
@@ -164,6 +187,13 @@ export class StagingPipeline {
                 });
                 tableStructure[table] = structure;
             }
+        }
+
+        // A unique index containing the whole primary key can't conflict: equal index columns imply an
+        // equal key. Dropping those often removes the check (and its round trip) altogether.
+        for (const structure of Object.values(tableStructure)) {
+            structure.uniques = Object.fromEntries(Object.entries(structure.uniques)
+                .filter(([, cols]) => !structure.primary.every(pk => cols.includes(pk))));
         }
 
         // Only tables that actually have a unique index AND a primary key need a conflict check.

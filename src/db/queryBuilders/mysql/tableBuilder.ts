@@ -217,55 +217,27 @@ export const MySQLTableQueryBuilder = {
         ELSE NULL 
     END AS LENGTH, 
     c.IS_NULLABLE, 
-    CASE 
-        WHEN EXISTS (
-            SELECT 1 
-            FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS AS tc
-            JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE AS k 
-                ON tc.TABLE_SCHEMA = k.TABLE_SCHEMA 
-                AND tc.TABLE_NAME = k.TABLE_NAME 
-                AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
-            WHERE tc.TABLE_SCHEMA = c.TABLE_SCHEMA
-              AND tc.TABLE_NAME = c.TABLE_NAME
-              AND k.COLUMN_NAME = c.COLUMN_NAME
-              AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-        ) THEN 'PRIMARY'
-        WHEN EXISTS (
-            SELECT 1 
-            FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS AS tc
-            JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE AS k 
-                ON tc.TABLE_SCHEMA = k.TABLE_SCHEMA 
-                AND tc.TABLE_NAME = k.TABLE_NAME 
-                AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
-            WHERE tc.TABLE_SCHEMA = c.TABLE_SCHEMA
-              AND tc.TABLE_NAME = c.TABLE_NAME
-              AND k.COLUMN_NAME = c.COLUMN_NAME
-              AND tc.CONSTRAINT_TYPE = 'UNIQUE'
-        ) THEN 'UNIQUE'
-        WHEN EXISTS (
-            SELECT 1 
-            FROM INFORMATION_SCHEMA.STATISTICS AS i
-            WHERE i.TABLE_SCHEMA = c.TABLE_SCHEMA
-              AND i.TABLE_NAME = c.TABLE_NAME
-              AND i.COLUMN_NAME = c.COLUMN_NAME
-              AND i.INDEX_NAME <> 'PRIMARY'
-        ) THEN 'INDEX'
-        ELSE NULL 
-        END AS COLUMN_KEY,
-    (
-        SELECT GROUP_CONCAT(DISTINCT i.INDEX_NAME ORDER BY i.INDEX_NAME SEPARATOR ',')
-        FROM INFORMATION_SCHEMA.STATISTICS AS i
-        WHERE i.TABLE_SCHEMA = c.TABLE_SCHEMA
-          AND i.TABLE_NAME = c.TABLE_NAME
-          AND i.COLUMN_NAME = c.COLUMN_NAME
-          AND i.NON_UNIQUE = 0
-          AND i.INDEX_NAME <> 'PRIMARY'
-    ) AS UNIQUE_INDEX_NAME
+    CASE
+        WHEN k.IS_PRIMARY = 1 THEN 'PRIMARY'
+        WHEN k.UNIQUE_INDEX_NAME IS NOT NULL THEN 'UNIQUE'
+        WHEN k.COLUMN_NAME IS NOT NULL THEN 'INDEX'
+        ELSE NULL
+    END AS COLUMN_KEY,
+    k.UNIQUE_INDEX_NAME
     FROM INFORMATION_SCHEMA.COLUMNS AS c
+    LEFT JOIN (
+        SELECT i.COLUMN_NAME,
+            MAX(i.INDEX_NAME = 'PRIMARY') AS IS_PRIMARY,
+            GROUP_CONCAT(DISTINCT CASE WHEN i.NON_UNIQUE = 0 AND i.INDEX_NAME <> 'PRIMARY' THEN i.INDEX_NAME END ORDER BY i.INDEX_NAME SEPARATOR ',') AS UNIQUE_INDEX_NAME
+        FROM INFORMATION_SCHEMA.STATISTICS AS i
+        WHERE i.TABLE_SCHEMA = ? AND i.TABLE_NAME = ?
+        GROUP BY i.COLUMN_NAME
+    ) AS k ON k.COLUMN_NAME = c.COLUMN_NAME
     WHERE c.TABLE_SCHEMA = ?
-    AND c.TABLE_NAME = ?;
+    AND c.TABLE_NAME = ?
+    ORDER BY c.ORDINAL_POSITION;
     `,
-            params: [schema, table],
+            params: [schema, table, schema, table],
         };
     },
 

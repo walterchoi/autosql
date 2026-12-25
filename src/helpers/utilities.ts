@@ -185,11 +185,41 @@ export function calculateColumnLength(column: ColumnDefinition, dataPoint: strin
     }
 }
 
+const NOT_PLAIN = -2;
+
+/**
+ * For a canonical `-?digits[.digits]` string: the index of its dot, or -1 without one. `NOT_PLAIN` for
+ * anything else. Lets the common case skip normalizeNumber's separator analysis.
+ */
+function plainNumberDot(s: string): number {
+    const n = s.length;
+    const start = n > 0 && s.charCodeAt(0) === 45 ? 1 : 0;
+    let dot = -1;
+    for (let i = start; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57) continue;
+        if (c !== 46 || dot !== -1 || i === start) return NOT_PLAIN;
+        dot = i;
+    }
+    return n === start || dot === n - 1 ? NOT_PLAIN : dot;
+}
+
 export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: string, decimalIndicatorOverride?: string, onAmbiguousSeparator?: () => void): string | null {
     if ((thousandsIndicatorOverride && !decimalIndicatorOverride) || (!thousandsIndicatorOverride && decimalIndicatorOverride)) {
         throw new Error("Both 'thousandsIndicatorOverride' and 'decimalIndicatorOverride' must be provided together.");
     }
     let inputStr = String(input)
+    if (!thousandsIndicatorOverride) {
+        const dot = plainNumberDot(inputStr);
+        if (dot !== NOT_PLAIN) {
+            // Already canonical. Same A24c ambiguity signal as the general path below.
+            if (onAmbiguousSeparator && dot !== -1 && inputStr.length - dot === 4) {
+                const intDigits = inputStr.charCodeAt(0) === 45 ? dot - 1 : dot;
+                if (intDigits <= 3) onAmbiguousSeparator();
+            }
+            return inputStr;
+        }
+    }
     let overridden: boolean = false
     if(thousandsIndicatorOverride && decimalIndicatorOverride) {
         const thousandsIndicators = [",", "#*#*", "%*%*"];
@@ -715,15 +745,35 @@ export function sanitizeString(value: string): string {
 }
 
 export function getInsertValues(metaData: MetadataHeader, row: DataRow, dialectConfig?: DialectConfig, databaseConfig?: DatabaseConfig, sqlizeValues: boolean = false): unknown[] {
+    return createRowBinder(metaData, dialectConfig, databaseConfig, sqlizeValues)(row);
+}
+
+// Bounds the per-column date memo below, so a column of distinct timestamps can't grow it without limit.
+const DATE_MEMO_LIMIT = 4096;
+
+/** `getInsertValues` for many rows of one table: resolves the column plan once and returns a per-row function. */
+export function createRowBinder(metaData: MetadataHeader, dialectConfig?: DialectConfig, databaseConfig?: DatabaseConfig, sqlizeValues: boolean = false): (row: DataRow) => unknown[] {
     const sanitize = databaseConfig?.sanitizeInvalidChars === true;
     // Surrogate key is DB-generated, so omit it (Postgres rejects NULL into a BIGSERIAL NOT NULL).
     // Gated on `surrogateKey`, not just autoIncrement — a genuine AUTO_INCREMENT PK is also
     // autoIncrement:true and callers legitimately upsert values for it. Insert builders gate the
     // column list the same way, keeping columns and params aligned.
     const excludeAutoIncrement = databaseConfig?.surrogateKey === true;
-    const newRow = Object.entries(metaData)
+    const convert = (value: unknown, meta: ColumnDefinition): unknown => {
+      const out = sqlizeValues && dialectConfig ? sqlize(value, meta.type, dialectConfig, databaseConfig) : value;
+      // After value resolution so it covers both raw and sqlized paths. About storability, not
+      // escaping — the driver still parameter-binds.
+      return sanitize && typeof out === "string" ? sanitizeString(out) : out;
+    };
+    const plan = Object.entries(metaData)
       .filter(([, meta]) => !(excludeAutoIncrement && meta.autoIncrement === true))
-      .map(([column, meta]) => {
+      .map(([column, meta]) => ({
+        column,
+        meta,
+        // Date conversion is the costliest per value and dates repeat heavily (incl. the dwh_* defaults).
+        memo: sqlizeValues && meta.type !== null && GROUPINGS.dateGroup.includes(meta.type) ? new Map<string, unknown>() : null,
+      }));
+    return (row) => plan.map(({ column, meta, memo }) => {
       let value = row[column];
 
       if (value === null || value === undefined) {
@@ -735,20 +785,15 @@ export function getInsertValues(metaData: MetadataHeader, row: DataRow, dialectC
             value = null;
         }
       }
-      let out: unknown;
-      if(sqlizeValues && dialectConfig) {
-        out = sqlize(value, meta.type, dialectConfig, databaseConfig);
-      } else {
-        out = value;
-      }
-      // After value resolution so it covers both raw and sqlized paths. About storability, not
-      // escaping — the driver still parameter-binds.
-      if (sanitize && typeof out === "string") {
-        out = sanitizeString(out);
+      if (memo === null || typeof value !== "string") return convert(value, meta);
+      let out = memo.get(value);
+      if (out === undefined) {
+        out = convert(value, meta);
+        if (memo.size >= DATE_MEMO_LIMIT) memo.clear();
+        memo.set(value, out);
       }
       return out;
     });
-    return newRow
 }
 
 // One Intl.DateTimeFormat per zone, cached module-level. Construction is ~100× a formatToParts call,
@@ -806,7 +851,7 @@ function normalizeDateValue(strValue: string, columnType: string, sourceTimeZone
     const timeOnly = columnType === "time";
 
     // ASP.NET "/Date(<epoch-ms>[±offset])/" — epoch ms is an absolute UTC instant.
-    const aspNet = s.match(/\/Date\((\d+)(?:[+-]\d+)?\)\//);
+    const aspNet = s.includes("/Date(") ? s.match(/\/Date\((\d+)(?:[+-]\d+)?\)\//) : null;
     if (aspNet) {
         const iso = new Date(parseInt(aspNet[1], 10)).toISOString(); // 2024-01-15T12:00:00.000Z
         if (dateOnly) return iso.slice(0, 10);
@@ -872,13 +917,29 @@ function stringifyValue(value: unknown): string {
     return String(value);
 }
 
+interface CompiledRule { regex: RegExp; replace: string }
+const COMPILED_RULES = new WeakMap<SqlizeRule[], Map<string, CompiledRule[]>>();
+
+/** The dialect's sqlize rules that apply to `type`, compiled once instead of per value. */
+function compiledRules(rules: SqlizeRule[], type: string): CompiledRule[] {
+    let byType = COMPILED_RULES.get(rules);
+    if (!byType) COMPILED_RULES.set(rules, byType = new Map<string, CompiledRule[]>());
+    let compiled = byType.get(type);
+    if (!compiled) {
+        compiled = rules
+            .filter(rule => rule.type === true || (Array.isArray(rule.type) && rule.type.includes(type)))
+            .map(rule => ({ regex: new RegExp(rule.regex, "g"), replace: rule.replace }));
+        byType.set(type, compiled);
+    }
+    return compiled;
+}
+
 export function sqlize(value: unknown, columnType: string | null, dialectConfig: DialectConfig, databaseConfig?: DatabaseConfig ): unknown {
     try {
         if (value === null) return null;
         if(!columnType) {return value};
 
         const type = columnType.toLowerCase();
-        const rules: SqlizeRule[] = dialectConfig.sqlize;
         if (type === "json") {
             try {
                 if (typeof value === "string") {
@@ -929,14 +990,8 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
             strValue = roundStringDecimal(normalised, precision);
         }
 
-        for (const rule of rules) {
-            const appliesToType =
-            rule.type === true || (Array.isArray(rule.type) && rule.type.includes(type));
-      
-            if (appliesToType) {
-              const regex = new RegExp(rule.regex, "g");
-              strValue = strValue.replace(regex, rule.replace);
-            }
+        for (const rule of compiledRules(dialectConfig.sqlize, type)) {
+            strValue = strValue.replace(rule.regex, rule.replace);
         }
 
         if(strValue === '' || strValue === 'null') {

@@ -1,5 +1,5 @@
 import type { MetadataHeader, DatabaseConfig, InsertInput, QueryInput, DataRow } from "../../../config/types";
-import { getInsertValues, getTempTableName, getHistoryTableName, getTrueTableName } from "../../../helpers/utilities";
+import { createRowBinder, getTempTableName, getHistoryTableName, getTrueTableName } from "../../../helpers/utilities";
 
 // Shared, dialect-agnostic logic for the three insert builders. SQL assembly diverges too much
 // to unify (ON CONFLICT / ON DUPLICATE KEY / MERGE), but input resolution, column derivation, the
@@ -60,7 +60,7 @@ export function updatableColumns(columns: string[], header: MetadataHeader, prim
 // Flatten a chunk of row objects into the bound-parameter array (or pass through pre-flattened arrays).
 export function flattenInsertParams(rows: DataRow[], header: MetadataHeader, cfg?: DatabaseConfig): unknown[] {
     if (typeof rows[0] === "object" && !Array.isArray(rows[0])) {
-        return rows.map(row => getInsertValues(header, row, undefined, cfg, false)).flat();
+        return rows.map(createRowBinder(header, undefined, cfg, false)).flat();
     }
     return (rows as unknown[]).flat();
 }

@@ -101,23 +101,18 @@ export const PostgresIndexQueryBuilder = {
         const t1 = "t1";
         const t2 = "t2";
 
-        const conflictColumns = Object.entries(structure.uniques).map(([index_name, cols]) => {
-          const condition = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
-          const alias = index_name;
-
-          return `  SUM(CASE WHEN ${condition} THEN 1 ELSE 0 END) AS ${q(alias)}`;
-        });
-
         const primaryMismatch = structure.primary.length
           ? structure.primary.map(col => `${t1}.${q(col)} IS DISTINCT FROM ${t2}.${q(col)}`).join(" OR ")
           : "FALSE";
 
-        const query = `SELECT
-            ${conflictColumns.join(",\n")}
-            FROM ${schemaPrefix}${q(table)} ${t1}
-            JOIN ${schemaPrefix}${q(tempTable)} ${t2}
-            ON (${primaryMismatch});
-            `.trim();
+        // Join on the unique columns (indexed, near-linear) and filter on the PK mismatch. Joining on
+        // the mismatch itself visits every (live, staged) row pair, which is quadratic in load size.
+        const conflictColumns = Object.entries(structure.uniques).map(([indexName, cols]) => {
+            const sameUnique = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
+            return `(SELECT COUNT(*) FROM ${schemaPrefix}${q(table)} ${t1} JOIN ${schemaPrefix}${q(tempTable)} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${q(indexName)}`;
+        });
+
+        const query = `SELECT\n${conflictColumns.join(",\n")};`;
       
         return {
           query,
