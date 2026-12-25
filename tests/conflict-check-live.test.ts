@@ -2,9 +2,7 @@ import { Database } from "./utils/testConfig";
 import { ALL_DIALECT_CONFIGS } from "./utils/allDialects";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// The conflict check counts (live, staged) row pairs that share a unique value under different primary
-// keys. It joins on the unique columns; the original cross join took ~50s at 20k rows. These pin the
-// counts against a brute-force count in JS, and the scaling.
+// The check joins on the unique columns because a cross join took about 50s at 20k rows.
 
 const TABLE = "conflict_check_live";
 const STAGING = "temp_staging__conflict_check_live";

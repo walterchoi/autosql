@@ -1,8 +1,7 @@
 import { buildInsertIntoStreamStagingQuery } from "../src/helpers/streamHelpers";
 import type { DatabaseConfig } from "../src/config/types";
 
-// A18: the streaming staging insert used String(v), turning objects/arrays into "[object Object]" /
-// "a,b,c" — a JSON source that round-trips via autoSQL corrupted via openStream. It now JSON-stringifies.
+// String(v) would turn objects into "[object Object]" and arrays into "a,b,c" (A18).
 describe("stream staging insert serialises objects as JSON, not [object Object] (A18)", () => {
     const cfg = { sqlDialect: "pgsql", schema: "test_schema" } as DatabaseConfig;
 

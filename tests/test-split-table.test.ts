@@ -58,7 +58,7 @@ const newData: Record<string, any>[] = [
         email: "bob.smith@example.com",
         phone: "987-654-3210",
         address: "456 Maple Avenue, Shelbyville",
-        leads: null, // No leads assigned
+        leads: null,
         status: "Pending",
         opportunityId: "OPP-002"
     },
@@ -69,8 +69,8 @@ const newData: Record<string, any>[] = [
         phone: "555-123-4567",
         address: "789 Oak Lane, Capital City",
         leads: 2,
-        status: null, // Status unknown
-        opportunityId: null // No opportunity assigned yet
+        status: null,
+        opportunityId: null
     }
 ];
 
@@ -95,7 +95,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             const dropQuery2 = db.dropTableQuery(`${TEST_TABLE_NAME}__part_002`);
             await db.runQuery(dropQuery2);
 
-            // ✅ Create the main table
             await db.runQuery(`
                 CREATE TABLE ${config.schema}.${TEST_TABLE_NAME} (
                     id INT PRIMARY KEY,
@@ -103,7 +102,6 @@ Object.values(DB_CONFIG).forEach((config) => {
                 );
             `);
 
-            // ✅ Create split tables
             await db.runQuery(`
                 CREATE TABLE ${config.schema}.${TEST_TABLE_NAME}__part_001 (
                     id INT PRIMARY KEY,
@@ -119,18 +117,16 @@ Object.values(DB_CONFIG).forEach((config) => {
                 );
             `);
 
-            // ✅ Run the query
             const splitQuery = db.getSplitTablesQuery(TEST_TABLE_NAME);
             const currentSplitResults = await db.runQuery(splitQuery);
 
-            // ✅ Validate output
-            expect(currentSplitResults.success).toBe(true); // Ensure query was successful
-            expect(currentSplitResults.results).toBeDefined(); // Ensure results exist
-            expect(currentSplitResults.results!.length).toBe(6); // Use ! to assert results exist
+            expect(currentSplitResults.success).toBe(true);
+            expect(currentSplitResults.results).toBeDefined();
+            expect(currentSplitResults.results!.length).toBe(6);
 
             const normalizeKeys = (obj: Record<string, any>) =>
                 Object.keys(obj).reduce((acc, key) => {
-                    acc[key.toLowerCase()] = obj[key]; // Convert all keys to lowercase
+                    acc[key.toLowerCase()] = obj[key];
                     return acc;
                 }, {} as Record<string, any>);
             
@@ -158,7 +154,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             const dropQuery2 = db.dropTableQuery(`${TEST_TABLE_NAME}__part_002`);
             await db.runQuery(dropQuery2);
 
-            // ✅ Create only the main table
             await db.runQuery(`
                 CREATE TABLE ${config.schema}.${TEST_TABLE_NAME} (
                     id INT PRIMARY KEY,
@@ -166,14 +161,12 @@ Object.values(DB_CONFIG).forEach((config) => {
                 );
             `);
 
-            // ✅ Run the query
             const splitQuery = db.getSplitTablesQuery(TEST_TABLE_NAME);
             const currentSplitResults = await db.runQuery(splitQuery);
 
-            // ✅ Validate output
-            expect(currentSplitResults.success).toBe(true); // Ensure query was successful
-            expect(currentSplitResults.results).toBeDefined(); // Ensure results exist
-            expect(currentSplitResults.results!.length).toBe(0); // Use ! to assert results exist
+            expect(currentSplitResults.success).toBe(true);
+            expect(currentSplitResults.results).toBeDefined();
+            expect(currentSplitResults.results!.length).toBe(0);
         });
     });
 });

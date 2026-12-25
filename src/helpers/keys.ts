@@ -3,13 +3,12 @@ import type { MetadataHeader, ColumnDefinition, DatabaseConfig, DataRow } from "
 import { GROUPINGS } from "../config/groupings";
 import { generateCombinations, isCombinationUnique } from "../helpers/utilities";
 
-/** Column definition for an auto-generated surrogate primary key (BIGINT AUTO_INCREMENT / BIGSERIAL). */
 function surrogateColumnDefinition(): ColumnDefinition {
     return {
         type: "bigint",
         length: 0,
         allowNull: false,
-        // A PRIMARY KEY is implicitly unique; `unique` false avoids a redundant UNIQUE constraint.
+        // A PRIMARY KEY is already unique; true would add a redundant UNIQUE constraint.
         unique: false,
         index: false,
         pseudounique: false,
@@ -20,15 +19,8 @@ function surrogateColumnDefinition(): ColumnDefinition {
     };
 }
 
-/**
- * Apply the opt-in surrogate primary key: an auto-increment column added when a dataset has no
- * natural key. Deliberately STICKY to the existing table — compareMetaData must see no key change
- * on a re-ingest, or it drops the surrogate and thrashes the PK.
- *
- *  - Existing table WITH a surrogate: keep it as sole PK, ignoring whatever this batch inferred.
- *  - Existing table WITHOUT one: never introduce it.
- *  - New table: inject one only when predictIndexes found no natural PK.
- */
+/** Keeps an existing table's surrogate and never adds one to a table without it: any key change seen by
+ * compareMetaData on a re-ingest would drop the surrogate and rebuild the PK. */
 export function applySurrogateKey(
     metaData: MetadataHeader,
     existingMetaData: MetadataHeader | null | undefined,
@@ -40,10 +32,9 @@ export function applySurrogateKey(
         const existingSurrogate = Object.entries(existingMetaData).find(
             ([, col]) => col.autoIncrement === true && col.primary === true
         )?.[0];
-        // Respect the existing schema's key strategy; only stay sticky to an existing surrogate.
         if (!existingSurrogate) return metaData;
 
-        const result: MetadataHeader = JSON.parse(JSON.stringify(metaData));
+        const result: MetadataHeader = JSON.parse(JSON.stringify(metaData)) as MetadataHeader;
         for (const col in result) {
             if (result[col].primary) result[col].primary = false;
         }
@@ -51,25 +42,25 @@ export function applySurrogateKey(
         return result;
     }
 
-    // New table: a surrogate is only a *fallback* — a natural key always wins.
+    // A surrogate is only a fallback: a natural key always wins.
     const hasPrimary = Object.values(metaData).some(col => col.primary === true);
     if (hasPrimary) return metaData;
 
     const name = config.surrogateKeyColumn || DEFAULTS.surrogateKeyColumn;
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- name comes from config, not metaData's own keys; it genuinely may not be a column yet (noUncheckedIndexedAccess isn't set).
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- name comes from config and may not be a column.
     if (metaData[name]) {
         throw new Error(
             `surrogateKey: cannot add surrogate column "${name}" because a column with that name ` +
             `already exists in the data. Set \`surrogateKeyColumn\` to a non-colliding name.`
         );
     }
-    // Prepend so the id column reads first in the created table.
+    // Prepended so the id column comes first in the created table.
     return { [name]: surrogateColumnDefinition(), ...metaData };
 }
 
 interface EncodedColumn { ids: Uint32Array; distinct: number }
 
-/** Map each row's cell to a small integer such that two cells share one exactly when their JSON is equal (A24). */
+/** Two cells share an id exactly when their JSON is equal (A24). */
 function encodeColumn(data: DataRow[], column: string): EncodedColumn {
     const ids = new Uint32Array(data.length);
     const primitives = new Map<unknown, number>();
@@ -92,18 +83,14 @@ function encodeColumn(data: DataRow[], column: string): EncodedColumn {
     return { ids, distinct };
 }
 
-/**
- * `isCombinationUnique` for many column sets over one dataset. Columns are encoded once, so a set is
- * rejected by counting alone when it has fewer possible tuples than rows, and otherwise needs one
- * integer lookup per row instead of a JSON tuple.
- */
+/** Matches `isCombinationUnique`, but encodes each column once so checking many column sets avoids a JSON tuple per row. */
 function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
     const encoded = new Map<string, EncodedColumn | null>();
     const results = new Map<string, boolean>();
     const encode = (column: string): EncodedColumn | null => {
         let entry = encoded.get(column);
         if (entry === undefined) {
-            // Unserialisable cell (e.g. a BigInt): defer to the reference check, which throws only if it reaches it.
+            // Unserialisable cell (e.g. a BigInt): defer to isCombinationUnique, which throws only if it reaches it.
             try { entry = encodeColumn(data, column); } catch { entry = null; }
             encoded.set(column, entry);
         }
@@ -137,29 +124,24 @@ function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolea
     };
 }
 
-/** Inference-only knobs for `predictIndexes` (none of them touch an explicit `primaryKey` hint). */
 export interface KeyInferenceOptions {
-    /** See `DatabaseConfig.extendHintWithUniqueId`. */
     extendHintWithUniqueId?: boolean;
-    /** See `DatabaseConfig.excludeKeyCandidates`. */
     excludeKeyCandidates?: string[];
-    /** See `DatabaseConfig.minRowsForKeyInference`. */
     minRowsForKeyInference?: number;
 }
 
-/** A column named exactly "id" or ending in "_id". Anchored so words ending in "id" (paid, void, grid) don't match. */
+/** Anchored so words ending in "id" (paid, void, grid) don't match. */
 const ID_LIKE_NAME = /(^id$|_id$)/i;
 
 export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
-    // P4: bound the composite-key search. Without a cap it tries every subset of pseudo-unique
-    // columns (O(2^N)), each scanned over all rows — a real hang on a wide, key-less table.
+    // P4: uncapped, the search tries every column subset (O(2^N)) over all rows and hangs on a wide, key-less table.
     const maxComposite = Math.max(1, maxCompositeKeyColumns ?? 4);
     try {
-        const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data));
+        const headers: MetadataHeader = JSON.parse(JSON.stringify(meta_data)) as MetadataHeader;
         const maxKeyLength = maxKeyLengthInput || DEFAULTS.maxKeyLength;
         let primaryKeyFound = false;
         const excludedFromKey = new Set(inferenceOptions?.excludeKeyCandidates ?? []);
-        // Too few rows to say anything about uniqueness: leave the key to the hint (or to nothing).
+        // Too few rows prove nothing about uniqueness, so leave the key to the hint.
         const minRows = inferenceOptions?.minRowsForKeyInference ?? 0;
         const inferenceSuppressed = minRows > 0 && (data?.length ?? 0) < minRows;
 
@@ -168,14 +150,12 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         const potentialCompositeKeys: string[] = [];
         const nullablePseudoUniqueColumns: string[] = [];
 
-        // Key limits are in bytes, so a multibyte (CJK/emoji) value can exceed the limit even when its
-        // char length looks fine. When sample data is available, capture each column's max byte length
-        // in one pass so the index/key checks below gate on it (falls back to char length otherwise).
+        // Key limits are in bytes, so a multibyte (CJK/emoji) value can exceed one even when its character length fits.
         const maxByteLenByColumn: Record<string, number> = {};
         if (data && data.length) {
             for (const row of data) {
                 for (const col in row) {
-                    const v = row[col];
+                    const v = row[col] as string | number | null | undefined;
                     if (v === null || v === undefined) continue;
                     const text = typeof v === "string" ? v : String(v);
                     const max = maxByteLenByColumn[col] ?? 0;
@@ -193,9 +173,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             const isText = GROUPINGS.textGroup.includes(columnType) && columnType !== "varchar";
             const isDate = GROUPINGS.dateGroup.includes(columnType);
 
-            // An explicitly requested primary key must be honored even if long/text/decimal — else it
-            // is silently dropped and a different key (or none) chosen. Auto-index exclusions below
-            // apply only to non-explicit columns.
+            // Honour an explicit key even if long, text or decimal; skipping it would silently pick a different key or none.
             const isExplicitPrimaryKey = !!(primaryKey && primaryKey.includes(columnName));
 
             if (!isExplicitPrimaryKey && isText) continue;
@@ -216,7 +194,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                     requiredPrimaryKeys.push(columnName);
                 }
             } else if (excludedFromKey.has(columnName)) {
-                // Never a key candidate (still indexed above): e.g. random-IV ciphertext is perfectly unique.
+                // Still indexed above, but never a key candidate: random-IV ciphertext, for example, is perfectly unique.
                 continue;
             } else if (column.unique && !column.allowNull) {
                 potentialPrimaryKeys.push(columnName);
@@ -228,12 +206,8 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         }
         
         if (!primaryKeyFound && !inferenceSuppressed) {
-            // Pick the one best-guess unique column by the old heuristic (exactly "id"/"_id", else
-            // numeric, else shortest name). This alone has no notion of `requiredPrimaryKeys` — a
-            // caller's partial key hint — so it must never be allowed to run BEFORE the composite
-            // search when a hint exists: it would happily pick some unrelated column that merely
-            // looks unique in this batch (a metric, a row-level id) instead of the real composite the
-            // search below would find alongside the hint.
+            // Ignores `requiredPrimaryKeys`, so never use it when there is a hint: it would pick an unrelated column that
+            // merely looks unique in this batch (a metric, a row-level id).
             const singleKeyFallback = (): string[] | null => {
                 if (potentialPrimaryKeys.length === 0) return null;
                 let idLikeKey: string | null = null;
@@ -243,8 +217,6 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 for (const key of potentialPrimaryKeys) {
                   const type = headers[key].type ?? "";
 
-                  // Prefer a key exactly "id" or ending in "_id". Anchored so words ending in "id"
-                  // (paid, void, valid, grid, rapid) aren't mistaken for identifier columns.
                   if (!idLikeKey && ID_LIKE_NAME.test(key)) {
                     idLikeKey = key;
                   }
@@ -268,20 +240,16 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             };
 
             const hasRequiredHint = requiredPrimaryKeys.length > 0;
-            // A hint always goes composite-first (never diluted by the fallback); an unhinted caller
-            // only does, opt-in, via `preferCompositeKeys` (today's exact default order otherwise).
             const trySingleKeyFirst = !hasRequiredHint && preferCompositeKeys !== true;
 
             let selectedPrimaryKey: string[] | null = trySingleKeyFirst ? singleKeyFallback() : null;
 
-            // Opt-in: a hint that isn't unique alone (a constant tenant column) plus a lone unique
-            // id-named column. Name-gated on purpose: a unique metric must never join a hint (3.1.0).
+            // Name-gated on purpose: a metric that happens to be unique must never join a hint.
             if (!selectedPrimaryKey && hasRequiredHint && inferenceOptions?.extendHintWithUniqueId === true) {
                 const idKey = potentialPrimaryKeys.find(key => ID_LIKE_NAME.test(key));
                 if (idKey) selectedPrimaryKey = [...requiredPrimaryKeys, idKey];
             }
 
-            // If no unique column exists, try pseudo-unique combinations using data
             let foundUniqueCombination = false;
             const dateColumns = Object.keys(headers).filter(
                 col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
@@ -289,7 +257,6 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
             const isUnique = createUniquenessChecker(data ?? []);
             if (!selectedPrimaryKey && data && data.length > 0) {
-                // Find the smallest set of pseudo-unique columns that together are unique
                 const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
                 for (let i = 1; i <= cap1; i++) {
                     const combinations = generateCombinations(potentialCompositeKeys, i);
@@ -325,11 +292,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 }
             }
 
-            // Composite-first (via preferCompositeKeys, no hint involved) found nothing — fall back to
-            // the single-key heuristic now, so a table doesn't end up with NO key where today's default
-            // order would have found one. A hinted call never reaches here with nothing selected: its
-            // hint columns were already marked primary unconditionally above, so "nothing more found"
-            // correctly means "just the hint," not "pick an unrelated column."
+            // Without this, `preferCompositeKeys` could leave a table with no key where the default order finds one.
             if (!selectedPrimaryKey && !trySingleKeyFirst && !hasRequiredHint) {
                 selectedPrimaryKey = singleKeyFallback();
             }

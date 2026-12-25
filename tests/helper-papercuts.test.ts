@@ -1,10 +1,9 @@
 import { isCombinationUnique, estimateRowSize } from "../src/helpers/utilities";
 
-// A24: isCombinationUnique built its key by joining on "|", which collided on an embedded "|", coerced
-// null to "" and read 1 the same as "1". It now JSON-encodes the tuple.
+// A plain "|" join would collide on an embedded "|", conflate null with "" and read 1 the same as "1" (A24).
 describe("isCombinationUnique — unambiguous composite key (A24)", () => {
     test("an embedded delimiter no longer causes a false collision", () => {
-        // Old '|' join: ["a|b","c"] and ["a","b|c"] both became "a|b|c".
+        // Joined on "|", both rows would become "a|b|c".
         expect(isCombinationUnique([{ x: "a|b", y: "c" }, { x: "a", y: "b|c" }], ["x", "y"])).toBe(true);
     });
     test("null vs empty-string, and number vs numeric-string, are distinct", () => {
@@ -16,8 +15,7 @@ describe("isCombinationUnique — unambiguous composite key (A24)", () => {
     });
 });
 
-// A25: estimateRowSize counted varchar by CHARACTERS; a char can be multi-byte (utf8mb4 up to 4, SQL
-// Server NVARCHAR = 2), so the row-size limit under-counted and autoSplit under-triggered.
+// Counting characters instead of bytes would under-count the row size, so autoSplit would trigger too late (A25).
 describe("estimateRowSize counts varchar bytes per dialect (A25)", () => {
     const meta: any = { c: { type: "varchar", length: 100 } };
     test("MySQL counts a varchar char as up to 4 bytes", () => {
@@ -29,5 +27,3 @@ describe("estimateRowSize counts varchar bytes per dialect (A25)", () => {
     });
 });
 
-// (A20 openStream-on-SQL-Server fail-fast guard removed in spec-4 slice B — streaming now emits T-SQL and
-// is supported; live coverage in sqlserver-streaming-live.test.ts.)

@@ -5,11 +5,7 @@ import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResult
 import { DEFAULTS } from "../config/defaults";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
-/**
- * Staging pipeline collaborator: create, populate, resolve conflicts, merge, clean up. Holds a
- * back-ref to the handler because table configuration and direct insert are worker-dispatched and
- * per-row degradation lives there.
- */
+/** Holds the handler because table configuration and direct insert are worker-dispatched. */
 export class StagingPipeline {
     private handler: AutoSQLHandler;
     private db: Database;
@@ -24,8 +20,7 @@ export class StagingPipeline {
         const uniqueTables = Array.from(new Set(insertInput.map(input => input.table)));
 
         const stagingQueries: QueryInput[][] = uniqueTables.map(table => {
-            // Drop any leftover staging table first: a crashed run's orphan would make CREATE
-            // TABLE IF NOT EXISTS reuse its stale schema instead of matching the current real table.
+            // A crashed run's leftover would make CREATE TABLE IF NOT EXISTS reuse its stale schema.
             const tempTableName = getTempTableName(table, stagingPrefix);
             return [this.db.getDropTableQuery(tempTableName), this.db.getCreateTempTableQuery(table, stagingPrefix)];
         });
@@ -36,9 +31,8 @@ export class StagingPipeline {
     }
 
     async insertStagingTables(insertInput: InsertInput[]): Promise<QueryResult[]> {
-        // Staging is a CTAS clone of the already-configured real table, so re-applying its ALTER
-        // changes would try to re-add columns the clone already has. Clear the changes but keep
-        // updatedMetaData, so per-column value resolution (e.g. dwh_* defaults) still works.
+        // Staging clones the already-altered real table, so re-applying its changes would re-add existing columns.
+        // updatedMetaData stays because per-column value resolution (e.g. dwh_* defaults) needs it.
         const emptyChanges: AlterTableChanges = {
             addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
             nullableColumns: [], noLongerUnique: [], primaryKeyChanges: [],
@@ -63,7 +57,7 @@ export class StagingPipeline {
         return this.handler['insertData'](stagingInputs)
     }
 
-    /** The INSERT path with each batch bound as arrays (see getArrayInsertBuilder). Null = use plain VALUES. */
+    /** Null means the caller should use plain VALUES (see getArrayInsertBuilder). */
     private async arrayInsertStaging(input: InsertInput): Promise<QueryResult[] | null> {
         const config = this.db.getConfig();
         const header = input.comparedMetaData?.updatedMetaData || input.metaData;
@@ -81,11 +75,7 @@ export class StagingPipeline {
         return results;
     }
 
-    /**
-     * Populate staging via the dialect's bulk-copy mechanism, the opt-in `bulkLoad` fast path (the
-     * temp-to-real merge is unchanged, so upsert semantics hold). Falls back to INSERT per table
-     * on failure — COPY is all-or-nothing, so staging is empty on fallback.
-     */
+    /** Bulk copy is all-or-nothing, so staging is still empty when this falls back to INSERT. */
     private async bulkLoadStaging(stagingInputs: InsertInput[]): Promise<QueryResult[]> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
@@ -93,8 +83,7 @@ export class StagingPipeline {
         const results: QueryResult[] = [];
         for (const input of stagingInputs) {
             const header = input.comparedMetaData?.updatedMetaData || input.metaData;
-            // Same column set as the INSERT path: drop auto-increment (surrogate) columns so the DB
-            // assigns them. getInsertValues drops the same columns per row, keeping columns/values aligned.
+            // Must drop the same columns as createRowBinder, or columns and values misalign.
             const columns = Object.keys(header).filter(col => !(excludeAutoIncrement && header[col].autoIncrement === true));
             const valueRows = input.data.map(createRowBinder(header, dialectConfig, config, true));
             try {
@@ -125,7 +114,6 @@ export class StagingPipeline {
         const stagingPrefix = insertInput[0]?.stagingPrefix;
         const uniqueTables = Array.from(new Set(insertInput.map(input => input.table)));
 
-        // First input seen per table — its resolved metadata drives the metadata-derived path.
         const inputByTable = new Map<string, InsertInput>();
         for (const input of insertInput) {
             if (!inputByTable.has(input.table)) inputByTable.set(input.table, input);
@@ -136,9 +124,7 @@ export class StagingPipeline {
             primary: string[]
         }> = {};
 
-        // Derive the constraint structure from already-known metadata where it is provably identical
-        // to the live catalog (see deriveConstraintStructure), else introspect. Deriving skips a
-        // round-trip on the common path: idempotent re-ingest of a stable schema.
+        // Deriving skips a catalog round trip on the common path: re-ingesting a stable schema.
         const tablesToIntrospect: string[] = [];
         for (const table of uniqueTables) {
             const derived = this.deriveConstraintStructure(inputByTable.get(table));
@@ -149,9 +135,7 @@ export class StagingPipeline {
         if (tablesToIntrospect.length > 0) {
             const uniqueIndexesQuery = tablesToIntrospect.map(table => [this.db.getUniqueIndexesQuery(table)]);
             const primaryKeyQuery = tablesToIntrospect.map(table => [this.db.getPrimaryKeysQuery(table)]);
-            // Run unique-index and primary-key introspection as ONE concurrency-governed batch (both
-            // are independent reads) rather than two sequential round-trips. Results come back in input
-            // order, so the first N groups are unique indexes and the next N are PKs.
+            // One batch, not two sequential round trips; results keep input order, so unique indexes come first, then PKs.
             const introspection : QueryResult[] = await this.db.runTransactionsWithConcurrency([
                 ...uniqueIndexesQuery,
                 ...primaryKeyQuery,
@@ -163,9 +147,9 @@ export class StagingPipeline {
                 const table = tablesToIntrospect[i];
                 const uniqueIndexes = allUniqueKeys[i];
                 const primaryColumns = allPrimaryKeys[i]
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- allUniqueKeys/allPrimaryKeys are indexed by the tablesToIntrospect loop bound, not their own (noUncheckedIndexedAccess isn't set); their length isn't statically tied to it.
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the results array may be shorter than the loop bound
                 if (!uniqueIndexes?.results) continue;
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same reasoning as above.
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same as above
                 if (!primaryColumns?.results) continue;
 
                 const normalizedUniques = uniqueIndexes.results
@@ -178,31 +162,28 @@ export class StagingPipeline {
 
                 const structure = tableStructure[table] ?? { uniques: {}, primary: [] };
                 normalizedUniques.forEach(result => {
-                    structure.uniques[result.index_name] = (result.columns as string)
+                    structure.uniques[result.index_name as string] = (result.columns as string)
                         .split(",")
                         .map(col => col.trim());
                 });
                 normalizedPrimary.forEach(result => {
-                    structure.primary.push(result.column_name);
+                    structure.primary.push(result.column_name as string);
                 });
                 tableStructure[table] = structure;
             }
         }
 
-        // A unique index containing the whole primary key can't conflict: equal index columns imply an
-        // equal key. Dropping those often removes the check (and its round trip) altogether.
+        // An index containing the whole primary key can't conflict: equal index columns imply an equal key.
         for (const structure of Object.values(tableStructure)) {
             structure.uniques = Object.fromEntries(Object.entries(structure.uniques)
                 .filter(([, cols]) => !structure.primary.every(pk => cols.includes(pk))));
         }
 
-        // Only tables that actually have a unique index AND a primary key need a conflict check.
-        // Carry the table name alongside each query so results correlate robustly even when some
-        // tables are filtered out here.
+        // Tables are filtered here, so results must be matched through conflictTables, not the original input order.
         const conflictTables = Object.keys(tableStructure).filter(table => {
             const structure = tableStructure[table];
-            return (Object.keys(structure.uniques).length > 0 && // at least one unique constraint
-            Array.isArray(structure.primary) && structure.primary.length > 0 // at least one primary key
+            return (Object.keys(structure.uniques).length > 0 &&
+            Array.isArray(structure.primary) && structure.primary.length > 0
             );
         });
         const conflictsQuery = conflictTables.map(table => {
@@ -225,8 +206,7 @@ export class StagingPipeline {
             const numericCount = typeof count === "string" ? parseInt(count) : Number(count);
             if (numericCount > 0) {
                 violatingIndexes.push(indexName);
-                // Only queue the DROP when opted in (A10). Off (default) → keep the constraint; the
-                // merge then fails loud / diverts on the collision.
+                // Off by default (A10): the constraint stays and the merge fails loud or diverts on the collision.
                 if (dropUniques) tableConstraintsQueries.push(this.db.getDropUniqueConstraintQuery(table, indexName))
             }
           }
@@ -241,12 +221,8 @@ export class StagingPipeline {
           }
         }
 
-        // Re-acquire each table's schema lock around its DROP — the load's advisory lock is
-        // released before inserts (held only through inference/DDL), so without this two
-        // concurrent same-constraint DROPs run unserialized DDL live. Residual TOCTOU, accepted:
-        // the conflict count above ran before this lock, so both loads can decide to drop; the
-        // loser DROPs an already-gone constraint and fails loud (no IF EXISTS), beating the prior
-        // race that could corrupt the DDL.
+        // The load's lock was released before the inserts, so concurrent DROPs would otherwise run unserialized.
+        // Both loads can still decide to drop; the loser then fails loud on the missing constraint, which is accepted.
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
         const lockTimeout = config.schemaLockTimeout ?? DEFAULTS.schemaLockTimeout;
@@ -267,19 +243,8 @@ export class StagingPipeline {
         return;
     }
 
-    /**
-     * Derive a table's constraint structure from resolved metadata, skipping a catalog round-trip
-     * — but only when provably identical to the live catalog. Returns null (caller introspects
-     * instead) whenever deriving could drop the wrong or already-gone constraint:
-     *   • no compared/resolved metadata available;
-     *   • a unique was dropped this run (`noLongerUnique` — `updatedMetaData` still shows it unique);
-     *   • the PK changed this run (`primaryKeyChanges`, which the conflict-count join keys on);
-     *   • a newly-added column is unique (its index name isn't introspected yet);
-     *   • a unique column has no `uniqueName` (inferred/just-created uniques, incl. every first
-     *     load, and MySQL's column-named uniques — the DROP target is unknown);
-     *   • a column is in >1 non-primary unique index (`uniqueName` comma-joined) — the single-name
-     *     model can't reconstruct a composite index's full column set without risking an over-drop.
-     */
+    /** Null (caller introspects) unless provably identical to the live catalog: a wrong guess could drop the wrong
+     * constraint. After a dropped unique, `updatedMetaData` still shows the column as unique. */
     private deriveConstraintStructure(input?: InsertInput): { uniques: Record<string, string[]>, primary: string[] } | null {
         if (!input) return null;
         const changes = input.comparedMetaData?.changes;
@@ -293,12 +258,10 @@ export class StagingPipeline {
         const primary: string[] = [];
         for (const [columnName, def] of Object.entries(meta)) {
             if (def.primary) primary.push(columnName);
-            // Unique but no real DB index name → DROP target unknown (just-created/inferred unique);
-            // bail to live introspection.
+            // No index name means the DROP target is unknown (just-created or inferred unique).
             if (def.unique && !def.uniqueName) return null;
             if (def.uniqueName) {
-                // Comma → column is in >1 non-primary unique index; the single-name model can't group
-                // composite indexes unambiguously, so fall back rather than mis-scope.
+                // A comma means several unique indexes share the column, so composite indexes can't be regrouped reliably.
                 if (def.uniqueName.includes(',')) return null;
                 (uniques[def.uniqueName] ??= []).push(columnName);
             }
@@ -316,9 +279,7 @@ export class StagingPipeline {
         })
         const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
 
-        // Opt-in degradation without row-level history: perRowFallback + rejectedRowsTable retries
-        // a failed table's rows per-row and diverts unrecoverable ones (default: all-or-nothing).
-        // addHistory uses insertFromStagingTablesAtomic instead, to keep history/data consistent.
+        // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
         const config = this.db.getConfig();
         if (options?.perRowFallback && config.rejectedRowsTable && allInsertResults.some(r => !r.success)) {
             return this.handler['degradation'].applyStagingPerRowFallback(insertInput, allInsertResults);
@@ -328,16 +289,8 @@ export class StagingPipeline {
         return allInsertResults
     }
 
-    /**
-     * Zero-window staging merge WITH row-level history: before-image capture and merge run in ONE
-     * transaction per table, so history and data commit or roll back together. `historyByTable`
-     * maps a real table to its history input; a table absent from it merges with no before-image.
-     *
-     * On merge failure: plain atomic history surfaces all-or-nothing (the table's transaction
-     * already rolled back); the degradation combo (rejectedRowsTable + addHistory) falls back to
-     * a per-PK loop, each PK's [before-image, merge] its own transaction, so a violation only
-     * rolls back and diverts that PK.
-     */
+    /** Before-image and merge share ONE transaction per table, so history and data commit or roll back together.
+     * With rejectedRowsTable, a failed table is retried one PK per transaction and only the violating PKs divert. */
     async insertFromStagingTablesAtomic(insertInput: InsertInput[], historyInputs: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
         const historyByTable = new Map<string, InsertInput>();
         for (const h of historyInputs) {
@@ -345,7 +298,6 @@ export class StagingPipeline {
         }
         const stagingInputs: InsertInput[] = insertInput.map(input => ({ ...input, insertType: "UPDATE" }));
 
-        // Whole-table attempt: [before-image (if history-eligible), merge] as one transaction per table.
         const groups: QueryInput[][] = stagingInputs.map((stagingInput, i) => {
             const group: QueryInput[] = [];
             const historyInput = historyByTable.get(insertInput[i].table);
@@ -355,9 +307,7 @@ export class StagingPipeline {
         });
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
 
-        // Without rejectedRowsTable, nothing to divert to: the failed table's [before-image,
-        // merge] transaction already rolled back atomically — surface all-or-nothing
-        // (plain-addHistory atomicity path, spec-1 §5.b / PR 2g).
+        // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
         if (!(options?.perRowFallback && this.db.getConfig().rejectedRowsTable)) {
             throwIfFailedResults(allResults, 'insert from staging table queries');
             return allResults;

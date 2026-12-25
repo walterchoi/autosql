@@ -4,12 +4,9 @@ import { existsSync } from "fs";
 import type { DatabaseConfig } from "../config/types";
 import type { WorkerResultMessage, WorkerTaskMessage, WorkerTaskResult } from "./workerTypes";
 
-// workerData is a structured clone, which can't carry functions/live handles — strip logger/
-// sshClient/sshStream (A8) or spawning throws DataCloneError. The worker re-derives from `sshConfig`.
-// `Partial`: WorkerPool itself only reads workerTaskTimeout/maxWorkers — the full config is only
-// validated downstream, by the worker thread's own Database.create()/validateConfig.
+// Structured clone can't carry functions or live handles, so spawning would throw DataCloneError (A8).
 export function stripNonCloneable(config: Partial<DatabaseConfig>): Partial<DatabaseConfig> {
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- exported; a plain-JS caller can pass null/undefined despite the TS type, and this returns it unchanged instead of throwing on the destructure below.
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can pass null or undefined.
   if (!config || typeof config !== "object") return config;
   const { logger, sshClient, sshStream, ...cloneable } = config;
   return cloneable;
@@ -36,15 +33,12 @@ class WorkerPool {
   private closed = false;
   private dbConfig: Partial<DatabaseConfig>;
 
-  // `workerFile` override is test-only (points at a crash fixture); production resolves the
-  // compiled worker next to this module.
+  // `workerFile` is for tests only (points at a crash fixture).
   constructor(size: number, dbConfig: Partial<DatabaseConfig>, workerFile?: string) {
-    // Sanitise ONCE up front so every spawned worker gets a cloneable config (A8).
     this.dbConfig = stripNonCloneable(dbConfig);
     this.workerFile = workerFile ?? resolve(__dirname, "worker.js");
 
-    // Per-task timeout (SECONDS -> ms), 0/undefined disables. Only guards an alive-but-wedged
-    // worker — 'error'/'exit' already catch worker death — so off by default.
+    // Seconds; 0 disables. Only guards a live but stuck worker, since 'error' and 'exit' already catch a dead one.
     const timeoutSec = Number(this.dbConfig.workerTaskTimeout) || 0;
     this.taskTimeoutMs = timeoutSec > 0 ? timeoutSec * 1000 : 0;
 
@@ -66,23 +60,21 @@ class WorkerPool {
     });
 
     worker.on("message", (msg: WorkerResultMessage) => {
-      // Ignore the graceful-shutdown ack — it's handled by gracefulTerminate, not a task result (A14).
+      // The shutdown ack belongs to gracefulTerminate, not to a task (A14).
       if ("__closed__" in msg) return;
       this.settleWorker(worker, msg);
       this.assignNextTask(worker);
     });
 
-    // @types/node types this listener's `err` as `any` (not `Error`) even though Node always
-    // passes a real Error here; annotated explicitly rather than inheriting that `any`.
+    // Annotated because @types/node types `err` as `any`.
     worker.on("error", (err: Error) => {
-      // Node emits 'exit' right after; failWorker is idempotent so that follow-up is a no-op.
+      // Node emits 'exit' right after; failWorker is idempotent, so that second call does nothing.
       this.failWorker(worker, err.message || String(err));
     });
 
     worker.on("exit", (code) => {
       if (this.closed) return; // expected teardown from close()
-      // Worker died without a result (terminate()/OOM/crash/process.exit) — without this, the
-      // task's resolver never fires and the load hangs.
+      // Without this, a worker that dies mid-task never resolves it and the load hangs.
       this.failWorker(worker, `Worker stopped unexpectedly (exit code ${code}) before returning a result`);
     });
 
@@ -90,9 +82,7 @@ class WorkerPool {
     this.idleWorkers.push(worker);
   }
 
-  /**
-   * Resolve a worker's in-flight task exactly once. Returns true if there was one to settle.
-   */
+  /** Settles at most once; returns false when nothing was in flight. */
   private settleWorker(worker: Worker, value: WorkerTaskResult): boolean {
     const entry = this.workerPending.get(worker);
     if (!entry) return false;
@@ -102,7 +92,6 @@ class WorkerPool {
     return true;
   }
 
-  /** Give a now-free worker the next queued task, or park it as idle. */
   private assignNextTask(worker: Worker): void {
     if (this.closed || !this.workers.includes(worker)) return;
     const nextTask = this.pendingTasks.shift();
@@ -125,24 +114,19 @@ class WorkerPool {
   }
 
   private handleTimeout(worker: Worker): void {
-    // Only act if this worker still owns the task we timed (it may have just replied).
+    // The worker may have just replied.
     if (!this.workerPending.has(worker)) return;
     this.failWorker(worker, `Worker task timed out after ${this.taskTimeoutMs} ms`);
   }
 
-  /**
-   * Settle a dead or timed-out worker's in-flight task, drop it from rotation, and if no workers
-   * remain fail every queued task so a caller can never hang on a dead pool. Idempotent, because
-   * 'error' is followed by 'exit'.
-   */
+  /** Idempotent, because 'error' is followed by 'exit'. */
   private failWorker(worker: Worker, reason: string): void {
     this.settleWorker(worker, { success: false, error: reason });
     this.workers = this.workers.filter((w) => w !== worker);
     this.idleWorkers = this.idleWorkers.filter((w) => w !== worker);
-    // Ensure the OS thread is gone (no-op if it already exited).
     worker.terminate().catch(() => {});
 
-    // Pool is empty — nothing will ever drain the queue, so fail it all rather than hang forever.
+    // No worker is left to drain the queue, so fail it rather than hang.
     if (this.workers.length === 0 && this.pendingTasks.length > 0) {
       const orphaned = this.pendingTasks.splice(0, this.pendingTasks.length);
       for (const task of orphaned) {
@@ -153,8 +137,7 @@ class WorkerPool {
 
   runTask(method: string, params: unknown): Promise<WorkerTaskResult> {
     return new Promise((resolve) => {
-      // Every worker died: fail fast rather than queue a task nothing will pick up (the path
-      // WorkerHelper hits dispatching the next task right after a crash settled the previous one).
+      // Fail fast: nothing would pick the task up. WorkerHelper gets here right after the last worker crashes.
       if (this.workers.length === 0) {
         resolve({ success: false, error: "Worker pool has no live workers" });
         return;
@@ -170,7 +153,6 @@ class WorkerPool {
 
   async close(graceMs = 2000) {
     this.closed = true;
-    // Clear any outstanding task timers so they can't fire during/after teardown.
     for (const entry of this.workerPending.values()) {
       if (entry.timer) clearTimeout(entry.timer);
     }
@@ -178,9 +160,7 @@ class WorkerPool {
     const workers = this.workers;
     this.workers = [];
     this.idleWorkers = [];
-    // Ask each worker to close DB connections first, then terminate — releases pooled server-side
-    // connections gracefully instead of leaking on an abrupt kill (A14). Bounded so a wedged
-    // worker can't hang teardown.
+    // Let workers close their DB connections first, bounded so a stuck one can't hang teardown (A14).
     await Promise.all(workers.map((w) => this.gracefulTerminate(w, graceMs)));
   }
 

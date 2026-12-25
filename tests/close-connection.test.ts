@@ -1,8 +1,6 @@
 import { Database } from "../src/db/database";
 
-// closeConnection's {success:false} branch (the driver's .end() throwing) had zero coverage for
-// any dialect — every existing test only exercises the happy path. The finally block's cleanup
-// (connection/sshClient/sshStream cleared) must still run even on failure.
+// The connection and SSH handles must be cleared even when the driver's .end() throws.
 
 function makeDb() {
     return Database.create({ sqlDialect: "mysql", host: "h", user: "u", password: "p", database: "d" }) as any;
@@ -40,7 +38,7 @@ describe("Database.closeConnection", () => {
         const result = await db.closeConnection();
 
         expect(result).toEqual({ success: false, error: "connection reset" });
-        expect(db.connection).toBeUndefined(); // finally still ran
+        expect(db.connection).toBeUndefined();
     });
 
     test("outlier: end() rejecting with a non-Error value reports \"Unknown error\"", async () => {
@@ -61,6 +59,6 @@ describe("Database.closeConnection", () => {
 
         expect(result).toEqual({ success: false, error: "tunnel already closed" });
         expect(db.connection).toBeUndefined();
-        expect(db.config.sshClient).toBeUndefined(); // still cleared despite the failure
+        expect(db.config.sshClient).toBeUndefined();
     });
 });

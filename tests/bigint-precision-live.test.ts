@@ -1,15 +1,10 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Real-world risk: a BIGINT id near int64's range exceeds JS's safe-integer limit
-// (Number.MAX_SAFE_INTEGER = 2^53-1). Without mysql2's supportBigNumbers, the driver handed back a
-// lossy JS Number for any such value — 9223372036854775807 AND 9223372036854775806 both silently
-// become 9223372036854776000, which doesn't just corrupt the stored value, it collapses two
-// genuinely distinct primary keys onto the same (wrong) number. pg/mssql's drivers already return
-// these as exact strings by default; this proves mysql now matches them.
+// Without mysql2's supportBigNumbers a BIGINT past 2^53-1 comes back as a rounded Number,
+// which can collapse two distinct primary keys into one.
 
-// A real, confirmed collision under lossy float64 rounding — two DISTINCT real int64 values that
-// both round to 9223372036854776000 as a JS Number.
+// Two distinct int64 values that both round to 9223372036854776000 as a JS Number.
 const MAX_INT64 = "9223372036854775807";
 const MAX_INT64_MINUS_1 = "9223372036854775806";
 
@@ -48,10 +43,10 @@ Object.values(DB_CONFIG).forEach((config) => {
 
             const r = await db.runQuery({ query: `SELECT ${qi("id")} AS id, ${qi("label")} AS label FROM ${ref} ORDER BY ${qi("label")}`, params: [] });
             expect(r.success).toBe(true);
-            expect(r.results).toHaveLength(2); // NOT collapsed into one row by a PK collision
+            expect(r.results).toHaveLength(2); // a rounded key would collapse these into one row
 
             const ids = r.results!.map((row: any) => String(row.id));
-            expect(ids).toEqual([MAX_INT64, MAX_INT64_MINUS_1]); // each exact, not rounded to 9223372036854776000
+            expect(ids).toEqual([MAX_INT64, MAX_INT64_MINUS_1]);
         });
 
         test("autoSQL's own insert path infers bigint for a real int64-range value and round-trips it exactly", async () => {
@@ -65,7 +60,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(res.success).toBe(true);
 
             const r = await db.runQuery({ query: `SELECT ${qi("id")} AS id FROM ${ref} ORDER BY ${qi("id")} DESC`, params: [] });
-            expect(r.results).toHaveLength(2); // both rows landed — no PK-collision overwrite
+            expect(r.results).toHaveLength(2); // a rounded key would overwrite one of the rows
             expect(r.results!.map((row: any) => String(row.id))).toEqual([MAX_INT64, MAX_INT64_MINUS_1]);
         });
 

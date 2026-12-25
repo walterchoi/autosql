@@ -4,7 +4,7 @@ import { CREATED_TIMESTAMP_NAMES, MODIFIED_TIMESTAMP_NAMES, DWH_LOADED_TIMESTAMP
 
 export function ensureTimestamps(dbConfig: DatabaseConfig, metaData: MetadataHeader, startDate: Date = new Date()): MetadataHeader {
     if (!dbConfig.addTimestamps) {
-      return metaData; // RETURN if timestamps are not required
+      return metaData;
     }
 
     const normalizedCreatedTimestampNames = CREATED_TIMESTAMP_NAMES.map(normalizeName);
@@ -13,7 +13,6 @@ export function ensureTimestamps(dbConfig: DatabaseConfig, metaData: MetadataHea
 
     const normalizedColumns = Object.keys(metaData).map(normalizeName);
 
-    // Check if columns already exist
     const hasCreatedAt = normalizedColumns.some(col =>
       normalizedCreatedTimestampNames.includes(col)
     );
@@ -26,7 +25,6 @@ export function ensureTimestamps(dbConfig: DatabaseConfig, metaData: MetadataHea
       normalizedDwhLoadedTimestampNames.includes(col)
     );
   
-    // Add missing timestamp columns
     if (!hasCreatedAt) {
       metaData["dwh_created_at"] = {
         type: "datetime",

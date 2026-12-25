@@ -1,12 +1,11 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Perf/i18n: a genuinely tz-aware value ("2024-01-15T10:00:00+05:00" → inferred `datetimetz`) now keeps
-// its offset on dialects whose type STORES one — SQL Server `datetimeoffset` and Postgres `timestamptz`
-// (which stores the correct instant). MySQL `timestamp` can't hold an offset, so it still UTC-normalises.
+// SQL Server `datetimeoffset` keeps the offset and Postgres `timestamptz` keeps the instant.
+// MySQL `timestamp` cannot hold an offset, so the value is stored as UTC.
 
 const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false };
-const VALUE = "2024-01-15T10:00:00+05:00"; // 10:00 at +05:00 == 05:00 UTC
+const VALUE = "2024-01-15T10:00:00+05:00"; // 05:00 UTC
 
 describe("datetimetz offset round-trip (live)", () => {
     test("SQL Server: the +05:00 offset is PRESERVED in datetimeoffset (not flattened to UTC)", async () => {
@@ -20,8 +19,8 @@ describe("datetimetz offset round-trip (live)", () => {
         try {
             expect((await db.autoSQL(TABLE, [{ id: 1, ts: VALUE }])).success).toBe(true);
             const r = await db.runQuery({ query: `SELECT DATEPART(TZOFFSET, ${qi("ts")}) AS tzmin, CONVERT(varchar(40), ${qi("ts")}, 126) AS iso FROM ${ref} WHERE ${qi("id")} = 1`, params: [] });
-            expect(Number((r.results![0] as any).tzmin)).toBe(300);            // +05:00 == 300 minutes, preserved
-            expect(String((r.results![0] as any).iso)).toContain("+05:00");    // and the wall-clock/offset survive
+            expect(Number((r.results![0] as any).tzmin)).toBe(300);            // minutes
+            expect(String((r.results![0] as any).iso)).toContain("+05:00");
             expect(String((r.results![0] as any).iso)).toContain("10:00:00");
             await db.runQuery(db.getDropTableQuery(TABLE)).catch(() => {});
         } finally { await db.closeConnection(); }
@@ -50,7 +49,7 @@ describe("datetimetz offset round-trip (live)", () => {
         await db.establishConnection();
         await db.runQuery(db.getDropTableQuery(TABLE)).catch(() => {});
         try {
-            expect((await db.autoSQL(TABLE, [{ id: 1, ts: VALUE }])).success).toBe(true); // no offset-literal error
+            expect((await db.autoSQL(TABLE, [{ id: 1, ts: VALUE }])).success).toBe(true);
             await db.runQuery(db.getDropTableQuery(TABLE)).catch(() => {});
         } finally { await db.closeConnection(); }
     });

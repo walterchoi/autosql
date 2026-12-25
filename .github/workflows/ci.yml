@@ -47,8 +47,7 @@ jobs:
 
       - run: npm test -- --json --outputFile=jest-results.json
 
-      # A clean exit alone can hide a suite that never ran: fail unless every listed suite ran and the
-      # total stays above the known floor (1004 tests on 2026-10-01).
+      # A clean exit alone can hide a suite that never ran.
       - name: Assert test count
         run: |
           listed=$(npx jest --listTests | wc -l)
@@ -61,9 +60,7 @@ jobs:
             if (bad) { console.error('Test run incomplete'); process.exit(1); }
           " "$listed"
 
-      # One leg only — coverage is identical regardless of driver version, and running it twice just
-      # burns CI minutes. No threshold yet: this step exists to read CI's own numbers before pinning
-      # one, since they may differ from a local run (different OS/driver resolution).
+      # One leg only: coverage does not depend on the driver version.
       - name: Coverage
         if: matrix.drivers == 'latest'
         run: npm run test:coverage -- --coverageReporters=text-summary

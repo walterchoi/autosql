@@ -1,10 +1,8 @@
 import { predictIndexes } from "../src/helpers/keys";
 import type { MetadataHeader, DataRow } from "../src/config/types";
 
-// A GA4-session_report-shaped batch: property_id/date are constant TODAY (one property, one day)
-// but must always be part of the key once a second property/day lands in the same table. `sessions`
-// stands in for "some column that happens to be fully unique in THIS small batch" (a metric, a
-// row-level id) — exactly the shape that tricks the old single-key fallback.
+// GA4 shape: property_id and date are constant in this batch but must stay in the key once more data lands.
+// `sessions` is a metric that happens to be unique here, which tricks the single-key fallback.
 function ga4ShapedBatch(): { headers: MetadataHeader; data: DataRow[] } {
     const headers: MetadataHeader = {
         property_id: { type: "varchar", length: 100, allowNull: false, categorical: true },
@@ -35,9 +33,6 @@ describe("predictIndexes — partial-key hints and preferCompositeKeys", () => {
 
         const result = predictIndexes(headers, undefined, ["property_id", "date"], data);
 
-        // Before the fix this picked (property_id, date, sessions) — a metric landed in the key
-        // because `sessions` happened to be unique in this batch, and the single-key fallback has no
-        // notion of the hint. The real composite search below it never ran.
         expect(primaryColumnsOf(result)).toEqual(["channel", "date", "deviceCategory", "property_id"].sort());
     });
 
@@ -46,7 +41,6 @@ describe("predictIndexes — partial-key hints and preferCompositeKeys", () => {
 
         const result = predictIndexes(headers, undefined, undefined, data);
 
-        // No hint was given at all, so the pre-existing behaviour must not change by default.
         expect(primaryColumnsOf(result)).toEqual(["sessions"]);
     });
 
@@ -67,8 +61,7 @@ describe("predictIndexes — partial-key hints and preferCompositeKeys", () => {
 
         const result = predictIndexes(headers, undefined, undefined, data, undefined, true);
 
-        // Composite-first found nothing (no composite candidates at all) — a table shouldn't end up
-        // keyless just because preferCompositeKeys is on; it falls back the way today's default does.
+        // No composite candidate exists, so it must fall back to a single key rather than leave the table keyless.
         expect(primaryColumnsOf(result)).toEqual(["id"]);
     });
 });

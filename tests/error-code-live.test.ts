@@ -1,9 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// C5 (BYOD hardening): a failed query must surface the driver's STRUCTURED error code on
-// QueryResult.errorCode (mysql2's string `code`, Postgres's SQLSTATE), so a caller can branch on the
-// exact failure (e.g. tell a user which GRANT is missing) without string-matching the message.
+// Callers branch on the driver's own code, for example to name a missing GRANT, without matching on message text (C5).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -16,10 +14,8 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("a failed query surfaces the driver's error code AND message", async () => {
             const r = await db.runQuery({ query: `SELECT * FROM ${qi("test_schema")}.${qi("no_such_table_xyz_123")}`, params: [] });
             expect(r.success).toBe(false);
-            // The human-readable message is still preserved...
             expect(typeof r.error).toBe("string");
             expect(r.error!.length).toBeGreaterThan(0);
-            // ...and now the structured code is too.
             expect(typeof r.errorCode).toBe("string");
             expect(r.errorCode!.length).toBeGreaterThan(0);
             if (config.sqlDialect === "mysql") {
@@ -35,15 +31,13 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(r.errorCode).toBeUndefined();
         });
 
-        // A failing autoSQL() must surface errorCode on its TOP-LEVEL result — the driver code is
-        // threaded through throwIfFailedResults to the top-level catch — for both the worker and the
-        // direct (useWorkers:false) execution paths.
+        // A single-table load never dispatches a worker, so useWorkers:true only shows the flag does no harm here.
         for (const useWorkers of [false, true]) {
             test(`autoSQL() failure surfaces errorCode (useWorkers:${useWorkers})`, async () => {
                 const TABLE = `errorcode_autosql_${useWorkers ? "w" : "d"}`;
                 const ref = `${qi("test_schema")}.${qi(TABLE)}`;
                 await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref}`, params: [] }).catch(() => {});
-                // A CHECK the incoming row violates — autosql doesn't model CHECKs, so the DB rejects it.
+                // autosql doesn't model CHECKs, so the database itself has to reject the row.
                 await db.runQuery({ query: `CREATE TABLE ${ref} (${qi("id")} INT PRIMARY KEY, ${qi("val")} INT, CONSTRAINT ${qi("val_nn")} CHECK (${qi("val")} >= 0))`, params: [] });
                 try {
                     const loader = Database.create({ ...config, schema: "test_schema", useWorkers, useStagingInsert: false, primaryKey: ["id"], addTimestamps: false });
@@ -61,9 +55,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             });
         }
 
-        // autoSQLChunked has its own top-level catch (autosql.ts, separate from autoSQL's) that
-        // was given the same driverErrorCode treatment — never covered by the test above, which
-        // only exercises autoSQL itself.
+        // autoSQLChunked has its own top-level catch, which the autoSQL test above doesn't reach.
         test("autoSQLChunked() failure surfaces errorCode on its own top-level catch", async () => {
             const TABLE = "errorcode_chunked";
             const ref2 = `${qi("test_schema")}.${qi(TABLE)}`;

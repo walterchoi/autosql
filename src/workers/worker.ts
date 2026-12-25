@@ -2,39 +2,34 @@ import { parentPort, workerData } from "worker_threads";
 import { Database } from "../db/database";
 import { driverErrorCode } from "../db/database";
 import type { AutoSQLHandler } from "../db/autosql";
+import type { DatabaseConfig } from "../config/types";
 import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
 
-// This IIFE is the whole worker_thread entry script, run once at startup; every path inside
-// reports its outcome via parentPort.postMessage. Synchronous top to bottom (the real async work
-// lives in the per-message handler below), so no `async`/`void` wrapper is needed here — a
-// synchronous throw is still caught by the try/catch right below.
+// Runs once at thread startup; every outcome, including a startup throw, is reported through postMessage.
 (() => {
   try {
-    if (!workerData || !workerData.dbConfig) {
+    if (!workerData || !(workerData as { dbConfig?: DatabaseConfig }).dbConfig) {
       throw new Error("workerData is missing or invalid! Ensure it's passed correctly.");
     }
 
-    const { dbConfig } = workerData;
+    const { dbConfig } = workerData as { dbConfig: DatabaseConfig };
     const db: Database = Database.create(dbConfig);
     const autoSQL = db.autoSQLHandler;
 
-    // Listener must return void, not a Promise (no-misused-promises) — the inner async body
-    // already catches every path below and reports it via postMessage, so nothing can reject out
-    // of this handler for a caller to miss.
+    // `void` because a listener must not return a Promise; the body catches everything, so nothing can reject.
     parentPort?.on("message", (task: WorkerTaskMessage) => void (async () => {
         try {
             const { method, params } = task;
 
             if (method === "__closeConnection__") {
-                // Graceful shutdown (A14): close DB connections before the pool terminates the thread
-                // so pooled server-side connections aren't leaked. Pool waits (bounded) for the ack.
+                // Close connections before the pool terminates the thread, or the server-side ones leak (A14).
                 try { await db.closeConnection(); } catch { /* best effort */ }
                 const closedMsg: WorkerResultMessage = { __closed__: true };
                 parentPort?.postMessage(closedMsg);
                 return;
             }
 
-            const normalizedParams = Array.isArray(params) ? params : [params];
+            const normalizedParams: unknown[] = Array.isArray(params) ? params : [params];
 
             let resultMsg: WorkerResultMessage;
             if (method === "test") {

@@ -3,7 +3,6 @@ import type { AlterTableChanges, MetadataHeader, QueryWithParams } from "../src/
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../src/db/config/pgsqlConfig";
 
-// All queries emitted by buildCompensatingDDL are always QueryWithParams objects.
 const asQWP = (q: any) => q as QueryWithParams;
 
 const EMPTY_CHANGES: AlterTableChanges = {
@@ -114,7 +113,6 @@ describe("buildCompensatingDDL — MySQL", () => {
             },
         };
         const { queries } = buildCompensatingDDL("posts", changes, EMPTY_META, MYSQL_CONFIG);
-        // text is in noLength — should NOT have (5000) appended
         expect(asQWP(queries[0]).query).not.toMatch(/text\(\d+\)/);
         expect(asQWP(queries[0]).query).toMatch(/MODIFY COLUMN `body` text NULL/);
     });
@@ -133,9 +131,9 @@ describe("buildCompensatingDDL — MySQL", () => {
             dropColumns: ["legacy"],
         };
         const { queries, warnings } = buildCompensatingDDL("events", changes, updatedMeta, MYSQL_CONFIG);
-        // rename + modify + drop(add cols)
+        // rename + modify + drop of the added column
         expect(queries.length).toBeGreaterThanOrEqual(3);
-        expect(warnings).toHaveLength(1); // dropColumns warning
+        expect(warnings).toHaveLength(1); // from dropColumns, which is not reversed
     });
 
     test("all generated queries have empty params array", () => {

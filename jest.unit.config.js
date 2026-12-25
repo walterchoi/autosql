@@ -1,17 +1,12 @@
-/**
- * Jest config for unit tests only — no live database required.
- * Run the full suite (including integration tests) with `npm test`.
- */
 const base = require('./jest.config.js');
 
 module.exports = {
   ...base,
-  // Unit tests need no database — skip the DB preflight the full config runs.
+  // Unit tests need no database, so skip the check for one.
   globalSetup: undefined,
   testPathIgnorePatterns: [
     '/node_modules/',
-    // Belt-and-braces: exclude EVERY live test by convention so a new `*-live` test can never leak
-    // into the DB-free unit run (which is what made a DB-down run fail cryptically before).
+    // Excluded by name so a new `*-live` test can't leak into the DB-free run.
     '.*-live\\.test\\.ts$',
     'tests/alter-table\\.test\\.ts',
     'tests/alter-table-complex\\.test\\.ts',

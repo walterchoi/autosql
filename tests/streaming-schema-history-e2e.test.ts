@@ -1,33 +1,8 @@
-/**
- * End-to-end integration tests for streaming + schema history (v1.0.6).
- *
- * Verifies every new feature in isolation and wired together using a fully
- * mocked database — no live connection required.
- *
- * Features covered:
- *   • openStream(): connectivity check, orphan cleanup
- *   • write(): staging table create-on-first-write, insert per chunk
- *   • end(): staging read → schema inference → DDL → bulk merge → cleanup
- *   • Schema history: bootstrap, pending→applied/failed lifecycle
- *   • Advisory locks: acquire/release order, released on DDL error
- *   • Per-row fallback: fires on bulk merge failure, accumulates affectedRows
- *   • Rejected rows: captured to rejectedRowsTable or throws
- *   • abort(): drops staging if created, no-op otherwise
- *   • Orphan cleanup: detects + drops leftover tables, honours keepOrphanedStagingTables
- *   • detectSchemaDrift: no-history, match, warn, throw
- *   • getSchemaAt: null when no records, parsed schema when found
- *   • All features simultaneously: correct call ordering under full config
- */
-
 import { AutoSQLHandler, AutoSQLStreamHandle } from "../src/db/autosql";
 import { computeChecksum, detectSchemaDrift, getSchemaAt } from "../src/helpers/schemaHistory";
 import { SchemaDriftError } from "../src/errors";
 import type { DatabaseConfig, MetadataHeader, QueryResult } from "../src/config/types";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 const STAGING_ROWS = [
     { id: "1", name: "Alice", score: "9.5" },
@@ -43,9 +18,6 @@ function fail(extra: Partial<QueryResult> = {}): QueryResult {
     return { start: new Date(), end: new Date(), duration: 0, success: false, affectedRows: 0, error: "mock failure", ...extra };
 }
 
-/**
- * Default runQuery mock — covers every query shape the production code issues.
- */
 function defaultRunQuery(q: { query: string; params?: any[] }): Promise<QueryResult> {
     const sql = q.query;
 
@@ -56,7 +28,6 @@ function defaultRunQuery(q: { query: string; params?: any[] }): Promise<QueryRes
         return Promise.resolve(ok({ results: [] }));
     }
     if (sql.includes('SELECT') && sql.includes('autosql_stream__')) {
-        // buildSelectFromStreamStagingQuery — returns staging rows
         return Promise.resolve(ok({ results: STAGING_ROWS }));
     }
     if (sql.includes('LAST_INSERT_ID')) {
@@ -65,11 +36,9 @@ function defaultRunQuery(q: { query: string; params?: any[] }): Promise<QueryRes
     if (sql.includes('autosql_schema_history') && sql.trim().startsWith('SELECT')) {
         return Promise.resolve(ok({ results: [] }));
     }
-    // INSERT INTO autosql_schema_history (pending record) — runQuery
     if (sql.includes('autosql_schema_history') && sql.trim().startsWith('INSERT')) {
         return Promise.resolve(ok({ results: [{ id: 42 }] }));
     }
-    // UPDATE autosql_schema_history (applied/failed)
     if (sql.includes('autosql_schema_history') && sql.trim().startsWith('UPDATE')) {
         return Promise.resolve(ok());
     }
@@ -79,7 +48,7 @@ function defaultRunQuery(q: { query: string; params?: any[] }): Promise<QueryRes
 function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
     const runQuery = jest.fn().mockImplementation(defaultRunQuery);
     const runTransaction = jest.fn().mockImplementation((queries: { query: string }[] = []) => {
-        // recordMigrationStart now runs its INSERT + LAST_INSERT_ID() in one transaction.
+        // The INSERT and LAST_INSERT_ID() share one transaction because the id is connection-scoped.
         if (queries.some(q => q.query?.includes('LAST_INSERT_ID'))) {
             return Promise.resolve(ok({ results: [{ id: 42 }] }));
         }
@@ -137,13 +106,11 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
 
 function makeHandler(db: ReturnType<typeof makeDb>) {
     const handler = new AutoSQLHandler(db as any);
-    // Override the methods that would issue real DB queries
     (handler as any).fetchTableMetadata = jest.fn().mockResolvedValue({ currentMetaData: null, tableExists: false });
     (handler as any).configureTables = jest.fn().mockResolvedValue([ok()]);
     return handler;
 }
 
-/** Builds a handle pre-wired to a given handler and db (bypasses openStream). */
 function makeHandle(
     handler: ReturnType<typeof makeHandler>,
     db: ReturnType<typeof makeDb>,
@@ -164,9 +131,6 @@ function makeHandle(
     return handle;
 }
 
-// ---------------------------------------------------------------------------
-// describe: "openStream() — connectivity and orphan cleanup"
-// ---------------------------------------------------------------------------
 describe("openStream() — connectivity and orphan cleanup", () => {
     test("connectivity check (SELECT 1) is issued on openStream", async () => {
         const db = makeDb();
@@ -204,9 +168,6 @@ describe("openStream() — connectivity and orphan cleanup", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "write() — staging table lifecycle"
-// ---------------------------------------------------------------------------
 describe("write() — staging table lifecycle", () => {
     test("first write() creates staging table (runTransaction with CREATE TABLE)", async () => {
         const db = makeDb();
@@ -254,9 +215,6 @@ describe("write() — staging table lifecycle", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "end() — pipeline sequencing"
-// ---------------------------------------------------------------------------
 describe("end() — pipeline sequencing", () => {
     test("reads staging rows (runQuery SELECT * FROM staging)", async () => {
         const db = makeDb();
@@ -293,7 +251,6 @@ describe("end() — pipeline sequencing", () => {
         await handle.end();
         const calls = (db.runTransaction as jest.Mock).mock.calls as any[][];
         const queries = calls.flatMap((args) => args[0]).map((q: any) => q.query as string);
-        // Merge query: INSERT INTO `users` ... SELECT ... FROM `autosql_stream__...`
         expect(
             queries.some((q) => q.includes("autosql_stream__") && q.includes("SELECT"))
         ).toBe(true);
@@ -313,7 +270,6 @@ describe("end() — pipeline sequencing", () => {
 
     test("returns success:true with correct affectedRows", async () => {
         const db = makeDb();
-        // runTransaction returns affectedRows: 3 by default
         const handler = makeHandler(db);
         const handle = makeHandle(handler, db, { stagingCreated: true });
         const result = await handle.end();
@@ -322,9 +278,6 @@ describe("end() — pipeline sequencing", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "end() — schema history integration"
-// ---------------------------------------------------------------------------
 describe("end() — schema history integration", () => {
     test("schemaHistory:false → no bootstrap or record calls at all", async () => {
         const db = makeDb({ schemaHistory: false });
@@ -352,8 +305,7 @@ describe("end() — schema history integration", () => {
 
     test("schemaHistory:true + new table → runQuery called with INSERT INTO autosql_schema_history (pending record)", async () => {
         const db = makeDb({ schemaHistory: true });
-        // Simulate table changes by making fetchTableMetadata return existing metadata
-        // so compareMetaData will detect the new columns as changes.
+        // Existing metadata makes compareMetaData see the new columns as changes.
         const existingMeta: MetadataHeader = {
             id: { type: "int", primary: true, allowNull: false },
         };
@@ -364,8 +316,7 @@ describe("end() — schema history integration", () => {
         });
         const handle = makeHandle(handler, db, { stagingCreated: true });
         await handle.end();
-        // recordMigrationStart issues INSERT INTO autosql_schema_history ... SELECT ... inside a
-        // single transaction (so the INSERT and LAST_INSERT_ID() share one connection).
+        // The INSERT goes through runTransaction so it shares a connection with LAST_INSERT_ID().
         const txCalls = (db.runTransaction as jest.Mock).mock.calls as any[][];
         const txQueries = txCalls.flatMap((args) => ((args[0] as { query: string }[]) || []).map((q) => q.query));
         expect(
@@ -407,7 +358,6 @@ describe("end() — schema history integration", () => {
             currentMetaData: existingMeta,
             tableExists: true,
         });
-        // Make configureTables throw
         (handler as any).configureTables = jest.fn().mockRejectedValue(new Error("DDL failed"));
         const handle = makeHandle(handler, db, { stagingCreated: true });
         const result = await handle.end();
@@ -423,9 +373,6 @@ describe("end() — schema history integration", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "end() — advisory lock integration"
-// ---------------------------------------------------------------------------
 describe("end() — advisory lock integration", () => {
     test("useSchemaLock:false → acquireSchemaLock not called", async () => {
         const db = makeDb({ useSchemaLock: false });
@@ -482,24 +429,16 @@ describe("end() — advisory lock integration", () => {
         const handler = makeHandler(db);
         (handler as any).configureTables = jest.fn().mockRejectedValue(new Error("DDL crash"));
         const handle = makeHandle(handler, db, { stagingCreated: true });
-        await handle.end(); // should NOT throw — error is caught and returned as success:false
+        await handle.end(); // must not throw: end() returns success:false
         expect(db.releaseSchemaLock).toHaveBeenCalled();
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "end() — per-row fallback on bulk merge failure"
-// ---------------------------------------------------------------------------
 describe("end() — per-row fallback on bulk merge failure", () => {
-    /**
-     * Build a db where the bulk-merge runTransaction fails (triggering _perRowMerge),
-     * but all other runTransaction calls succeed.
-     */
     function makePerRowDb() {
         const db = makeDb();
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string;
-            // Fail only the bulk merge (INSERT INTO `users` … SELECT … FROM `autosql_stream__…`)
             if (sql && sql.includes("autosql_stream__") && sql.includes("SELECT")) {
                 return Promise.resolve(fail());
             }
@@ -512,7 +451,6 @@ describe("end() — per-row fallback on bulk merge failure", () => {
         const db = makePerRowDb();
         const handler = makeHandler(db);
         const handle = makeHandle(handler, db, { stagingCreated: true });
-        // Mock _perRowMerge to verify getInsertStatementQuery is called per row
         (handle as any)._perRowMerge = jest.fn().mockImplementation(
             async (rows: any[], _meta: any, _insertType: any, _maxRetries: any) => {
                 for (const row of rows) {
@@ -530,7 +468,6 @@ describe("end() — per-row fallback on bulk merge failure", () => {
         const db = makePerRowDb();
         const handler = makeHandler(db);
         const handle = makeHandle(handler, db, { stagingCreated: true });
-        // Mock _perRowMerge so that per-row inserts "succeed" — returns STAGING_ROWS.length
         (handle as any)._perRowMerge = jest.fn().mockResolvedValue(STAGING_ROWS.length);
         const result = await handle.end();
         expect(result.success).toBe(true);
@@ -540,17 +477,12 @@ describe("end() — per-row fallback on bulk merge failure", () => {
         const db = makePerRowDb();
         const handler = makeHandler(db);
         const handle = makeHandle(handler, db, { stagingCreated: true });
-        // Mock _perRowMerge to return the exact per-row count
         (handle as any)._perRowMerge = jest.fn().mockResolvedValue(STAGING_ROWS.length);
         const result = await handle.end();
-        // affectedRows should equal the count returned by _perRowMerge
         expect(result.affectedRows).toBe(STAGING_ROWS.length);
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "end() — rejected rows capture"
-// ---------------------------------------------------------------------------
 describe("end() — rejected rows capture", () => {
     function makeRejectedDb() {
         const db = makeDb({ rejectedRowsTable: "rejected_rows", streamMaxRetries: 1 });
@@ -570,7 +502,6 @@ describe("end() — rejected rows capture", () => {
             }
             if (sql.includes("LAST_INSERT_ID")) return Promise.resolve(ok({ results: [{ id: 42 }] }));
             if (sql.includes("autosql_schema_history") && sql.trim().startsWith("SELECT")) return Promise.resolve(ok({ results: [] }));
-            // Per-row inserts always fail so rows end up in rejected_rows
             if (sql.includes("INSERT INTO `users`")) return Promise.resolve(fail({ error: "row rejected" }));
             return Promise.resolve(ok());
         });
@@ -589,7 +520,6 @@ describe("end() — rejected rows capture", () => {
     });
 
     test("per-row failures + no rejectedRowsTable → end() returns success:false", async () => {
-        // Same as rejected db but without rejectedRowsTable
         const db = makeDb({ streamMaxRetries: 1 });
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string;
@@ -615,9 +545,6 @@ describe("end() — rejected rows capture", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "abort()"
-// ---------------------------------------------------------------------------
 describe("abort()", () => {
     test("abort() after write() → runTransaction with DROP TABLE", async () => {
         const db = makeDb();
@@ -638,13 +565,9 @@ describe("abort()", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "orphan cleanup"
-// ---------------------------------------------------------------------------
 describe("orphan cleanup", () => {
     test("no orphans found → no DROP TABLE called from openStream cleanup", async () => {
         const db = makeDb();
-        // runQuery returns empty results for information_schema (default)
         const handler = makeHandler(db);
         await handler.openStream("users");
         const calls = (db.runTransaction as jest.Mock).mock.calls as any[][];
@@ -678,16 +601,11 @@ describe("orphan cleanup", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "detectSchemaDrift — standalone"
-// ---------------------------------------------------------------------------
 describe("detectSchemaDrift — standalone", () => {
     test("no history records → { drifted: false, expected: null }", async () => {
         const db = makeDb();
-        // getTableMetaData returns a live schema
         const liveSchema: MetadataHeader = { id: { type: "int", primary: true } };
         (db.getTableMetaData as jest.Mock).mockResolvedValue(liveSchema);
-        // runQuery for the history SELECT returns empty results
         (db.runQuery as jest.Mock).mockImplementation((q: { query: string }) => {
             if (q.query.includes("autosql_schema_history") && q.query.includes("SELECT")) {
                 return Promise.resolve(ok({ results: [] }));
@@ -744,9 +662,6 @@ describe("detectSchemaDrift — standalone", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "getSchemaAt — standalone"
-// ---------------------------------------------------------------------------
 describe("getSchemaAt — standalone", () => {
     test("no applied records before timestamp → returns null", async () => {
         const db = makeDb();
@@ -777,9 +692,6 @@ describe("getSchemaAt — standalone", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// describe: "full pipeline — all features enabled simultaneously"
-// ---------------------------------------------------------------------------
 describe("full pipeline — all features enabled simultaneously", () => {
     function makeFullDb() {
         const db = makeDb({
@@ -792,7 +704,6 @@ describe("full pipeline — all features enabled simultaneously", () => {
             id: { type: "int", primary: true, allowNull: false },
         };
 
-        // Full runQuery mock
         (db.runQuery as jest.Mock).mockImplementation((q: { query: string; params?: any[] }) => {
             const sql = q.query;
             if (sql === "SELECT 1") return Promise.resolve(ok({ results: [{ 1: 1 }] }));
@@ -892,15 +803,12 @@ describe("full pipeline — all features enabled simultaneously", () => {
         const bootstrapIdx = callOrder.indexOf("bootstrap");
         const historyIdx = callOrder.indexOf("history_record");
         const configIdx = callOrder.indexOf("configureTables");
-        // history_record appears after bootstrap
         if (bootstrapIdx >= 0 && historyIdx >= 0) {
             expect(bootstrapIdx).toBeLessThan(historyIdx);
         }
-        // configureTables appears after history record
         if (historyIdx >= 0 && configIdx >= 0) {
             expect(historyIdx).toBeLessThan(configIdx);
         }
-        // At minimum, configureTables should have been called
         expect(configIdx).toBeGreaterThanOrEqual(0);
     });
 
@@ -932,14 +840,13 @@ describe("full pipeline — all features enabled simultaneously", () => {
         if (releaseIdx >= 0 && mergeIdx >= 0) {
             expect(releaseIdx).toBeLessThan(mergeIdx);
         } else {
-            // If merge wasn't tracked through runTransaction, ensure release happened
+            // The merge may not go through runTransaction, so at least check that the lock was released.
             expect(db.releaseSchemaLock).toHaveBeenCalled();
         }
     });
 
     test("staging dropped regardless of outcome", async () => {
         const { db } = makeFullDb();
-        // Make the merge fail AND configureTables fail so we test both paths
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string ?? "";
             if (sql.includes("autosql_stream__") && sql.includes("SELECT")) {
@@ -951,7 +858,6 @@ describe("full pipeline — all features enabled simultaneously", () => {
         (handler as any).configureTables = jest.fn().mockRejectedValue(new Error("schema error"));
         const handle = makeHandle(handler, db, { stagingCreated: true });
         const result = await handle.end();
-        // end() should not throw — it catches internally
         expect(result.success).toBe(false);
         const calls = (db.runTransaction as jest.Mock).mock.calls as any[][];
         const queries = calls.flatMap((args) => args[0]).map((q: any) => q.query as string);

@@ -17,7 +17,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             db = Database.create(config);
             await db.establishConnection();
 
-            // Create a test table to use in index queries
             const createTableQuery = db.createTableQuery(TEST_TABLE_NAME, COLUMNS);            
             
             for (const query of createTableQuery) {
@@ -59,7 +58,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             const checkPrimaryKey = db.getPrimaryKeysQuery(TEST_TABLE_NAME);
             const result = await db.runQuery(checkPrimaryKey);
             expect(result.success).toBe(true);
-            expect(result.results?.length).toBe(0); // Table should no longer have a primary key
+            expect(result.results?.length).toBe(0);
         });
         
         test("Generate valid ADD PRIMARY KEY query", async () => {
@@ -71,7 +70,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         
             expect(
                 result!.results!.some((pk) => {
-                    const columnName = pk.column_name || pk.COLUMN_NAME; // Handle MySQL and PostgreSQL
+                    const columnName = pk.column_name || pk.COLUMN_NAME; // MySQL returns the key in upper case
                     return columnName?.toLowerCase() === "user_uuid";
                 })
             ).toBe(true);

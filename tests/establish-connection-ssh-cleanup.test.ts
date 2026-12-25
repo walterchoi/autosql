@@ -2,10 +2,7 @@ jest.mock("../src/helpers/ssh", () => ({ setSSH: jest.fn() }));
 import { setSSH } from "../src/helpers/ssh";
 import { Database } from "../src/db/database";
 
-// establishConnection's retry loop opens a fresh SSH tunnel per attempt (sshConfig is set).
-// On a failed attempt it must close THAT attempt's tunnel before retrying, so a retry/final-throw
-// doesn't leak an SSH connection per failed attempt. Zero coverage — every other retry test uses
-// a plain TCP config, no sshConfig at all.
+// Each attempt opens its own SSH tunnel, so a failed attempt must close its tunnel or every retry leaks a connection.
 
 function makeDb() {
     return Database.create({
@@ -30,15 +27,15 @@ describe("establishConnection — SSH tunnel cleanup between retry attempts", ()
         let attempts = 0;
         db.establishDatabaseConnection = jest.fn().mockImplementation(async () => {
             attempts++;
-            if (attempts === 1) throw new Error("ECONNRESET"); // non-permanent, no .code set
+            if (attempts === 1) throw new Error("ECONNRESET"); // no .code, so it counts as non-permanent and is retried
         });
 
         await db.establishConnection();
 
         expect(attempts).toBe(2);
-        expect(setSSH).toHaveBeenCalledTimes(2); // a fresh tunnel opened per attempt
-        expect(endCalls).toEqual(["tunnel-1"]); // attempt 1's tunnel closed; attempt 2's (successful) tunnel left open
-        expect(db.config.sshClient).toBeDefined(); // the surviving (2nd) tunnel's client, not cleared
+        expect(setSSH).toHaveBeenCalledTimes(2);
+        expect(endCalls).toEqual(["tunnel-1"]); // attempt 2 succeeded, so its tunnel stays open
+        expect(db.config.sshClient).toBeDefined();
         expect(db.config.sshStream).toBeDefined();
     });
 
@@ -71,7 +68,7 @@ describe("establishConnection — SSH tunnel cleanup between retry attempts", ()
             if (attempts === 1) throw new Error("ECONNRESET");
         });
 
-        await db.establishConnection(); // must not reject because end() itself threw
+        await db.establishConnection();
         expect(attempts).toBe(2);
     });
 });

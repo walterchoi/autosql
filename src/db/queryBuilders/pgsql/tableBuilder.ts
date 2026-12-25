@@ -7,7 +7,7 @@ import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
 const DIALECT_CONFIG = PGSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const PostgresTableQueryBuilder = {
     getCreateTableQuery(table: string, headers: MetadataHeader, databaseConfig?: DatabaseConfig): QueryInput[] {
@@ -35,8 +35,7 @@ export const PostgresTableQueryBuilder = {
                 columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
             }
 
-            // Auto-increment uses the SERIAL family. `bigint` must map to BIGSERIAL (int8) — plain
-            // SERIAL (int4) silently caps the sequence at ~2.1B.
+            // bigint needs BIGSERIAL: plain SERIAL is int4 and caps the sequence at about 2.1 billion.
             if (column.autoIncrement) {
                 if (columnType === "int") {
                     columnDef = `${q(columnName)} SERIAL`;
@@ -61,7 +60,7 @@ export const PostgresTableQueryBuilder = {
     
         if (primaryKeys.length) {
             sqlQuery += `PRIMARY KEY (${primaryKeys.map(q).join(", ")}),\n`
-            remainingIndexSlots--; // count primary key toward the limit
+            remainingIndexSlots--; // the primary key counts toward the limit
         }
         const includedUniqueKeys = uniqueKeys.slice(0, remainingIndexSlots);
         if (includedUniqueKeys.length) {
@@ -95,8 +94,7 @@ export const PostgresTableQueryBuilder = {
 
         const schemaPrefix = schema ? `${q(schema)}.` : "";
 
-        // Postgres requires each rename in its own ALTER TABLE statement (unlike MySQL's
-        // combinable CHANGE COLUMN) — emitted standalone, before the rest.
+        // Postgres requires each rename in its own ALTER TABLE statement.
         changes.renameColumns.forEach(({ oldName, newName }) => {
             queries.push({ query: `ALTER TABLE ${schemaPrefix}${q(table)} RENAME COLUMN ${q(oldName)} TO ${q(newName)};`, params: [] });
         });
@@ -110,8 +108,7 @@ export const PostgresTableQueryBuilder = {
             }
             assertSafeTypeToken(columnType);
             let columnDef = `${q(columnName)} ${columnType}`;
-            // Only length-requiring types carry a length. Postgres has no integer display width —
-            // `smallint(3)` / `int(11)` is a syntax error.
+            // Postgres has no integer display width: `smallint(3)` is a syntax error.
             if (column.length && DIALECT_CONFIG.requireLength.includes(columnType)) {
                 columnDef += `(${assertSafeLength(column.length)}${column.decimal ? `,${assertSafeLength(column.decimal)}` : ""})`;
             }
@@ -119,22 +116,19 @@ export const PostgresTableQueryBuilder = {
             if (column.default !== undefined) {
                 columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
             } else if (!column.allowNull && column.calculated) {
-                // A NOT NULL calculated timestamp needs a DEFAULT or ADD COLUMN fails on existing
-                // rows; backfill with the alter-time value (true creation time unknown) — new rows
-                // get calculatedDefault at insert.
+                // Without a DEFAULT, adding a NOT NULL column fails on existing rows; their true creation time is unknown.
                 columnDef += ` DEFAULT CURRENT_TIMESTAMP`;
             }
 
             alterStatements.push(`ADD COLUMN ${columnDef}`);
         };
 
-        // Grouped by column (not just flattened to alterStatements) so the nullableColumns loop
-        // below can tell which columns modifyColumns already touched.
+        // Keyed by column so the nullableColumns loop below can skip those already modified.
         const alterColumnMap: { [key: string]: string[] } = {};
     
         for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
     
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key; noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key is missing on first sight
             if (!alterColumnMap[columnName]) {
                 alterColumnMap[columnName] = [];
             }
@@ -146,8 +140,7 @@ export const PostgresTableQueryBuilder = {
                 }
                 assertSafeTypeToken(columnType);
                 let columnDef = `SET DATA TYPE ${columnType}`;
-                // Only length-requiring types carry a length — Postgres has no integer display width,
-                // so `SET DATA TYPE smallint(3)` is a syntax error.
+                // Postgres has no integer display width: `smallint(3)` is a syntax error.
                 if (column.length && DIALECT_CONFIG.requireLength.includes(columnType)) {
                     columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
                 }
@@ -161,24 +154,21 @@ export const PostgresTableQueryBuilder = {
             if (column.allowNull || changes.nullableColumns.includes(columnName)) {
                 alterColumnMap[columnName].push(`DROP NOT NULL`);
             }
-            // Only re-assert a genuine default — a null default is an introspection artefact (no
-            // default reports column_default = NULL), and `SET DEFAULT NULL` risks bad SQL.
+            // Introspection reports "no default" as null, so only a genuine default is re-asserted.
             if (column.default !== undefined && column.default !== null) {
                 alterColumnMap[columnName].push(`SET DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`);
             }
         };
 
-        // Postgres treats each SET/DROP as its own ALTER TABLE action — comma-joining them under
-        // one `ALTER COLUMN` prefix is a syntax error (broke widening on re-ingest).
+        // Each SET/DROP needs its own `ALTER COLUMN` prefix; comma-joining them under one is a syntax error.
         Object.keys(alterColumnMap).forEach(columnName => {
             for (const action of alterColumnMap[columnName]) {
                 alterStatements.push(`ALTER COLUMN ${q(columnName)} ${action}`);
             }
         });
 
-        // Skip columns already covered by modifyColumns above.
         changes.nullableColumns.forEach(columnName => {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- columnName comes from nullableColumns, a different list than alterColumnMap's keys (built from modifyColumns); it genuinely may not be present.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- nullableColumns can name a column not in the map
             if (!alterColumnMap[columnName]) {
                 alterStatements.push(`ALTER COLUMN ${q(columnName)} DROP NOT NULL`);
             }
@@ -211,8 +201,7 @@ export const PostgresTableQueryBuilder = {
     },
 
     getTableMetaDataQuery(schema: string, table: string): QueryInput {
-        // Reads pg_catalog directly: planning INFORMATION_SCHEMA.COLUMNS costs more than running it.
-        // The expressions, relkind filter and privilege check are copied from that view's definition.
+        // Planning INFORMATION_SCHEMA.COLUMNS costs more than running it, so this copies that view's expressions and filters.
         // attgenerated goes through jsonb because the column only exists from Postgres 12.
         return {
             query: `SELECT

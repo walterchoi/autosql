@@ -1,11 +1,7 @@
 import { Database } from "../src/db/database";
 import type { InsertInput, MetadataHeader, AlterTableChanges } from "../src/config/types";
 
-// White-box unit tests for the derive-with-fallback gate (deriveConstraintStructure). It may derive
-// the constraint structure from metadata ONLY when doing so is provably identical to the live catalog;
-// otherwise it returns null and resolveConflicts introspects live. These lock in each fallback trigger
-// so a future change can't silently reintroduce the over-drop hazard.
-// (deriveConstraintStructure moved to the StagingPipeline collaborator in R1 Slice 2, PR 2d.)
+// Deriving is only safe when it matches the live catalog exactly; a missed fallback could drop too many constraints.
 
 function handler() {
     const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
@@ -62,7 +58,7 @@ describe("deriveConstraintStructure — derive-with-fallback gate", () => {
     test("falls back (null) when a unique column has no real index name — inferred / just-created", () => {
         const meta: MetadataHeader = {
             id: { type: "int", primary: true },
-            code: { type: "varchar", unique: true }, // no uniqueName
+            code: { type: "varchar", unique: true },
         };
         expect(h.deriveConstraintStructure(input(meta))).toBeNull();
     });
@@ -80,8 +76,7 @@ describe("deriveConstraintStructure — derive-with-fallback gate", () => {
     });
 
     test("falls back when a column is in >1 non-primary unique index (comma-joined uniqueName)", () => {
-        // external-table shape: `c` participates in uq_c(c) AND uq_cd(c,d). The single-name model
-        // can't group the composite unambiguously, so it must bail rather than mis-scope a drop.
+        // `c` is in uq_c(c) and uq_cd(c,d), which one name per column cannot group, so a derived drop could hit the wrong one.
         const meta: MetadataHeader = {
             id: { type: "int", primary: true },
             c: { type: "varchar", unique: true, uniqueName: "uq_c,uq_cd" },

@@ -1,9 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { getMetaData } from "../src/helpers/metadata";
 
-// Regression test: scientific-notation values must infer as the `exponent` type (which the
-// dialect maps translate to a real DOUBLE/NUMERIC column). Previously predictType produced
-// "exponential", a name no dialect map knows, so the generated DDL was invalid.
+// The type name must be `exponent`: no dialect map knows "exponential", so that would produce invalid DDL.
 
 const TABLE = "exponent_test_table";
 const DATA = [{ v: "1.23e10" }, { v: "9.9e-5" }, { v: "4.5e8" }, { v: "6.02e23" }];

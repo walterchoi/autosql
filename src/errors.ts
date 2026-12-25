@@ -1,7 +1,4 @@
-/**
- * `useSchemaLock: true` and the per-table advisory lock wasn't acquired within `schemaLockTimeout`:
- * another writer holds it for schema inference or DDL on the same table. Retry, or raise the timeout.
- */
+/** Another writer holds the lock for this table. Retry, or raise `schemaLockTimeout`. */
 export class SchemaLockTimeoutError extends Error {
     constructor(message: string) {
         super(message);
@@ -9,10 +6,7 @@ export class SchemaLockTimeoutError extends Error {
     }
 }
 
-/**
- * `strictDriftDetection: true` and the live schema checksum does not match the last one recorded in
- * the schema history table.
- */
+/** Only thrown with `strictDriftDetection: true`; otherwise drift is a warning. */
 export class SchemaDriftError extends Error {
     constructor(message: string) {
         super(message);
@@ -20,8 +14,6 @@ export class SchemaDriftError extends Error {
     }
 }
 
-
-/** How many row indexes a key-validation message spells out before it summarises the rest. */
 const KEY_ERROR_INDEX_PREVIEW = 10;
 
 function describeRowIndexes(rowIndexes: number[]): string {
@@ -29,13 +21,8 @@ function describeRowIndexes(rowIndexes: number[]): string {
     return rowIndexes.length > KEY_ERROR_INDEX_PREVIEW ? `${shown}, … (${rowIndexes.length} rows)` : shown;
 }
 
-/**
- * `onDuplicateKey: 'error'` and two rows of ONE `autoSQL` call (or one stream `write()` chunk) share
- * the same primary-key value. Carries the key column names and the offending row indexes only, never
- * a key value (values can be personal data). `rowIndexes` is every row that shares its key with
- * another row, ascending, indexed into the array the caller passed. `code` is also copied onto
- * `QueryResult.errorCode`, because `autoSQL` reports failures as a result rather than throwing.
- */
+/** Carries no key value, which may be personal data. `rowIndexes` index the array passed to that call.
+ * `autoSQL` returns it as `QueryResult.keyError` instead of throwing. */
 export class DuplicateKeyError extends Error {
     readonly code = 'AUTOSQL_DUPLICATE_KEY';
     constructor(readonly keyColumns: string[], readonly rowIndexes: number[]) {
@@ -44,11 +31,8 @@ export class DuplicateKeyError extends Error {
     }
 }
 
-/**
- * `onNullKey: 'error'` and a row has a null, undefined, blank or `'null'` / `'\N'` value in a primary-key
- * column. Names the key columns and row indexes only, never a value. `code` is also copied onto
- * `QueryResult.errorCode`, because `autoSQL` reports failures as a result rather than throwing.
- */
+/** Carries no key value, which may be personal data. `rowIndexes` index the array passed to that call.
+ * `autoSQL` returns it as `QueryResult.keyError` instead of throwing. */
 export class NullKeyError extends Error {
     readonly code = 'AUTOSQL_NULL_KEY';
     constructor(readonly keyColumns: string[], readonly rowIndexes: number[]) {

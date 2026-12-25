@@ -2,10 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-4 slice E (§3.6): SQL Server rejects ALTER COLUMN that changes a column's TYPE while an index or
-// unique constraint depends on it (err 5074). The alter builder now wraps a type-change ALTER: drop the
-// single-column indexes / unique constraints on the column, alter, then recreate them (one batch).
-// Length/nullability changes are unaffected (they don't hit 5074).
+// SQL Server refuses to change a column's type while an index or unique constraint depends on it (error 5074).
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -37,11 +34,11 @@ describe("SQL Server ALTER COLUMN on an indexed column (live, spec-4 slice E)", 
         await db.runQuery({ query: `CREATE INDEX ${qi("ix_code")} ON ${ref(TABLE)} (${qi("code")})`, params: [] });
         await db.runQuery({ query: `INSERT INTO ${ref(TABLE)} (${qi("id")}, ${qi("code")}) VALUES (1, 100)`, params: [] });
 
-        // 5,000,000,000 > INT max → forces code INT→BIGINT on an indexed column.
+        // 5,000,000,000 is above the INT maximum, so this forces INT to BIGINT on an indexed column.
         const res = await db.autoSQL(TABLE, [{ id: 2, code: 5000000000 }]);
         expect(res.success).toBe(true);
-        expect(await colType(TABLE, "code")).toBe("bigint"); // altered
-        expect(await indexExists(TABLE, "ix_code")).toBe(true); // recreated
+        expect(await colType(TABLE, "code")).toBe("bigint");
+        expect(await indexExists(TABLE, "ix_code")).toBe(true);
         expect(await count(TABLE)).toBe(2);
         await drop(TABLE);
     });
@@ -55,7 +52,7 @@ describe("SQL Server ALTER COLUMN on an indexed column (live, spec-4 slice E)", 
         const res = await db.autoSQL(TABLE, [{ id: 2, sku: 6000000000 }]);
         expect(res.success).toBe(true);
         expect(await colType(TABLE, "sku")).toBe("bigint");
-        expect(await indexExists(TABLE, "uq_sku")).toBe(true); // unique constraint (sys.indexes) recreated
+        expect(await indexExists(TABLE, "uq_sku")).toBe(true);
         await drop(TABLE);
     });
 

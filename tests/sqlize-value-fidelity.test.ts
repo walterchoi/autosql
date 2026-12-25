@@ -4,15 +4,10 @@ import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 import { SQL_SERVER_CONFIG } from "../src/db/config/sqlServerConfig";
 import type { DatabaseConfig } from "../src/config/types";
 
-// sqlize() produces the exact literal that gets parameter-bound and stored. Two silent-corruption
-// bugs lived here (both invisible to UTC-only, default-cap CI):
-//   A1 — timezone-naive datetimes were parsed via `new Date()` (LOCAL zone) then re-emitted as UTC,
-//        shifting the wall-clock by the host offset on any non-UTC machine.
-//   A4 — decimal rounding truncated downward instead of rounding half-up (currency bias).
-// This suite pins the stored VALUE, not just inferred column shape.
+// A1: parsing a zoneless datetime with `new Date()` shifts it by the host offset on any non-UTC machine.
+// A4: truncating decimals instead of rounding half-up biases currency downward.
 
-// --- Regression teeth: these tests only prove A1 is fixed if the process is NOT in UTC. jest.config.js
-// forces Australia/Sydney; assert it took, so a UTC harness fails loud instead of false-greening. ---
+// The A1 tests pass even when broken if the process runs in UTC, so fail loudly if the jest.config.js zone is lost.
 describe("harness sanity", () => {
     test("tests run in a non-UTC timezone (else the A1 date tests have no teeth)", () => {
         expect(new Date("2024-01-01T00:00:00").getTimezoneOffset()).not.toBe(0);
@@ -20,7 +15,6 @@ describe("harness sanity", () => {
 });
 
 describe("A1 — sqlize does NOT shift timezone-naive datetimes by the host offset", () => {
-    // Same expected literal on every host, regardless of process TZ.
     test.each([
         ["zoneless space",      "2024-01-15 12:00:00",       "2024-01-15 12:00:00"],
         ["zoneless ISO T",      "2024-01-15T12:00:00",       "2024-01-15 12:00:00"],
@@ -32,7 +26,7 @@ describe("A1 — sqlize does NOT shift timezone-naive datetimes by the host offs
     });
 
     test("date column keeps the wall-clock DAY even for a zoned input (no cross-midnight shift)", () => {
-        // 02:00+05:00 is the previous day in UTC — converting would silently store 2024-01-14.
+        // 02:00+05:00 is the previous day in UTC, so converting would silently store 2024-01-14.
         expect(sqlize("2024-01-15T02:00:00+05:00", "date", PGSQL_CONFIG)).toBe("2024-01-15");
         expect(sqlize("2024-01-15", "date", PGSQL_CONFIG)).toBe("2024-01-15");
     });
@@ -44,7 +38,7 @@ describe("A1 — sqlize does NOT shift timezone-naive datetimes by the host offs
 
     test("consistent across dialects (mysql / sqlserver normalise the same wall-clock)", () => {
         expect(sqlize("2024-01-15 12:00:00", "datetime", MYSQL_CONFIG)).toBe("2024-01-15 12:00:00");
-        // SQL Server keeps sub-second precision (its rule only strips 4+ fractional digits).
+        // SQL Server keeps sub-second precision; its rule only strips 4 or more fractional digits.
         expect(sqlize("2024-01-15T12:00:00", "datetime", SQL_SERVER_CONFIG)).toBe("2024-01-15 12:00:00");
     });
 });
@@ -65,9 +59,9 @@ describe("A4 — sqlize rounds decimals half-up (away from zero), exactly, not b
     });
 
     test("exact at large magnitude (no float mantissa loss) — supersedes the D-G precision>15 truncation", () => {
-        // 15-digit integer part + rounding at scale 2: float math would corrupt this; string carry is exact.
+        // 15 integer digits plus rounding at scale 2 is more than float math can carry exactly.
         expect(sqlize("123456789012345.678", "decimal", PGSQL_CONFIG, cap(2))).toBe("123456789012345.68");
-        // scale 18 (>15): old code truncated here; now it rounds correctly.
+        // A scale above 15 must round too, not truncate (A4).
         expect(sqlize("1.1234567890123456785", "decimal", PGSQL_CONFIG, cap(18))).toBe("1.123456789012345679");
     });
 
@@ -77,9 +71,7 @@ describe("A4 — sqlize rounds decimals half-up (away from zero), exactly, not b
 });
 
 describe("sourceTimeZone — opt-in: interpret zoneless datetimes in a declared zone, store UTC", () => {
-    // These assertions use EXPLICIT IANA zones via Intl, so their results are host-independent: the
-    // suite runs under Australia/Sydney yet a NY source zone still yields NY→UTC. That is the proof
-    // the feature works for any region, not just where the process happens to run.
+    // The source zone is not the suite's process zone, so a pass shows the result does not depend on the host.
     const src = (zone: string) => ({ sqlDialect: "pgsql" as const, sourceTimeZone: zone });
 
     test("New York winter (EST, −5) → UTC", () => {

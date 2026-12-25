@@ -1,11 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Regression: a small-integer column must round-trip through the streaming merge on both dialects.
-// Postgres has no tinyint/mediumint, so the stream-merge cast maps them to smallint/integer; a
-// missing mapping left a tinyint column uncast and the text→smallint INSERT was rejected. This was
-// masked while a bare 0/1 inferred as boolean; now that 0/1 is a small integer (R3), the merge must
-// cast it. See streamHelpers `pgCast`.
+// Postgres has no tinyint or mediumint, so without a mapped cast the merge rejects text into smallint (R3).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -41,7 +37,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             });
             const byId: Record<number, number> = {};
             for (const r of rows.results!) byId[Number((r as any).id)] = Number((r as any).qty);
-            // Values must be preserved as integers (not collapsed to 0/1 as a boolean would).
+            // A boolean column would collapse these values to 0/1.
             expect(byId[1]).toBe(0);
             expect(byId[2]).toBe(1);
             expect(byId[3]).toBe(200);

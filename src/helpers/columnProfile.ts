@@ -1,16 +1,11 @@
 import type { MetadataHeader, ColumnDefinition } from "../config/types";
 import { isNumeric, isDate, isBoolean } from "../config/groupings";
 
-/**
- * Physical column profile: the input a semantic-layer generator uses to SUGGEST measures, dimensions
- * and relationships. Derived purely from autosql's resolved metadata, with no DB access. It describes
- * the data, not business meaning, and autosql stops here: turning these signals into a semantic model
- * is the platform's job.
- */
+/** Describes the data only, for a semantic-layer generator to suggest from; business meaning is the platform's job. */
 
 export type ColumnRole = "primary" | "unique" | "index" | "none";
 export type Cardinality = "single" | "unique" | "pseudounique" | "categorical" | "normal";
-/** A hint, not a decision — the platform's semantic generator makes the real call. */
+/** A hint, not a decision: the platform's semantic generator makes the real call. */
 export type SemanticHint = "identifier" | "flag" | "time" | "dimension" | "measure" | "attribute";
 
 export interface ColumnProfile {
@@ -20,8 +15,7 @@ export interface ColumnProfile {
     nullable: boolean;
     cardinality: Cardinality;
     semanticHint: SemanticHint;
-    /** Present when the column name looks like a foreign key (`<entity>_id`). `matchedTable` is set
-     *  only if a sibling table in `otherTables` plausibly matches the entity name. */
+    /** Set for `<entity>_id` names; `matchedTable` only when a table in `otherTables` matches the entity name. */
     foreignKey?: { referencesEntity: string; matchedTable?: string };
 }
 
@@ -44,21 +38,16 @@ function cardinalityOf(col: ColumnDefinition): Cardinality {
 
 function semanticHintOf(name: string, col: ColumnDefinition, role: ColumnRole, cardinality: Cardinality): SemanticHint {
     const type = col.type ?? "";
-    // A key, or an `*_id` column, is an identifier / join key — never a measure.
+    // Checked before the numeric test: an integer key or `*_id` must never be suggested as a measure.
     if (role === "primary" || role === "unique" || idLike(name)) return "identifier";
     if (isBoolean(type)) return "flag";
     if (isDate(type)) return "time";
-    // Low-cardinality → a dimension candidate.
     if (cardinality === "categorical" || cardinality === "single") return "dimension";
-    // A high-cardinality numeric that isn't a key → a measure candidate.
     if (isNumeric(type)) return "measure";
-    return "attribute"; // e.g. high-cardinality free text
+    return "attribute";
 }
 
-/**
- * Build the physical profile for a resolved schema. `otherTables` (optional) matches an `<entity>_id`
- * column to a sibling table named like `<entity>` (name-based FK candidacy only — value-based is future work).
- */
+/** Foreign keys are matched by name only (`<entity>_id` to a table named like `<entity>`), never by value. */
 export function buildColumnProfile(
     metaData: MetadataHeader,
     otherTables?: Record<string, MetadataHeader>

@@ -5,7 +5,7 @@ import type { MetadataHeader, DatabaseConfig, QueryResult } from '../config/type
 import { SchemaDriftError } from '../errors';
 import { escapeIdentifier, escapeLiteral } from '../db/utils/escape';
 
-// --- Stable JSON stringify (key-sorted, recursive) for deterministic checksums ---
+// Key-sorted at every level so checksums are deterministic.
 function stableStringify(val: unknown): string {
     if (Array.isArray(val)) return `[${val.map(stableStringify).join(',')}]`;
     if (val !== null && typeof val === 'object') {
@@ -23,9 +23,7 @@ function getAppliedBy(): string {
     return `${os.hostname()}:${process.pid}`;
 }
 
-// Escaped, dialect-quoted reference to the history table (A13). Routes schema and table each through
-// escapeIdentifier. The old raw `schema.table` string was re-split on '.' by callers — dropping 3rd+
-// segments, corrupting dotted names, and bypassing the injection-safe escaping used elsewhere.
+// Escape schema and table separately: splitting a joined `schema.table` string on '.' corrupts dotted names (A13).
 function historyTableRef(config: DatabaseConfig): string {
     const table = config.schemaHistoryTable || 'autosql_schema_history';
     const schema = config.schemaHistorySchema || config.schema;
@@ -34,7 +32,6 @@ function historyTableRef(config: DatabaseConfig): string {
     return schema ? `${escapeIdentifier(schema, dialect)}.${t}` : t;
 }
 
-// --- Bootstrap: CREATE TABLE IF NOT EXISTS, dialect-aware ---
 export async function bootstrapSchemaHistoryTable(db: Database): Promise<void> {
     const ref = historyTableRef(db.getConfig());
     const dialect = db.getConfig().sqlDialect;
@@ -54,8 +51,7 @@ export async function bootstrapSchemaHistoryTable(db: Database): Promise<void> {
   UNIQUE KEY uq_table_version (table_name, version)
 );`;
     } else if (dialect === 'sqlserver') {
-        // No CREATE TABLE IF NOT EXISTS — guard with IF OBJECT_ID. No native JSON (NVARCHAR(MAX)),
-        // no BIGSERIAL (BIGINT IDENTITY), TIMESTAMPTZ→DATETIME2.
+        // SQL Server has no CREATE TABLE IF NOT EXISTS and no native JSON type.
         ddl = `IF OBJECT_ID(${escapeLiteral(ref, 'sqlserver')}, 'U') IS NULL
 CREATE TABLE ${ref} (
   id              BIGINT IDENTITY(1,1) PRIMARY KEY,
@@ -85,26 +81,21 @@ CREATE TABLE ${ref} (
   UNIQUE (table_name, version)
 );`;
     }
-    // runQuery validates single-statement — use executeQuery via runTransaction
     const res = await db.runTransaction([{ query: ddl, params: [] }]);
     if (!res.success) {
-        // schemaHistory is opt-in; if its table can't be created the feature can't work. Fail loud
-        // rather than record nothing and later report "no drift" while actually blind (A19).
+        // Fail loudly: carrying on would record nothing and later report "no drift" while blind (A19).
         throw new Error(`schemaHistory: failed to create the history table ${ref}: ${res.error ?? "unknown error"}. Grant the load user CREATE on the schema/database, or disable schemaHistory.`);
     }
 }
 
-// --- Record start of migration (status = 'pending'); returns the inserted record id ---
-// A `pending` start older than this is treated as orphaned (a crashed run) and swept to `failed`,
-// so it can't linger forever. Comfortably longer than any real migration.
+// A `pending` start older than this is a crashed run and is marked failed; no real migration takes this long.
 const STALE_PENDING_MS = 60 * 60 * 1000;
 
-/** Best-effort: mark this table's orphaned `pending` starts (from crashed runs) as failed. */
 async function sweepStalePending(db: Database, table: string): Promise<void> {
     const ref = historyTableRef(db.getConfig());
     const dialect = db.getConfig().sqlDialect;
     const cutoff = new Date(Date.now() - STALE_PENDING_MS);
-    const tableRef = ref; // already dialect-escaped (A13)
+    const tableRef = ref;
     if (dialect === 'mysql') {
         await db.runQuery({
             query: `UPDATE ${tableRef} SET status = 'failed' WHERE table_name = ? AND status = 'pending' AND applied_at < ?`,
@@ -137,21 +128,17 @@ export async function recordMigrationStart(
 
     await sweepStalePending(db, table);
 
-    // Version = MAX(version)+1 against a UNIQUE(table_name, version) constraint. Without a schema
-    // lock, two concurrent migrations can compute the same version and one hits a unique violation —
-    // recompute and retry a few times.
+    // Without a schema lock, two migrations can compute the same version and hit the unique constraint, so retry.
     const maxAttempts = 5;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const now = new Date();
         let result: QueryResult;
         if (dialect === 'mysql') {
-            const tableRef = ref; // already dialect-escaped (A13)
+            const tableRef = ref;
             const query = `INSERT INTO ${tableRef} (table_name, version, status, applied_at, applied_by, previous_schema, changes)
 SELECT ?, COALESCE(MAX(version), 0) + 1, 'pending', ?, ?, ?, ?
 FROM ${tableRef} WHERE table_name = ?`;
-            // INSERT and LAST_INSERT_ID() in one transaction so they share a connection —
-            // LAST_INSERT_ID() is connection-scoped, so reading it on a separate pooled connection
-            // returns 0/unrelated and leaves the row stuck at 'pending'.
+            // LAST_INSERT_ID() is per connection, so it must share a transaction with the INSERT or the row stays 'pending'.
             result = await db.runTransaction([
                 {
                     query,
@@ -167,10 +154,8 @@ FROM ${tableRef} WHERE table_name = ?`;
                 { query: 'SELECT LAST_INSERT_ID() AS id', params: [] }
             ]);
         } else if (dialect === 'sqlserver') {
-            const tableRef = ref; // already dialect-escaped (A13)
-            // OUTPUT INSERTED.id returns the new IDENTITY in the same statement (no LAST_INSERT_ID /
-            // RETURNING). @p0 bound once, referenced in both SELECT list and WHERE. JSON is
-            // NVARCHAR(MAX) text (no ::jsonb); `now` binds to DATETIME2 as a Date.
+            const tableRef = ref;
+            // OUTPUT INSERTED.id returns the new id in the same statement; SQL Server has no RETURNING.
             const query = `INSERT INTO ${tableRef} (table_name, version, status, applied_at, applied_by, previous_schema, changes)
 OUTPUT INSERTED.id
 SELECT @p0, COALESCE(MAX(version), 0) + 1, 'pending', @p1, @p2, @p3, @p4
@@ -180,10 +165,8 @@ FROM ${tableRef} WHERE table_name = @p0`;
                 params: [table, now, appliedBy, JSON.stringify(previousSchema), JSON.stringify(changes)]
             });
         } else {
-            const tableRef = ref; // already dialect-escaped (A13)
-            // $1 is used in both the SELECT list and WHERE; without an explicit cast Postgres infers
-            // it as text in one place and varchar in the other and rejects with "inconsistent types
-            // deduced for parameter $1".
+            const tableRef = ref;
+            // Without the cast Postgres infers $1 as text in one place and varchar in the other, and rejects the query.
             const query = `INSERT INTO ${tableRef} (table_name, version, status, applied_at, applied_by, previous_schema, changes)
 SELECT $1::varchar, COALESCE(MAX(version), 0) + 1, 'pending', $2, $3, $4::jsonb, $5::jsonb
 FROM ${tableRef} WHERE table_name = $1
@@ -203,8 +186,7 @@ RETURNING id`;
         const id = Number(result.results?.[0]?.id ?? 0);
         if (id > 0) return id;
         if (attempt < maxAttempts && UNIQUE_VIOLATION.test(result.error ?? '')) continue;
-        // Failed to record the start: warn (the change proceeds, just untracked) and return undefined
-        // so the caller's `id !== undefined` guard skips the UPDATE, since 0 would run WHERE id = 0 (A19).
+        // undefined, not 0: callers skip the later update on undefined, where 0 would run WHERE id = 0 (A19).
         db.warn(`schemaHistory: could not record migration start for '${table}' (${result.error ?? 'unknown error'}); the schema change will proceed but won't be recorded in history.`);
         return undefined;
     }
@@ -212,7 +194,6 @@ RETURNING id`;
     return undefined;
 }
 
-// --- Update status after migration completes ---
 async function updateHistoryStatus(
     db: Database,
     id: number,
@@ -222,28 +203,25 @@ async function updateHistoryStatus(
 ): Promise<void> {
     const ref = historyTableRef(db.getConfig());
     const dialect = db.getConfig().sqlDialect;
-    // The drift baseline must match the drift-time check, which reads the LIVE schema. So checksum
-    // the introspected `checksumSchema` when the caller re-introspects post-migration (A6): both
-    // sides are then introspection-derived, where inferred-vs-introspected would false-positive on
-    // legitimate type round-trips. `undefined` falls back to `newSchema`; explicit `null` stores a
-    // null checksum, meaning "no baseline" at drift time rather than a false positive.
+    // Checksum the introspected schema, as the drift check does: an inferred one differs after normal type round-trips (A6).
+    // `null` stores no baseline; `undefined` falls back to `newSchema`.
     const checksumSource = checksumSchema !== undefined ? checksumSchema : newSchema;
     const checksum = checksumSource ? computeChecksum(checksumSource) : null;
 
     if (dialect === 'mysql') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         await db.runQuery({
             query: `UPDATE ${tableRef} SET status = ?, new_schema = ?, checksum = ? WHERE id = ?`,
             params: [status, newSchema ? JSON.stringify(newSchema) : null, checksum, id]
         });
     } else if (dialect === 'sqlserver') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         await db.runQuery({
             query: `UPDATE ${tableRef} SET status = @p0, new_schema = @p1, checksum = @p2 WHERE id = @p3`,
             params: [status, newSchema ? JSON.stringify(newSchema) : null, checksum, id]
         });
     } else {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         await db.runQuery({
             query: `UPDATE ${tableRef} SET status = $1, new_schema = $2::jsonb, checksum = $3 WHERE id = $4`,
             params: [status, newSchema ? JSON.stringify(newSchema) : null, checksum, id]
@@ -263,9 +241,7 @@ export async function recordMigrationFailed(db: Database, id: number): Promise<v
     await updateHistoryStatus(db, id, 'failed');
 }
 
-// --- Drift detection ---
-
-/** Compare the live schema checksum to the last 'applied' record. No history yet means no drift. */
+/** No applied record yet means no drift. */
 export async function detectSchemaDrift(
     db: Database,
     table: string
@@ -274,35 +250,29 @@ export async function detectSchemaDrift(
     const ref = historyTableRef(config);
     const dialect = config.sqlDialect;
 
-    // Read the recorded baseline FIRST. No applied record (or null checksum) → no reliable baseline:
-    // a first run (table legitimately absent) or a migration whose post-migration introspection
-    // couldn't read the table. Nothing to compare — return quietly, and crucially DON'T warn about a
-    // "missing" table that isn't supposed to exist yet (A6/A19).
+    // Read the baseline first: on a first run the table is legitimately absent, so don't warn that it's missing (A6/A19).
     let query: string;
     if (dialect === 'mysql') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT checksum FROM ${tableRef} WHERE table_name = ? AND status = 'applied' ORDER BY version DESC LIMIT 1`;
     } else if (dialect === 'sqlserver') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT TOP 1 checksum FROM ${tableRef} WHERE table_name = @p0 AND status = 'applied' ORDER BY version DESC`;
     } else {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT checksum FROM ${tableRef} WHERE table_name = $1 AND status = 'applied' ORDER BY version DESC LIMIT 1`;
     }
 
     const result = await db.runQuery({ query, params: [table] });
-    const expected: string | null = (result.success && result.results?.length) ? (result.results[0].checksum ?? null) : null;
+    const expected = (result.success && result.results?.length) ? ((result.results[0].checksum ?? null) as string | null) : null;
     if (expected === null) {
         return { drifted: false, expected: null, actual: '' };
     }
 
-    // We HAVE a baseline — read the live (introspected) schema and compare. Both the stored baseline
-    // (from a post-migration re-introspection) and this are introspection-derived, so an unchanged
-    // table matches exactly.
+    // Both sides come from introspection, so an unchanged table matches exactly.
     const liveSchema = await db.getTableMetaData(config.schema || config.database || '', table);
     if (!liveSchema) {
-        // Had a baseline but can't read the live table now — NOT a clean bill. Warn instead of
-        // reporting "no drift" (A19).
+        // An unreadable table is not a clean bill, so warn instead of silently reporting no drift (A19).
         db.warn(`Schema drift check for '${table}' could not read the live table schema (introspection returned nothing); skipping the check. This is not a clean bill — verify the table if it persists.`);
         return { drifted: false, expected, actual: '' };
     }
@@ -320,12 +290,7 @@ export async function detectSchemaDrift(
     return { drifted, expected, actual };
 }
 
-// --- Point-in-time schema reconstruction ---
-
-/**
- * The MetadataHeader in effect at `at`, from the last 'applied' record with applied_at <= at.
- * Null when no applied record precedes that date.
- */
+/** From the last 'applied' record at or before `at`; null when there is none. */
 export async function getSchemaAt(
     db: Database,
     table: string,
@@ -338,21 +303,21 @@ export async function getSchemaAt(
     let query: string;
     let params: unknown[] = [table, at.toISOString()];
     if (dialect === 'mysql') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT new_schema FROM ${tableRef} WHERE table_name = ? AND status = 'applied' AND applied_at <= ? ORDER BY applied_at DESC LIMIT 1`;
     } else if (dialect === 'sqlserver') {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT TOP 1 new_schema FROM ${tableRef} WHERE table_name = @p0 AND status = 'applied' AND applied_at <= @p1 ORDER BY applied_at DESC`;
-        params = [table, at]; // Date binds to DATETIME2 (an ISO string with trailing 'Z' can fail the compare)
+        params = [table, at]; // Date, not an ISO string: a trailing 'Z' can fail the DATETIME2 compare
     } else {
-        const tableRef = ref; // already dialect-escaped (A13)
+        const tableRef = ref;
         query = `SELECT new_schema FROM ${tableRef} WHERE table_name = $1 AND status = 'applied' AND applied_at <= $2 ORDER BY applied_at DESC LIMIT 1`;
     }
 
     const result = await db.runQuery({ query, params });
     if (!result.success || !result.results?.length) return null;
 
-    const raw = result.results[0].new_schema;
+    const raw: unknown = result.results[0].new_schema;
     if (!raw) return null;
 
     return (typeof raw === 'string' ? JSON.parse(raw) : raw) as MetadataHeader;

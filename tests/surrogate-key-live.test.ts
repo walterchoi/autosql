@@ -1,13 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live verification for the opt-in surrogate key. Covers what unit tests cannot: that the
-// INSERT actually omits the surrogate and the DB auto-generates it (both dialects, through the
-// default staging INSERT…SELECT path), and — critically — that a second ingest is idempotent
-// (no schema thrash) and appends. Requires the test databases (`npm run db:up`); excluded from
-// the DB-free unit config.
-
-// A fully duplicated row guarantees no natural single/composite key, forcing the surrogate.
+// A fully duplicated row rules out any natural key, forcing the surrogate.
 const data = [
     { region: "west", product: "x", qty: 5 },
     { region: "west", product: "x", qty: 5 },
@@ -23,8 +17,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         let db: Database;
 
         beforeAll(async () => {
-            // Workers disabled (worker.js only exists post-build); staging left default-on to
-            // exercise the staging INSERT…SELECT surrogate exclusion.
+            // worker.js only exists after a build. Staging stays on because it must leave the surrogate out of its INSERT.
             db = Database.create({ ...config, schema: "test_schema", surrogateKey: true, useWorkers: false });
             await db.establishConnection();
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref}`, params: [] }).catch(() => {});
@@ -49,16 +42,16 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(res.success).toBe(true);
             const { total, distinct, nonNull } = await counts();
             expect(total).toBe(3);
-            expect(nonNull).toBe(3);   // surrogate populated on every row (not NULL)
-            expect(distinct).toBe(3);  // each row got a unique DB-generated id
+            expect(nonNull).toBe(3);
+            expect(distinct).toBe(3);
         });
 
         test("re-ingestion is idempotent (no schema error) and appends", async () => {
             const res = await db.autoSQL(TABLE, data);
-            expect(res.success).toBe(true); // would throw/fail if run 2 thrashed the PK or dropped the surrogate
+            expect(res.success).toBe(true); // fails if run 2 changed the key or dropped the surrogate
             const { total, distinct } = await counts();
-            expect(total).toBe(6);     // appended (surrogate is unique per insert → no upsert match)
-            expect(distinct).toBe(6);  // all ids distinct and continuing
+            expect(total).toBe(6);     // the surrogate never matches, so rows are appended
+            expect(distinct).toBe(6);
         });
     });
 });

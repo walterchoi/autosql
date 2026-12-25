@@ -2,16 +2,11 @@ import { buildHistoryQuery as buildHistoryQueryRaw } from "../src/db/queryBuilde
 import type { ResolvedHistory, HistoryHooks } from "../src/db/queryBuilders/shared/insertBuilderShared";
 import type { MetadataHeader, QueryWithParams } from "../src/config/types";
 
-// buildHistoryQuery's return type is QueryInput (string | QueryWithParams); it always actually
-// returns the object form — narrow it once here instead of casting at every call site.
+// It always returns the object form, so narrow the union once here rather than at every call.
 const buildHistoryQuery: (...args: Parameters<typeof buildHistoryQueryRaw>) => QueryWithParams =
     buildHistoryQueryRaw as any;
 
-// buildHistoryQuery's own structural logic — composite-PK join, calculated columns excluded from
-// the diff (but not from what's carried into the history row), and pkFilter's param/placeholder
-// wiring — only ever exercised via history-incremental-live.test.ts's single-column, single-PK,
-// never-NULL table. Hooks are stand-ins here (not a real dialect) so the assertions target
-// buildHistoryQuery's own logic, not any one dialect's SQL flavor.
+// Stand-in hooks, so the assertions cover buildHistoryQuery's own logic and not one dialect's SQL.
 
 const hooks: HistoryHooks = {
     quote: (n) => `[${n}]`,
@@ -42,10 +37,9 @@ describe("buildHistoryQuery", () => {
             dwh_loaded_at: { type: "datetime", calculated: true },
         };
         const { query } = buildHistoryQuery(resolved(header), "", hooks);
-        // Carried into both the INSERT column list and the SELECT.
         expect(query).toContain("[val], [dwh_loaded_at], [dwh_as_at]");
         expect(query).toContain("t1.[val], t1.[dwh_loaded_at], NOW()");
-        // But NOT part of the diff — only `val` is compared.
+        // Calculated columns are carried into history but must not count as a change.
         expect(query).toContain("WHERE DIFF(t1.[val],t2.[val]);");
         expect(query).not.toContain("dwh_loaded_at,t2");
     });
@@ -81,7 +75,7 @@ describe("buildHistoryQuery", () => {
             dwh_as_at: { type: "datetime" },
         };
         const { query } = buildHistoryQuery(resolved(header), "", hooks);
-        // Only one dwh_as_at — the one buildHistoryQuery itself appends, not a doubled column list.
+        // buildHistoryQuery appends dwh_as_at itself, so a table that already has it must not get it twice.
         expect(query.match(/dwh_as_at/g)?.length).toBe(1);
     });
 

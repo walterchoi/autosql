@@ -4,7 +4,7 @@ describe("date range validation (I3)", () => {
     test("valid MM/DD/YYYY and DD/MM/YYYY are dates", () => {
         expect(predictType("12/25/2024")).toBe("date"); // MM/DD
         expect(predictType("25/12/2024")).toBe("date"); // DD/MM
-        expect(predictType("2024-01-31")).toBe("date"); // ISO
+        expect(predictType("2024-01-31")).toBe("date");
     });
     test("out-of-range day/month values are NOT dates", () => {
         for (const bad of ["13/25/2024", "99/99/9999", "00/00/1900", "32/01/2024"]) {

@@ -1,13 +1,4 @@
-/**
- * Tiny benchmarking helper for the performance regression suite.
- *
- * Philosophy: absolute timings vary with hardware and (for live tests) the database, so we do NOT
- * assert hard millisecond thresholds as the primary guard — those flake. Instead:
- *   - `scalingRatio` lets a test assert an operation stays ~linear (catches an O(n²) regression
- *     independent of machine speed: 10× the data should be well under ~20× the time, never ~100×).
- *   - `bench` reports median/min/max + throughput so trends are visible in CI logs.
- *   - Generous absolute ceilings are used only as a coarse backstop against catastrophic slowdowns.
- */
+/** Fixed millisecond limits are flaky across machines, so scaling is the main guard and ceilings only a backstop. */
 
 export interface BenchResult {
     label: string;
@@ -17,7 +8,7 @@ export interface BenchResult {
     runs: number;
 }
 
-/** Time an async fn: `warmup` untimed runs (JIT/caches), then `iterations` timed runs; report median. */
+/** Warmup runs are untimed so JIT and cache effects do not skew the median. */
 export async function bench(
     label: string,
     fn: () => Promise<void> | void,
@@ -38,17 +29,13 @@ export async function bench(
     return { label, medianMs, minMs: times[0], maxMs: times[times.length - 1], runs: iterations };
 }
 
-/** Console line for CI visibility. `units` (e.g. row count) adds a throughput figure. */
+/** `units` (e.g. row count) adds a throughput figure. */
 export function reportBench(r: BenchResult, units?: number): void {
     const thr = units ? `  (${Math.round((units / r.medianMs) * 1000).toLocaleString()} rows/s)` : "";
     console.log(`  ⏱  ${r.label}: median ${r.medianMs.toFixed(1)}ms  [min ${r.minMs.toFixed(1)} / max ${r.maxMs.toFixed(1)}, n=${r.runs}]${thr}`);
 }
 
-/**
- * Ratio of per-op time at the larger size vs the smaller size, normalised by the size multiple.
- * ~1.0 means linear scaling. A value that balloons (e.g. >2) signals superlinear (algorithmic)
- * regression regardless of absolute machine speed. Returns { ratio, normalized }.
- */
+/** About 1.0 is linear scaling; above about 2 signals a superlinear regression on any machine speed. */
 export function scalingRatio(smallMs: number, smallN: number, largeMs: number, largeN: number): { ratio: number; normalized: number } {
     const ratio = largeMs / smallMs;
     const sizeMultiple = largeN / smallN;

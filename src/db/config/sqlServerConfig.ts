@@ -1,10 +1,6 @@
 import type { DialectConfig } from "../../config/types";
 
-// SQL Server / Azure SQL (T-SQL) dialect config. Row-store, like MySQL/Postgres.
-// - Text stored as NVARCHAR (UTF-16, always Unicode) so emoji/multilingual round-trip without a UTF-8
-//   collation. Unbounded text -> NVARCHAR(MAX), handled in the table builder ("(max)" can't pass assertSafeTypeToken).
-// - Integer types take NO length/display width -> noLength.
-// - Identifiers bracket-quoted ([name]); parameters named (@p0, @p1 ...) — see escape.ts / sqlserver adapter.
+// Text is NVARCHAR so emoji and multilingual text round-trip without needing a UTF-8 collation.
 export const SQL_SERVER_CONFIG: DialectConfig = {
   dialect: "sqlserver",
   encoding: "",
@@ -20,7 +16,7 @@ export const SQL_SERVER_CONFIG: DialectConfig = {
   ],
   decimals: ["exponent", "double", "decimal", "float"],
   translate: {
-    // Server (INFORMATION_SCHEMA/sys DATA_TYPE, lower-cased) -> local inference type.
+    // INFORMATION_SCHEMA DATA_TYPE values, lower-cased.
     serverToLocal: {
       "tinyint": "tinyint",
       "smallint": "smallint",
@@ -48,7 +44,6 @@ export const SQL_SERVER_CONFIG: DialectConfig = {
       "ntext": "text",
       "uniqueidentifier": "varchar",
     },
-    // Local inference type -> server type token used in DDL.
     localToServer: {
       "tinyint": "tinyint",
       "smallint": "smallint",
@@ -68,17 +63,16 @@ export const SQL_SERVER_CONFIG: DialectConfig = {
     },
   },
   defaultTranslation: {
-    // SQL Server supports CURRENT_TIMESTAMP natively (alias of GETDATE()); no rewrite needed for it.
+    // CURRENT_TIMESTAMP needs no entry: SQL Server supports it natively.
     "UUID()": "NEWID()",
     "CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP": "CURRENT_TIMESTAMP",
   },
   sqlize: [
-    // datetime2/datetimeoffset accept ISO 'YYYY-MM-DD HH:MM:SS[.fff]'. Normalise the ISO 'T' and a
-    // trailing 'Z' the same way the other dialects do; values are parameter-bound, not escaped here.
+    // datetime2/datetimeoffset take 'YYYY-MM-DD HH:MM:SS[.fff]', so drop the ISO 'T' and trailing 'Z'.
     { regex: "T", replace: " ", type: ["date", "datetime", "datetimetz"] },
     { regex: "\\.\\d{4,}Z$", replace: "", type: ["date", "datetime"] },
     { regex: "Z$", replace: "", type: ["date", "datetime", "datetimetz"] },
   ],
   maxIndexCount: 250,
-  maxDecimalScale: 38, // SQL Server DECIMAL: max precision/scale 38
+  maxDecimalScale: 38, // SQL Server's own maximum
 };

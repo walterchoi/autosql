@@ -2,10 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-4 slice C — bulk-copy (request.bulk / TDS) on SQL Server (live). bulkLoadRows was a hard throw
-// (soft-fallback to INSERT); it now builds a typed sql.Table from the column metadata and bulk-copies.
-// Any failure still falls back to INSERT, so correctness is unconditional — these tests prove the fast
-// path actually runs (not just the fallback) and round-trips typed values.
+// Any bulk failure falls back to INSERT, so a correct result alone does not show that the bulk path ran.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -34,7 +31,7 @@ describe("SQL Server bulk-copy (live, spec-4 slice C)", () => {
             ts: { type: "datetime" },
         } as any;
         const columns = ["id", "name", "amount", "active", "ts"];
-        // Values as strings (as the sqlized staging path produces) to exercise coercion.
+        // The staging path passes values as strings, so bulk load must coerce them.
         const rows = [
             ["1", "日本語 😀 café", "9.99", "true", "2024-01-15 10:00:00"],
             ["2", "b", "3.50", "false", "2024-07-20 18:30:00"],
@@ -63,18 +60,12 @@ describe("SQL Server bulk-copy (live, spec-4 slice C)", () => {
             expect(res.success).toBe(true);
             const c = Number(Object.values((await bdb.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref(TABLE)}`, params: [] })).results![0])[0]);
             expect(c).toBe(50);
-            // Bulk succeeded → no "falling back to INSERT" warning was emitted.
             expect(warns.some(w => /falling back to INSERT/i.test(w))).toBe(false);
             await bdb.runQuery(bdb.getDropTableQuery(TABLE)).catch(() => {});
         } finally { await bdb.closeConnection(); }
     });
 
-    // 3.0.0 (no-explicit-any Group B hardening): sqlServerBulkCoerce throws on a value it can't
-    // coerce (string/number/boolean/Date only) instead of risking a corrupt bulk-loaded row. The
-    // throw fires while building the in-memory TVP (tvp.rows.add), before any server round-trip,
-    // so no real table is needed to prove it — bulkLoadStaging's own INSERT-fallback behavior on
-    // this error is already covered by the "no fallback on success" test above proving the
-    // opposite case.
+    // The throw happens while building rows in memory, before any server call, so no real table is needed.
     test("bulkLoadRows rejects an uncoercible value instead of silently corrupting the row", async () => {
         const header: MetadataHeader = { id: { type: "int" }, blob: { type: "varchar" } } as any;
         await expect((db as any).bulkLoadRows("ss_bulk_uncoercible", ["id", "blob"], [[1, { nested: true }]], header))

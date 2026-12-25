@@ -2,11 +2,8 @@ import type { Database } from '../db/database';
 import type { DatabaseConfig } from '../config/types';
 import { escapeIdentifier, escapeLiteral } from '../db/utils/escape';
 
-// Persisted run-audit table (F1): one row per top-level load, same bootstrap+write pattern as
-// schemaHistory but for RUNS not DDL. Opt-in via `runAudit`. Unlike schemaHistory, everything here
-// is BEST-EFFORT — a failed bootstrap/insert warns and returns, never throws into the load.
+// Unlike schemaHistory, everything here is best-effort: a failure warns and never throws into the load (F1).
 
-/** One run-audit row. Built at each entry point from QueryStats (success) or a partial (failure). */
 export interface RunAuditInput {
     table: string;
     success: boolean;
@@ -21,7 +18,6 @@ export interface RunAuditInput {
     errorCode?: string;
 }
 
-// Escaped, dialect-quoted reference to the run-audit table (mirrors schemaHistory's historyTableRef).
 function runAuditTableRef(config: DatabaseConfig): string {
     const table = config.runAuditTable || 'autosql_runs';
     const schema = config.runAuditSchema || config.schema;
@@ -30,8 +26,7 @@ function runAuditTableRef(config: DatabaseConfig): string {
     return schema ? `${escapeIdentifier(schema, dialect)}.${t}` : t;
 }
 
-// CREATE TABLE IF NOT EXISTS, per dialect. Core metrics are typed scalar columns so they're
-// queryable without JSON functions.
+// Core metrics are typed scalar columns so they can be queried without JSON functions.
 async function bootstrapRunAuditTable(db: Database): Promise<void> {
     const ref = runAuditTableRef(db.getConfig());
     const dialect = db.getConfig().sqlDialect;
@@ -101,8 +96,7 @@ CREATE TABLE ${ref} (
 
 const AUDIT_COLS = 'run_at, schema_name, table_name, success, rows_in, affected_rows, duration_ms, rows_per_second, prepare_ms, configure_ms, load_ms, staged, bulk_load, error, error_code';
 
-// Parameterised INSERT of one row, per dialect (? / $n / @pN). run_at is app UTC (a Date), not the DB
-// clock, so multi-host runs are comparable (mirrors schemaHistory's applied_at handling).
+// run_at is the app's clock, not the DB's, like schemaHistory's applied_at.
 async function insertRunAudit(db: Database, input: RunAuditInput): Promise<void> {
     const config = db.getConfig();
     const ref = runAuditTableRef(config);
@@ -120,14 +114,10 @@ async function insertRunAudit(db: Database, input: RunAuditInput): Promise<void>
     else if (dialect === 'sqlserver') placeholders = Array.from({ length: n }, (_, i) => `@p${i}`).join(', ');
     else placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ');
     const res = await db.runQuery({ query: `INSERT INTO ${ref} (${AUDIT_COLS}) VALUES (${placeholders})`, params });
-    if (!res.success) throw new Error(res.error || 'run-audit insert failed'); // so writeRunAudit warns
+    if (!res.success) throw new Error(res.error || 'run-audit insert failed'); // caught and warned by writeRunAudit
 }
 
-/**
- * Best-effort: bootstrap the run-audit table (once, idempotent) and write one row. No-ops unless
- * `runAudit` is enabled. NEVER throws into the load — any failure warns and returns, so an audit-table
- * problem (no CREATE grant, incompatible pre-existing table) degrades the observability feature, not the load.
- */
+/** Never throws: a missing CREATE grant or incompatible existing table must not fail the load. */
 export async function writeRunAudit(db: Database, input: RunAuditInput): Promise<void> {
     if (!db.getConfig().runAudit) return;
     try {

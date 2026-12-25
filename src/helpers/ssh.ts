@@ -4,14 +4,12 @@ import type { Client, ClientChannel } from "ssh2";
 import type * as ssh2 from "ssh2";
 import type { SSHKeys, DatabaseConfig } from "../config/types";
 
-// OpenSSH-format host-key fingerprint: "SHA256:" + base64(sha256(keyblob)), padding stripped —
-// matches what `ssh-keyscan host | ssh-keygen -lf -` prints, so users can supply what they have.
+// Same format as `ssh-keyscan host | ssh-keygen -lf -`, so users can paste what it prints.
 export function sshHostKeyFingerprint(key: Buffer): string {
     return "SHA256:" + crypto.createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
 }
 
-// Tolerant of the optional "SHA256:" prefix and padding on the expected value; base64 is
-// case-sensitive, so the digest itself is NOT lower-cased.
+// Base64 is case-sensitive, so the digest must not be lower-cased.
 export function fingerprintMatches(key: Buffer, expected: string): boolean {
     const norm = (fp: string) => fp.trim().replace(/^SHA256:/i, "").replace(/=+$/, "");
     return norm(sshHostKeyFingerprint(key)) === norm(expected);
@@ -22,22 +20,21 @@ export async function setSSH(sshKeys: SSHKeys, logger?: DatabaseConfig["logger"]
   let SSHClient: typeof ssh2.Client;
 
   try {
-    // Lazy require, not a static import: ssh2 is an OPTIONAL peer dependency, only needed when
-    // a caller actually sets sshConfig.
+    // Lazy: ssh2 is an optional peer dependency, needed only when sshConfig is set.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    SSHClient = require("ssh2").Client;
+    SSHClient = (require("ssh2") as typeof ssh2).Client;
   } catch {
     throw new Error(
       `SSH tunnel config specified but 'ssh2' is not installed. Please run: npm install ssh2`
     );
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- public entry point; a plain-JS caller can pass an sshConfig missing username/entirely falsy despite the TS type.
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can omit sshConfig or its username.
   if (!sshKeys || !sshKeys.username) {
     throw new Error("No SSH username provided in sshKeys config.");
   }
 
-  // Read the private key into a LOCAL — don't mutate the caller's sshKeys object (it may be reused).
+  // Read into a local: the caller may reuse its sshKeys object.
   let privateKey = sshKeys.private_key;
   if (sshKeys.private_key_path && !privateKey) {
     privateKey = await readFile(sshKeys.private_key_path, "utf-8");
@@ -55,16 +52,13 @@ export async function setSSH(sshKeys: SSHKeys, logger?: DatabaseConfig["logger"]
     ...(sshKeys.debug && {
       debug: (msg: string) => {
         if (msg.includes("Outgoing") || msg.includes("Client")) {
-          // Route SSH debug frames through the configured logger, not straight to console.
           (logger?.log ?? ((m: string) => { console.log(m); }))(msg);
         }
       }
     })
   };
 
-  // Host-key verification (A7). ssh2 does no verification without a `hostVerifier` — it accepts
-  // whatever key the server presents, silently MITM-able. Verify and refuse a mismatch when
-  // pinned; otherwise warn loudly (parity with the TLS `rejectUnauthorized: false` warning).
+  // Without a `hostVerifier`, ssh2 accepts any key the server presents, so a man-in-the-middle goes unnoticed (A7).
   if (sshKeys.hostFingerprint) {
     const hostFingerprint = sshKeys.hostFingerprint;
     sshConfig.hostVerifier = (key: Buffer): boolean => {

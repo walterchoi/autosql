@@ -1,9 +1,6 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 
-// R7: the library must never log connection credentials. Regression guard — drive a real
-// authentication failure (correct host/port, a sentinel wrong password) and capture every logger
-// channel; the password value must not appear in any log/warn/error output. Driver error messages
-// may legitimately include the host/user (their convention), but never the secret.
+// Driver messages may include the host or user, but the password must never reach any log channel (R7).
 
 const SENTINEL_PASSWORD = "S3NTINEL_wrong_pw_do_not_log_9x7q";
 
@@ -16,12 +13,10 @@ Object.values(DB_CONFIG).forEach((config) => {
                 ...config,
                 password: SENTINEL_PASSWORD,
                 logger: { log: capture, warn: capture, error: capture },
-                // Fail fast rather than retrying the bad password many times.
                 maxQueryAttempts: 1,
             } as any);
 
-            // Any of these may throw (auth rejected / connection failed) — that's expected. We only
-            // care that whatever gets logged along the way does not contain the secret.
+            // These may throw. Only what gets logged along the way matters.
             try {
                 await db.establishConnection();
                 await db.runQuery({ query: "SELECT 1 AS one", params: [] });

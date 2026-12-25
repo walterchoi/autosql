@@ -13,10 +13,10 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.created_at.index).toBe(true); // Date field → index
-        expect(result.email.index).toBe(true); // Unique field → index
-        expect(result.order_id.index).toBe(true); // Pseudo-unique field → index
-        expect(result.description.index).toBeUndefined(); // Text field → no index
+        expect(result.created_at.index).toBe(true);
+        expect(result.email.index).toBe(true);
+        expect(result.order_id.index).toBe(true);
+        expect(result.description.index).toBeUndefined();
     });
 
     test("sets primary keys when explicitly provided", () => {
@@ -27,8 +27,8 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, undefined, ["user_id"]);
 
-        expect(result.user_id.primary).toBe(true); // Explicit primary key
-        expect(result.email.primary).toBeUndefined(); // No primary key set
+        expect(result.user_id.primary).toBe(true);
+        expect(result.email.primary).toBeUndefined();
     });
 
     test("predicts composite primary keys when no explicit primary key is provided", () => {
@@ -41,9 +41,9 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.order_id.primary).toBeUndefined(); // Not a key column
+        expect(result.order_id.primary).toBeUndefined();
         expect(result.customer_id.primary).toBe(true);
-        expect(result.created_at.primary).toBeUndefined(); // Not a key column
+        expect(result.created_at.primary).toBeUndefined();
     });
 
     test("does not set primary keys if all candidates allow nulls", () => {
@@ -66,8 +66,8 @@ describe("predictIndexes function", () => {
         const maxKeyLength: number = 100
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.long_text.index).toBeUndefined(); // Too long for index
-        expect(result.short_text.index).toBe(true); // Within key length
+        expect(result.long_text.index).toBeUndefined();
+        expect(result.short_text.index).toBe(true);
     });
 
     test("handles empty metadata gracefully", () => {
@@ -88,8 +88,8 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, undefined, ["non_existent_column", "user_id"]);
 
-        expect(result.user_id.primary).toBe(true); // Only existing column should be set
-        expect(result["non_existent_column"]).toBeUndefined(); // Non-existent column should not exist
+        expect(result.user_id.primary).toBe(true);
+        expect(result["non_existent_column"]).toBeUndefined();
     });
 
     test("does not assign primary key to long text columns", () => {
@@ -101,8 +101,8 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.description.primary).toBeUndefined(); // Long text field should not be primary
-        expect(result.title.primary).toBe(true); // Short varchar should be primary
+        expect(result.description.primary).toBeUndefined();
+        expect(result.title.primary).toBe(true);
     });
 
     test("does not assign primary key to long text columns", () => {
@@ -114,8 +114,8 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.description.primary).toBeUndefined(); // Long text field should not be primary
-        expect(result.title.primary).toBeUndefined(); // Short varchar should be primary
+        expect(result.description.primary).toBeUndefined();
+        expect(result.title.primary).toBeUndefined();
     });
 
     test("does not assign indexes to long text columns", () => {
@@ -127,8 +127,8 @@ describe("predictIndexes function", () => {
 
         const result = predictIndexes(metaData, maxKeyLength);
 
-        expect(result.content.index).toBeUndefined(); // Long text field should not be indexed
-        expect(result.summary.index).toBe(true); // Unique short varchar should be indexed
+        expect(result.content.index).toBeUndefined();
+        expect(result.summary.index).toBe(true);
     });
 
     test("handles missing or empty metaData gracefully", () => {

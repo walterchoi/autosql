@@ -4,12 +4,9 @@ import { PGSQL_CONFIG } from "../../config/pgsqlConfig";
 
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
-// Translate a LOCAL inference type to its Postgres SERVER type for a `::cast` (A12): branches
-// key off local types, but `::double`/`::datetime`/`::tinyint` aren't real Postgres types and
-// would fail the cast at run time.
+// Local types such as `double`, `datetime` and `tinyint` aren't Postgres types, so a `::cast` to one fails (A12).
 const toServer = (t: string): string => PGSQL_CONFIG.translate.localToServer[t] ?? t;
 
-// Generates a `USING` clause for ALTER COLUMN to safely convert data types.
 export function getUsingClause(columnName: string, oldType: string, newType: string): string {
     if (oldType === newType) return q(columnName);
     assertSafeTypeToken(newType);
@@ -43,9 +40,7 @@ export function getUsingClause(columnName: string, oldType: string, newType: str
         return `ROUND(${q(columnName)})::${toServer(newType)}`;
     }
 
-    // Plain cast for numeric widening — the default `NULLIF(col, '')::type` below is only correct
-    // for a TEXT source; on a numeric source Postgres errors (`invalid input syntax … : ""`),
-    // which autoSQLChunked hits when a later chunk widens a key column (e.g. tinyint → smallint).
+    // The NULLIF(col, '') form below only works on a text source; on a numeric one Postgres rejects the ''.
     if (isNumeric(oldType) && isNumeric(newType)) {
         return `${q(columnName)}::${toServer(newType)}`;
     }

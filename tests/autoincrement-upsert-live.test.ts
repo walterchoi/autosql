@@ -1,11 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Regression guard: ingesting explicit values into a table whose primary key is a real
-// AUTO_INCREMENT / SERIAL column must still upsert (not append). Introspection marks such a
-// column autoIncrement:true, so excluding auto_increment columns from inserts unconditionally
-// would drop the id, break the ON DUPLICATE/ON CONFLICT match, and duplicate rows. Exclusion is
-// therefore gated on `surrogateKey`. surrogateKey is NOT set here (default off).
+// Introspection marks a real AUTO_INCREMENT/SERIAL key autoIncrement:true. Dropping it from inserts would break
+// the upsert match and duplicate rows, so exclusion is gated on `surrogateKey` (off here).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -16,8 +13,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         let db: Database;
 
         beforeAll(async () => {
-            // addTimestamps off: the table is created manually without autosql's dwh_* columns,
-            // so this isolates auto_increment-id upsert from the unrelated timestamp/staging path.
+            // The table is created by hand without the dwh_* columns, so timestamps stay off.
             db = Database.create({ ...config, schema: "test_schema", useWorkers: false, addTimestamps: false });
             await db.establishConnection();
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref}`, params: [] }).catch(() => {});
@@ -48,8 +44,8 @@ Object.values(DB_CONFIG).forEach((config) => {
 
             const r2 = await db.autoSQL(TABLE, [{ id: 1, name: "A" }, { id: 2, name: "B" }]);
             expect(r2.success).toBe(true);
-            expect(await rowCount()).toBe(2);        // upsert, not append
-            expect(await nameOf(1)).toBe("A");       // existing row updated in place
+            expect(await rowCount()).toBe(2);
+            expect(await nameOf(1)).toBe("A");
             expect(await nameOf(2)).toBe("B");
         });
     });

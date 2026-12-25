@@ -4,10 +4,7 @@ import { SqlServerIndexQueryBuilder } from "../src/db/queryBuilders/sqlserver/in
 import { escapeIdentifier } from "../src/db/utils/escape";
 import type { supportedDialects } from "../src/config/types";
 
-// Characterization test, written BEFORE collapsing the byte-identical getAddPrimaryKeyQuery body
-// across all three dialect indexBuilders into a shared helper (see the lint-and-dedup audit, Tier 1).
-// Locks down the exact SQL + params each dialect's builder emits today, so the refactor can be
-// proven to change nothing.
+// The dialects share one helper, so the exact SQL and params are pinned for each.
 describe("getAddPrimaryKeyQuery — exact SQL per dialect (pre-dedup characterization)", () => {
     const q = (name: string, dialect: supportedDialects) => escapeIdentifier(name, dialect);
 

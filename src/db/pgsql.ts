@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import type { Pool, PoolClient, QueryResult as PgResult } from "pg";
+import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
 import { Database, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
@@ -29,21 +29,18 @@ export class PostgresDatabase extends Database {
     }
 
     establishDatabaseConnection(): Promise<void> {
-        // Synchronous, but wrapped so a throw here rejects like every other dialect's implementation.
+        // Wrapped so a synchronous throw rejects like every other dialect's implementation.
         try {
             // eslint-disable-next-line @typescript-eslint/naming-convention -- a module/class reference, not data
             let Pg: typeof pg;
             try {
-                // Lazy require, not a static import: pg is an OPTIONAL peer dependency — a static import
-                // would force every consumer to install all three drivers.
+                // Lazy require: a static import would force every consumer to install all three optional drivers.
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
-                Pg = require("pg");
+                Pg = require("pg") as typeof pg;
             } catch {
                 throw new Error("Missing required dependency 'pg'. Please install it to use PgDatabase.");
             }
 
-            // TLS passthrough. pg accepts `ssl: true` and an `ssl` object (ca/cert/key/rejectUnauthorized/
-            // servername) directly, so pass through unchanged. Omitted → no `ssl` key (back-compat).
             const ssl = this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             const sshStream = this.config.sshStream;
@@ -54,11 +51,9 @@ export class PostgresDatabase extends Database {
                 database: this.config.database,
                 port: this.config.port || 5432,
                 max: this.config.connectionLimit || 5,
-                // Pin client encoding to UTF8 so multibyte text transfers intact regardless of the
-                // client's locale-derived default (e.g. WIN1252 on Windows). Defense-in-depth only: does
-                // NOT rescue malformed source bytes (see sanitizeInvalidChars for those).
+                // The client default follows the locale (e.g. WIN1252 on Windows), which would mangle multibyte text.
                 client_encoding: this.config.encoding || DIALECT_CONFIG.encoding || "UTF8",
-                // `ssl: false` is treated the same as omitting it (plaintext) — only a truthy `ssl` is threaded.
+                // `ssl: false` means the same as omitting it: plaintext.
                 ...(ssl ? { ssl } : {}),
                 stream: sshStream ? () => sshStream : undefined
             });
@@ -69,7 +64,7 @@ export class PostgresDatabase extends Database {
     }
 
     public getMaxConnections(): number {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- `as Pool` asserts a type the base class's `connection: unknown = null` doesn't guarantee; this.connection can genuinely be null before establishConnection() runs.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- null before establishConnection() runs
         return (this.connection as Pool)?.options?.max ?? 5;
     }
 
@@ -81,20 +76,18 @@ export class PostgresDatabase extends Database {
         if (rows.length === 0) {
             return { start, end: new Date(), duration: 0, success: true, affectedRows: 0 };
         }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pg-copy-streams ships no TypeScript types; same optional-peer-dependency reasoning as the no-require-imports exception just below.
-        let copyFrom: any;
+        let copyFrom: (sql: string) => Submittable & NodeJS.WritableStream;
         try {
-            // Lazy require, not a static import: pg-copy-streams is an OPTIONAL peer dependency,
-            // only needed for Postgres bulk loads.
+            // Lazy require: pg-copy-streams is an optional peer dependency, only needed for bulk loads.
             // eslint-disable-next-line @typescript-eslint/no-require-imports
-            copyFrom = require("pg-copy-streams").from;
+            copyFrom = (require("pg-copy-streams") as { from: typeof copyFrom }).from;
         } catch {
             throw new Error("Missing optional dependency 'pg-copy-streams' (required for bulkLoad on PostgreSQL).");
         }
         const schema = this.getConfig().schema;
         const schemaPrefix = schema ? `${escapeIdentifier(schema, "pgsql")}.` : "";
         const colList = columns.map(c => escapeIdentifier(c, "pgsql")).join(", ");
-        // COPY runs on a single pinned client.
+        // COPY needs one client for the whole stream.
         const client = await (this.connection as Pool).connect();
         try {
             const stream: NodeJS.WritableStream = client.query(
@@ -113,11 +106,7 @@ export class PostgresDatabase extends Database {
         }
     }
 
-    /**
-     * Two int4 keys (from sha256) for the pg_advisory_lock(int4, int4) form — a 64-bit lock
-     * space. A single 32-bit djb2 key made distinct tables collide onto the same advisory
-     * lock and serialize against each other.
-     */
+    /** Two int4 keys from sha256: a single 32-bit hash made distinct tables collide on one advisory lock. */
     private getLockKey(table: string): [number, number] {
         const h = crypto.createHash("sha256").update(`autosql_schema__${table}`).digest();
         return [h.readInt32BE(0), h.readInt32BE(4)];
@@ -132,7 +121,7 @@ export class PostgresDatabase extends Database {
             const deadline = Date.now() + timeoutSeconds * 1000;
             let acquired = false;
             while (Date.now() < deadline) {
-                const result = await client.query('SELECT pg_try_advisory_lock($1, $2) AS acquired', [lockKey1, lockKey2]);
+                const result = await client.query<{ acquired: unknown }>('SELECT pg_try_advisory_lock($1, $2) AS acquired', [lockKey1, lockKey2]);
                 if (result.rows[0]?.acquired === true) {
                     acquired = true;
                     break;
@@ -140,8 +129,7 @@ export class PostgresDatabase extends Database {
                 await new Promise(r => setTimeout(r, 500));
             }
             if (!acquired) {
-                // Don't release here — the catch below releases exactly once (map not set for this
-                // table, so its guard fires); releasing here too would double-release on timeout.
+                // The catch below releases it; releasing here too would double-release on timeout.
                 throw new SchemaLockTimeoutError(
                     `Could not acquire schema lock for table '${table}' within ${timeoutSeconds}s. ` +
                     `Another process may be modifying this table's schema. Increase schemaLockTimeout or retry later.`
@@ -158,15 +146,13 @@ export class PostgresDatabase extends Database {
         const [lockKey1, lockKey2] = this.getLockKey(table);
         const client = this.schemaLockConnections.get(table);
         if (!client) return;
-        // Drop the registration before awaiting so a concurrent acquire/release can't observe a
-        // half-torn-down entry.
+        // Unregister before awaiting so a concurrent acquire/release can't see a half-torn-down entry.
         this.schemaLockConnections.delete(table);
         try {
             await client.query('SELECT pg_advisory_unlock($1, $2)', [lockKey1, lockKey2]);
             client.release();
         } catch (error) {
-            // Unlock failed: destroy the connection (release(true)) rather than return a lock-holding
-            // one to the pool — Postgres releases session advisory locks on session end. Logged, not thrown.
+            // Destroy, don't pool, a client still holding the lock: Postgres frees session locks on session end.
             this.warn(`releaseSchemaLock: failed to release schema lock for '${table}'; destroying the connection so a lock-holding connection is not returned to the pool — ${error instanceof Error ? error.message : String(error)}`);
             try { client.release(true); } catch { /* connection already broken */ }
         }
@@ -204,7 +190,7 @@ export class PostgresDatabase extends Database {
                 await client.query(`PREPARE validate_stmt AS ${query}`);
                 await client.query(`DEALLOCATE validate_stmt`);
             } else {
-                // DDL (CREATE/ALTER) can't be PREPAREd — validate inside a transaction and roll back.
+                // DDL can't be PREPAREd, so run it in a transaction and roll back.
                 await client.query("BEGIN;");
                 await client.query(query);
                 await client.query("ROLLBACK;");
@@ -232,8 +218,7 @@ export class PostgresDatabase extends Database {
     }
 
     protected destroyConnection(client: PoolClient): void {
-        // release(true) removes the client from the pool (A24) — a client whose rollback failed is in an
-        // aborted-transaction state and must not be handed to the next borrower.
+        // release(true) discards the client: a failed rollback leaves it in an aborted transaction (A24).
         try { client.release(true); } catch { /* already broken */ }
     }
 
@@ -249,16 +234,15 @@ export class PostgresDatabase extends Database {
         let conn: PoolClient | null = client ?? null;
         try {
             if (!conn) conn = await (this.connection as Pool).connect();
-            const result = await conn.query(query, params);
+            const result = await conn.query<DataRow>(query, params);
 
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- node-postgres only returns `.rows` for the extended protocol (params.length > 0); with no params it uses the simple protocol, and a multi-statement string can come back without `.rows`.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- multi-statement simple-protocol results can lack `.rows`
             const rows = result.rows || [];
             const affectedRows = result.rowCount ?? rows.length;
 
             return { rows, affectedRows };
         } catch (error) {
-            // Standalone query: roll back its throwaway connection. Pinned (transaction) connection:
-            // leave the ROLLBACK to runTransaction so the whole transaction aborts on this connection.
+            // A pinned connection leaves its ROLLBACK to runTransaction, so the whole transaction aborts.
             if (!pinned && conn) { try { await conn.query("ROLLBACK;"); } catch { /* autocommit: nothing to roll back */ } }
             throw error;
         } finally {
@@ -271,9 +255,8 @@ export class PostgresDatabase extends Database {
         if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
         const schema = this.getConfig().schema;
         const target = `${schema ? `${escapeIdentifier(schema, "pgsql")}.` : ""}${escapeIdentifier(table, "pgsql")}`;
-        // The column's REAL type, never the inferred one: a VALUES placeholder is parsed as the column's
-        // type, and casting to anything else could round or reject differently. Typmod -1 matters too:
-        // format_type(bpchar, NULL) is `character`, which as a cast means character(1).
+        // Cast to the column's REAL type, as a VALUES placeholder would be; any other could round or reject differently.
+        // Typmod -1 because format_type(bpchar, NULL) gives `character`, which as a cast means character(1).
         const result = await this.runQuery({
             query: `SELECT a.attname AS name, format_type(a.atttypid, -1) AS type FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND t.typtype IN ('b', 'e') AND t.typcategory <> 'A'`,
             params: [target],
@@ -285,8 +268,7 @@ export class PostgresDatabase extends Database {
         return (rows) => isPlainTextBatch(rows) ? { query, params: columns.map((_, i) => rows.map(row => row[i])) } : null;
     }
 
-    // The simple protocol takes several statements per message but no bound parameters. Limited to DDL
-    // and INSERT…SELECT, the shapes autosql generates in multi-statement groups.
+    // The simple protocol takes several statements per message but no bound parameters.
     protected canScriptTransaction(queries: QueryWithParams[]): boolean {
         return queries.length > 0
             && queries.every(q => !q.params?.length && /^\s*(create|alter|drop|insert)\b/i.test(q.query));
@@ -295,9 +277,8 @@ export class PostgresDatabase extends Database {
     protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number }> {
         // "\n;" so a statement ending in a line comment, or lacking its own semicolon, still terminates.
         const script = `START TRANSACTION;\n${queries.map(q => q.query).join("\n;\n")}\n;`;
-        // A group that writes rows is retried after a lost connection, so its COMMIT must wait until the
-        // rows are acknowledged: a server already holding it could commit alone and the retry would insert
-        // again (A15). An all-DDL group runs exactly once, so its COMMIT can travel with it.
+        // A row-writing group is retried after a lost connection, so COMMIT waits for its rows to be acknowledged, or the
+        // retry could insert twice (A15). An all-DDL group runs once, so its COMMIT can travel with it.
         const writesRows = queries.some(q => /^\s*insert\b/i.test(q.query));
         const results = await client.query(writesRows ? script : `${script}\nCOMMIT;`) as unknown as PgResult<DataRow>[];
         let rows: DataRow[] = [];
@@ -333,9 +314,7 @@ export class PostgresDatabase extends Database {
     async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
         let alterTableChanges: AlterTableChanges;
         let updatedMetaData: MetadataHeader
-        // Staging temp tables are throwaway CREATE TABLE AS SELECT intermediaries (columns only, no
-        // keys). Reconciling a PK would emit DROP/ADD PRIMARY KEY against a keyless table, which
-        // errors — so skip PK reconciliation for them (keyed off the staging-name prefix).
+        // Staging tables are cloned without keys, so DROP/ADD PRIMARY KEY against one would fail.
         const stagingPrefix = this.getConfig().stagingPrefix ?? "temp_staging__";
         const isStagingTable = table.startsWith(stagingPrefix);
         const alterPrimaryKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
@@ -345,8 +324,8 @@ export class PostgresDatabase extends Database {
                         throw new Error("Missing new headers for ALTER TABLE query");
                     }
                     ({ changes: alterTableChanges, updatedMetaData }  = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger));
-                    // Only cache the widened `primary` flag when the ALTER below actually runs — see
-                    // the mysql.ts/sqlserver.ts twin of this comment.
+                    // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
+                    // target a constraint the live table doesn't have.
                     if (alterPrimaryKey) applyPendingPrimaryKeyFlags(updatedMetaData, alterTableChanges.primaryKeyChanges);
                     this.updateTableMetadata(table, updatedMetaData, "metaData")
                 } else {
@@ -354,19 +333,15 @@ export class PostgresDatabase extends Database {
                 }
         const queries: QueryInput[] = [];
 
-        // R9: surface schema changes that are computed but blocked by the safe-default flags.
         if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
 
-        // A9: no embedded COMMIT;/BEGIN; around the PK change. Postgres DDL is fully transactional, so
-        // drop-PK + column alters + add-PK all run in the ONE transaction runTransaction provides.
-        // Committing mid-way split it into three, so a failure after the first COMMIT durably left the
-        // table with NO primary key while the caller got success:false.
+        // No COMMIT/BEGIN around the PK change: a failure after a mid-way COMMIT would leave the table with
+        // no primary key (A9).
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey && alterTableChanges.primaryKeyExistedBefore !== false) {
             queries.push(this.getDropPrimaryKeyQuery(table));
         }
 
-        // Only drop the unique when the caller opted in (A10); off (default) keeps it and the load
-        // fails loud / diverts on the collision. warnBlockedSchemaChanges emits the warning.
+        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
             const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
         
@@ -379,8 +354,8 @@ export class PostgresDatabase extends Database {
                 .filter(row => row.columns);
         
             const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => columns.split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name, "pgsql")}`);
+                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
+                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name as string, "pgsql")}`);
         
                 if (indexesToDrop.length > 0) {
                     queries.push({
@@ -392,7 +367,6 @@ export class PostgresDatabase extends Database {
         const alterQueries = PostgresTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);
 
-        // Add new PK (if changed and allowed) — same transaction (A9).
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
             queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
         }

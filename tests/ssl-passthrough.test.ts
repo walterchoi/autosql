@@ -1,8 +1,4 @@
-// Unit coverage for the TLS/`ssl` passthrough into the connection pools (BYOD — SDH-598). The
-// drivers are mocked so we can inspect the pool config without a real TLS host (a live verified-TLS
-// connect needs an external TLS DB and is env-guarded, per 09-byod-connection-tls.md). Verifies the
-// per-driver normalization: mysql2 rejects `ssl: true`, so it must become `{}`; pg takes `true`
-// as-is; and an omitted `ssl` leaves NO `ssl` key (byte-for-byte back-compat).
+// mysql2 rejects `ssl: true`, so it must become `{}`; pg takes `true` as is (SDH-598).
 
 jest.mock("mysql2/promise", () => ({ createPool: jest.fn(() => ({ pool: { config: {} } })) }));
 jest.mock("pg", () => ({ Pool: jest.fn(() => ({ options: {} })) }));
@@ -71,7 +67,6 @@ describe("ssl passthrough", () => {
         });
     });
 
-    // §5 — `ssl: false` is treated the same as omitting it (plaintext), NOT passed to the driver.
     describe("§5 ssl:false == omit (no ssl key)", () => {
         test("mysql: ssl:false → no ssl key", async () => {
             expect("ssl" in (await poolCfgMysql(false))).toBe(false);
@@ -81,8 +76,6 @@ describe("ssl passthrough", () => {
         });
     });
 
-    // §6/§7 — the "verification disabled" warning fires exactly when rejectUnauthorized:false, on BOTH
-    // drivers, and is silent otherwise.
     const warnFor = async (dialect: "mysql" | "pgsql", ssl: any) => {
         const warn = jest.fn();
         const db: any = Database.create({ sqlDialect: dialect, ...base, ...(ssl !== undefined ? { ssl } : {}), logger: { warn } });
@@ -101,7 +94,6 @@ describe("ssl passthrough", () => {
         }
     });
 
-    // §9 — ssl + an SSH tunnel are mutually exclusive ("pick one path"); warn when both are set.
     test("§9 warns when both ssl and sshStream are set", async () => {
         const warn = jest.fn();
         const db: any = Database.create({ sqlDialect: "mysql", ...base, ssl: true, sshStream: {} as any, logger: { warn } });
@@ -110,8 +102,7 @@ describe("ssl passthrough", () => {
     });
 });
 
-// §8 — SQL Server maps `ssl` onto tedious's options (this is NOT a driver-object passthrough). The
-// mapping is a pure function of config.ssl, so no live server or mock is needed.
+// SQL Server maps `ssl` onto tedious's own options instead of passing the object through.
 describe("§8 SQL Server ssl → tedious options mapping", () => {
     const opts = (ssl?: any) => (Database.create({ sqlDialect: "sqlserver", host: "h", user: "u", password: "p", database: "d", ...(ssl !== undefined ? { ssl } : {}) }) as any).sqlServerTlsOptions();
 
@@ -138,9 +129,6 @@ describe("§8 SQL Server ssl → tedious options mapping", () => {
         });
     });
 
-    // Written ahead of collapsing this warning (and mysql's/pgsql's copy of it) onto the base
-    // Database class — sqlServerTlsOptions's own warn call wasn't previously under test, only its
-    // returned options mapping (the tests above). Mirrors §6/§7's mysql/pgsql assertions.
     test("{rejectUnauthorized:false} also warns that verification is disabled", () => {
         const warn = jest.fn();
         const db: any = Database.create({ sqlDialect: "sqlserver", host: "h", user: "u", password: "p", database: "d", ssl: { rejectUnauthorized: false }, logger: { warn } });

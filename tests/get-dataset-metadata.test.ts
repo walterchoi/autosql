@@ -54,7 +54,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("Handles allowNull correctly", async () => {
             const jsonData = [
                 { id: 1, name: "John", email: "john@example.com" },
-                { id: 2, name: null, email: "jane@example.com" } // Name is NULL
+                { id: 2, name: null, email: "jane@example.com" }
             ];
 
             const expectedMetadata: MetadataHeader = {
@@ -71,8 +71,8 @@ Object.values(DB_CONFIG).forEach((config) => {
                 },
                 name: {
                     type: "varchar",
-                    length: 4, // "John"
-                    allowNull: true, // ✅ Because one row has NULL
+                    length: 4,
+                    allowNull: true,
                     unique: true,
                     index: true,
                     pseudounique: false,
@@ -84,7 +84,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                     type: "varchar",
                     length: 16,
                     allowNull: false,
-                    unique: true, // ✅ All emails are unique
+                    unique: true,
                     index: true,
                     pseudounique: false,
                     primary: false,
@@ -111,7 +111,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                     type: "smallint",
                     length: 4,
                     allowNull: false,
-                    unique: true, // ✅ Unique values
+                    unique: true,
                     index: true,
                     pseudounique: false,
                     primary: true,

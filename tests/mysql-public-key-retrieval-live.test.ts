@@ -4,8 +4,7 @@ import fs from "fs";
 
 const driverVersion = (JSON.parse(fs.readFileSync(require.resolve("mysql2/package.json"), "utf8")) as { version: string }).version;
 
-// A caching_sha2_password login the server has not cached, over each kind of connection. Each case gets a
-// fresh user, because one successful login caches the password and hides the problem.
+// Each case needs a fresh user, because one successful login caches the password on the server and hides the problem.
 describe("MySQL first login of an uncached caching_sha2_password user (live)", () => {
     let admin: Database;
     let serial = 0;
@@ -26,7 +25,7 @@ describe("MySQL first login of an uncached caching_sha2_password user (live)", (
         try { return await db.runQuery({ query: "SELECT 1 AS ok", params: [] }, 1); } finally { await db.closeConnection(); }
     };
 
-    // The refusal arrived in mysql2 3.26.0; CI also runs the lowest supported version, 3.25.0.
+    // mysql2 started refusing in 3.26.0, and CI also runs the lowest supported version, 3.25.0.
     const [major, minor] = driverVersion.split(".").map(Number);
     const refuses = major > 3 || (major === 3 && minor >= 26);
     test(`without TLS, mysql2 ${driverVersion} ${refuses ? "refuses it, with a code that names the cause" : "still allows it"}`, async () => {

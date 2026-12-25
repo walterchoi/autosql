@@ -2,12 +2,8 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
 
-// Adopt must work when no explicit `schema` is configured. The staging table then lands in the
-// dialect's default schema (Postgres `public`), while the information_schema lookup that decides
-// `adopted` falls back to `config.database` — which never matches on Postgres. If that mismatch
-// exists, `adopted` is permanently false: the caller resets its resume point and re-sends pages it
-// already staged, and because CREATE TABLE IF NOT EXISTS no-ops, staging silently accumulates
-// duplicates.
+// With no schema set, Postgres stages in `public` while the `adopted` lookup falls back to `config.database`.
+// If they mismatch, `adopted` is always false, pages are re-sent and staging collects duplicates.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect !== "sqlserver")
@@ -19,7 +15,7 @@ Object.values(DB_CONFIG)
             const SESSION = "conn-noschema";
             const stagingName = buildResumableStagingTableName(TABLE, "autosql_stream__", SESSION);
 
-            const makeDb = () => Database.create({ ...config, useWorkers: false }); // no `schema`
+            const makeDb = () => Database.create({ ...config, useWorkers: false });
             let db: Database;
 
             const cleanup = async () => {

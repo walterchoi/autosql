@@ -52,7 +52,7 @@ Object.values(DB_CONFIG).forEach((config) => {
 
         test("Ensure table definition contains all columns", async () => {
             const queries = db.createTableQuery(TEST_TABLE_NAME, TEST_COLUMNS);
-            const createTableQuery = queries[0]; // First query is always `CREATE TABLE`
+            const createTableQuery = queries[0];
             const queryStr = typeof createTableQuery === "string" 
                 ? createTableQuery 
                 : "query" in createTableQuery 

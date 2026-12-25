@@ -2,8 +2,7 @@ import { Database } from "../src/db/database";
 import type { DataRow } from "../src/config/types";
 import { SQLSERVER_TEST_CONFIG } from "./utils/allDialects";
 
-// SQL Server binds string parameters at one fixed width so its plans are reused, via sp_executesql, which
-// allows 2,100 parameters and 4,000 characters per nvarchar(n). Loads beyond either limit must still work.
+// sp_executesql allows at most 2,100 parameters and 4,000 characters per nvarchar(n); larger loads must still work.
 describe("SQL Server parameter limits (live)", () => {
     const TABLE = "ss_parameter_limits";
     let db: Database;
@@ -38,7 +37,7 @@ describe("SQL Server parameter limits (live)", () => {
         const read = await roundTrip(rows);
         expect(read).toHaveLength(100);
         expect(read[99]).toMatchObject(rows[99]);
-    }, 120_000); // the over-limit MERGE inlines every value and takes ~9 s alone, several times that on a busy machine
+    }, 120_000); // the over-limit MERGE inlines every value: about 9 s alone, several times that on a busy machine
 
     test("a wide staged batch still loads when array binding is refused", async () => {
         const refused = jest.spyOn(db, "getArrayInsertBuilder").mockResolvedValue(null);

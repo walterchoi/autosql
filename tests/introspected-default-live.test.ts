@@ -1,13 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// A3 live proof: when loading into a PRE-EXISTING table whose column carries a DDL DEFAULT, a row
-// with a NULL/omitted value for that column must NOT store the introspected default EXPRESSION as a
-// literal value. The bug: introspection put the catalog `column_default` (e.g. Postgres
-// `'active'::character varying`, or `CURRENT_TIMESTAMP`) into `default`, which getInsertValues then
-// bound as the row's value — storing the expression string verbatim. Fix: introspected defaults go
-// to `ddlDefault`, which the insert path never binds; a missing value becomes NULL (or the DB's own
-// default), never the expression.
+// The catalog reports a default as an expression such as `'active'::character varying`.
+// Binding that as a value would store the expression text, so it stays in `ddlDefault` (A3).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -40,7 +35,6 @@ Object.values(DB_CONFIG).forEach((config) => {
 
         beforeEach(async () => {
             await dropAll();
-            // Pre-existing table (as a BYOD customer table would be) with a real DDL default.
             await admin.runQuery({
                 query: `CREATE TABLE ${ref} (${qi("id")} INT PRIMARY KEY, ${qi("status")} VARCHAR(20) DEFAULT 'active')`,
                 params: [],
@@ -51,13 +45,11 @@ Object.values(DB_CONFIG).forEach((config) => {
             const db = Database.create(baseConfig);
             await db.establishConnection();
             try {
-                // Row omits `status`; a second row provides it (normal values must still round-trip).
                 const r = await db.autoSQL(TABLE, [{ id: 1 }, { id: 2, status: "shipped" }]);
                 expect(r.success).toBe(true);
 
                 const s1 = await statusOf(1);
-                // Acceptable: NULL (explicit) or 'active' (DB applied its own default). The bug stored
-                // the literal expression, e.g. "'active'::character varying" — assert that never happens.
+                // NULL or the database's own 'active' are both fine, but never the expression text.
                 expect([null, "active"]).toContain(s1);
                 if (typeof s1 === "string") {
                     expect(s1).not.toContain("::");

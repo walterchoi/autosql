@@ -25,7 +25,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             });
 
             test("Create schema that already exists", async () => {
-                await db.createSchema("test_schema"); // First creation
+                await db.createSchema("test_schema");
                 const result = await db.createSchema("test_schema");
                 expect(result["test_schema"]).toBe(true);
             });

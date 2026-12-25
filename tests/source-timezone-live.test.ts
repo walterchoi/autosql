@@ -1,12 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof that the `sourceTimeZone` override flows end-to-end through autoSQL into stored data:
-// a zoneless datetime declared to be in a source zone is stored as the corresponding UTC instant.
-// Values are read back as TEXT (dialect cast) to bypass driver JS-Date conversion, which — under the
-// suite's non-UTC process zone — would otherwise muddy the comparison.
+// Read back as text because drivers convert to a JS Date in the suite's non-UTC process zone.
 
-// Per-dialect: how to create a naive-datetime column, and how to read it back as a stable string.
 const DIALECT: Record<string, { colType: string; asText: (col: string) => string }> = {
     pgsql: { colType: "TIMESTAMP", asText: (c) => `to_char(${c}, 'YYYY-MM-DD HH24:MI:SS')` },
     mysql: { colType: "DATETIME", asText: (c) => `DATE_FORMAT(${c}, '%Y-%m-%d %H:%i:%s')` },
@@ -46,8 +42,8 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     const r = await db.autoSQL(TABLE, [
-                        { id: 1, ts: "2024-01-15 12:00:00" }, // EST −5  → 17:00 UTC
-                        { id: 2, ts: "2024-07-15 12:00:00" }, // EDT −4  → 16:00 UTC (DST)
+                        { id: 1, ts: "2024-01-15 12:00:00" }, // EST, 17:00 UTC
+                        { id: 2, ts: "2024-07-15 12:00:00" }, // EDT (DST), 16:00 UTC
                     ]);
                     expect(r.success).toBe(true);
                     expect(await tsText(1)).toBe("2024-01-15 17:00:00");

@@ -14,21 +14,21 @@ describe("predictIndexes function", () => {
         const data : Record<string, any>[] = [
             { order_id: 1, product_id: 101, created_at: "2024-03-01 12:00:00" },
             { order_id: 2, product_id: 102, created_at: "2024-03-02 12:00:00" },
-            { order_id: 2, product_id: 104, created_at: "2024-03-09 12:00:00" }, // Duplicate product_id
+            { order_id: 2, product_id: 104, created_at: "2024-03-09 12:00:00" },
             { order_id: 3, product_id: 103, created_at: "2024-03-03 12:00:00" },
-            { order_id: 3, product_id: 105, created_at: "2024-03-10 12:00:00" }, // Duplicate order_id
+            { order_id: 3, product_id: 105, created_at: "2024-03-10 12:00:00" },
             { order_id: 4, product_id: 104, created_at: "2024-03-04 12:00:00" },
             { order_id: 5, product_id: 105, created_at: "2024-03-05 12:00:00" },
-            { order_id: 6, product_id: 101, created_at: "2024-03-06 12:00:00" }, // Duplicate product_id
-            { order_id: 6, product_id: 102, created_at: "2024-03-07 12:00:00" }, // Duplicate product_id
-            { order_id: 6, product_id: 103, created_at: "2024-03-08 12:00:00" }, // Duplicate product_id                
+            { order_id: 6, product_id: 101, created_at: "2024-03-06 12:00:00" },
+            { order_id: 6, product_id: 102, created_at: "2024-03-07 12:00:00" },
+            { order_id: 6, product_id: 103, created_at: "2024-03-08 12:00:00" },
         ]
     
         const result = predictIndexes(metaData, undefined, undefined, data);
     
-        expect(result.order_id.primary).toBe(true); // ✅ Composite PK needed
-        expect(result.product_id.primary).toBe(true); // ✅ Composite PK needed
-        expect(result.created_at.primary).toBeUndefined(); // ✅ Should not be primary
+        expect(result.order_id.primary).toBe(true);
+        expect(result.product_id.primary).toBe(true);
+        expect(result.created_at.primary).toBeUndefined();
     });    
 
     test("handles pseudo-unique columns with no combination that allows a unique key", () => {
@@ -50,9 +50,9 @@ describe("predictIndexes function", () => {
             { page_id: 1010, user_id: 6, page_view: 9 }
         ]
         const result = predictIndexes(metaData, undefined, undefined, data);
-        expect(result.page_id.primary).toBeUndefined(); // ✅ No primary key set
-        expect(result.user_id.primary).toBeUndefined(); // ✅ No primary key set
-        expect(result.page_view.primary).toBeUndefined(); // ✅ No primary key set
+        expect(result.page_id.primary).toBeUndefined();
+        expect(result.user_id.primary).toBeUndefined();
+        expect(result.page_view.primary).toBeUndefined();
     });
     
     test("uses a date column to create a unique composite key", () => {
@@ -63,22 +63,22 @@ describe("predictIndexes function", () => {
         }
         const data: Record<string, any>[] = [
             { event_id: 2001, user_id: 1, event_date: "2024-03-01" },
-            { event_id: 2001, user_id: 1, event_date: "2024-03-02" }, // Duplicate event_id
+            { event_id: 2001, user_id: 1, event_date: "2024-03-02" },
             { event_id: 2002, user_id: 1, event_date: "2024-03-02" },
-            { event_id: 2002, user_id: 3, event_date: "2024-03-03" }, // Duplicate event_id
+            { event_id: 2002, user_id: 3, event_date: "2024-03-03" },
             { event_id: 2003, user_id: 4, event_date: "2024-03-03" },
-            { event_id: 2003, user_id: 5, event_date: "2024-03-04" }, // Duplicate event_id
+            { event_id: 2003, user_id: 5, event_date: "2024-03-04" },
             { event_id: 2004, user_id: 6, event_date: "2024-03-04" },
-            { event_id: 2005, user_id: 6, event_date: "2024-03-05" }, // User_id also duplicated here
+            { event_id: 2005, user_id: 6, event_date: "2024-03-05" },
             { event_id: 2005, user_id: 7, event_date: "2024-03-05" },
             { event_id: 2006, user_id: 8, event_date: "2024-03-07" }
         ]
     
         const result = predictIndexes(metaData, undefined, undefined, data);
     
-        expect(result.event_id.primary).toBe(true); // ✅ Composite PK formed
-        expect(result.user_id.primary).toBe(true); // ✅ Composite PK formed
-        expect(result.event_date.primary).toBe(true); // ✅ Date column assists but isn’t primary
+        expect(result.event_id.primary).toBe(true);
+        expect(result.user_id.primary).toBe(true);
+        expect(result.event_date.primary).toBe(true);
     });
     
     test("handles multiple date columns and selects the correct one for uniqueness", () => {
@@ -87,7 +87,7 @@ describe("predictIndexes function", () => {
             user_id: { type: "int", pseudounique: true, allowNull: false, length: 4 },
             purchase_date: { type: "datetime", allowNull: false, length: 10 },
             refund_date: { type: "datetime", allowNull: true, length: 10 },
-            shipment_date: { type: "datetime", allowNull: false, length: 10 } // ✅ New date column
+            shipment_date: { type: "datetime", allowNull: false, length: 10 }
         }
     
         const data: Record<string, any>[] = [
@@ -104,11 +104,11 @@ describe("predictIndexes function", () => {
         ];
     
         const result = predictIndexes(metaData, undefined, undefined, data);
-        expect(result.transaction_id.primary).toBe(true); // ✅ Composite PK
-        expect(result.user_id.primary).toBe(true); // ✅ Composite PK
-        expect(result.purchase_date.primary).toBeUndefined(); // ✅ Required to form a unique composite key
-        expect(result.refund_date.primary).toBeUndefined(); // ✅ Should not be primary
-        expect(result.shipment_date.primary).toBe(true); // ✅ Should not be primary
+        expect(result.transaction_id.primary).toBe(true);
+        expect(result.user_id.primary).toBe(true);
+        expect(result.purchase_date.primary).toBeUndefined();
+        expect(result.refund_date.primary).toBeUndefined();
+        expect(result.shipment_date.primary).toBe(true);
     });
 
     test("handles complex data with a multi-column", () => {
@@ -117,7 +117,7 @@ describe("predictIndexes function", () => {
             user_id: { type: "int", pseudounique: true, allowNull: false, length: 4 },
             purchase_date: { type: "datetime", allowNull: false, length: 10 },
             refund_date: { type: "datetime", allowNull: true, length: 10 },
-            shipment_date: { type: "datetime", allowNull: false, length: 10 } // ✅ New date column
+            shipment_date: { type: "datetime", allowNull: false, length: 10 }
         }
     
         const data: Record<string, any>[] = [
@@ -134,11 +134,11 @@ describe("predictIndexes function", () => {
         ];
     
         const result = predictIndexes(metaData, undefined, undefined, data);
-        expect(result.transaction_id.primary).toBe(true); // ✅ Composite PK
-        expect(result.user_id.primary).toBe(true); // ✅ Composite PK
-        expect(result.purchase_date.primary).toBeUndefined(); // ✅ Required to form a unique composite key
-        expect(result.refund_date.primary).toBeUndefined(); // ✅ Should not be primary
-        expect(result.shipment_date.primary).toBe(true); // ✅ Should not be primary
+        expect(result.transaction_id.primary).toBe(true);
+        expect(result.user_id.primary).toBe(true);
+        expect(result.purchase_date.primary).toBeUndefined();
+        expect(result.refund_date.primary).toBeUndefined();
+        expect(result.shipment_date.primary).toBe(true);
     });
 
     Object.values(DB_CONFIG).forEach((config) => {
@@ -191,11 +191,11 @@ describe("predictIndexes function", () => {
 
             const metaData = await getMetaData(config, data);
             const result = predictIndexes(metaData, undefined, undefined, data);
-            expect(result.date.primary).toBe(true);      // ✅ part of composite PK
-            expect(result.channel.primary).toBe(true);   // ✅ part of composite PK
-            expect(result.campaign.primary).toBe(true);  // ✅ part of composite PK
-            expect(result.sessions.primary).toBeFalsy(); // ✅ not part of PK
-            expect(result.users.primary).toBeFalsy();    // ✅ not part of PK
+            expect(result.date.primary).toBe(true);
+            expect(result.channel.primary).toBe(true);
+            expect(result.campaign.primary).toBe(true);
+            expect(result.sessions.primary).toBeFalsy();
+            expect(result.users.primary).toBeFalsy();
         });
     });
 });

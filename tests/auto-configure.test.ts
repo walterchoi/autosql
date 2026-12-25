@@ -10,7 +10,7 @@ const INITIAL_METADATA: MetadataHeader = {
 
 const UPDATED_METADATA: MetadataHeader = {
     ...INITIAL_METADATA,
-    email: { type: "varchar", length: 255, allowNull: true } // New column added
+    email: { type: "varchar", length: 255, allowNull: true }
 };
 
 const ALTER_TABLE_CHANGES: AlterTableChanges = {
@@ -44,7 +44,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME)
             await db.runQuery(dropQuery)
         
-            // ✅ Provide sample rows for structure inference
             const sampleData = [
                 { id: 1, name: "Alice" },
                 { id: 2, name: "Bob" }
@@ -57,7 +56,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(result.success).toBe(true);
             console.log(`Test Result [${config.sqlDialect}]: Creates table when it does not exist:`, result);
         
-            // ✅ Verify that the table was actually created
             const checkTableExistsQuery = db.getTableExistsQuery(
                 db.getConfig().schema || db.getConfig().database || "",
                 TEST_TABLE_NAME
@@ -71,7 +69,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME)
             await db.runQuery(dropQuery)
         
-            // ✅ Provide sample data to ensure valid execution
             const sampleData = [{ id: 1, name: "Alice" }];
         
             const result = await db.autoConfigureTable(TEST_TABLE_NAME, sampleData, null, INITIAL_METADATA);
@@ -81,7 +78,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(result.success).toBe(true);
             console.log(`Test Result [${config.sqlDialect}]: Creates table with provided metadata:`, result);
         
-            // ✅ Check if table was actually created
             const checkTableExistsQuery = db.getTableExistsQuery(
                 db.getConfig().schema || db.getConfig().database || "",
                 TEST_TABLE_NAME
@@ -94,7 +90,6 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("Returns success when table exists and no changes are needed", async () => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME)
             await db.runQuery(dropQuery)
-            // ✅ Ensure the table exists first
             await db.runQuery(`CREATE TABLE IF NOT EXISTS ${TEST_TABLE_NAME} (id INT PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL);`);
         
             const result = await db.autoConfigureTable(TEST_TABLE_NAME, [], INITIAL_METADATA, INITIAL_METADATA);
@@ -102,17 +97,15 @@ Object.values(DB_CONFIG).forEach((config) => {
                 throw new Error("Expected QueryResult but received QueryInput[] (runQuery: false?)");
             }
             expect(result.success).toBe(true);
-            expect(result.results).toEqual([]); // ✅ No changes should be applied
+            expect(result.results).toEqual([]);
             console.log(`Test Result [${config.sqlDialect}]: Table exists, no changes needed:`, result);
         });
         
         test("Alters table when metadata changes are detected", async () => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME)
             await db.runQuery(dropQuery)
-            // ✅ Ensure table exists with initial metadata
             await db.runQuery(`CREATE TABLE IF NOT EXISTS ${db.getConfig().schema || db.getConfig().database}.${TEST_TABLE_NAME} (id INT PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL);`);
         
-            // ✅ Provide sample data (though not required for alteration)
             const sampleData = [{ id: 1, name: "Alice", email: "alice@example.com" }];
         
             const result = await db.autoConfigureTable(TEST_TABLE_NAME, sampleData, INITIAL_METADATA);
@@ -126,10 +119,8 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("Alters table when precomputed table changes are provided", async () => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME)
             await db.runQuery(dropQuery)
-            // ✅ Ensure table exists
             await db.runQuery(`CREATE TABLE IF NOT EXISTS ${db.getConfig().schema || db.getConfig().database}.${TEST_TABLE_NAME} (id INT PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL);`);
 
-            // ✅ Provide sample data (though not required for precomputed changes)
             const sampleData = [{ id: 1, name: "Alice", email: "alice@example.com" }];
 
             const result = await db.autoConfigureTable(TEST_TABLE_NAME, sampleData, ALTER_TABLE_CHANGES, UPDATED_METADATA);

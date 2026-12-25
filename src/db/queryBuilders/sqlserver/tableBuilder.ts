@@ -9,15 +9,10 @@ const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
 const lit = (value: string | number | boolean) => escapeLiteral(value, "sqlserver");
 
-// SQL Server's default schema when the caller doesn't supply one. The `IF NOT EXISTS`
-// guards compare against sys.schemas.name, so an empty schema would match nothing.
+// The `IF NOT EXISTS` guards compare against sys.schemas.name, so an empty schema would match nothing.
 const DEFAULT_SCHEMA = "dbo";
 
-/**
- * Render the SQL Server column type token (no NOT NULL/DEFAULT/IDENTITY). Lengths are appended
- * after asserting the bare token so `assertSafeTypeToken` never sees parentheses.
- * Unbounded text (text/mediumtext/longtext/json) and varchar>4000 → NVARCHAR(MAX).
- */
+/** Lengths are appended after the bare type is asserted, because assertSafeTypeToken rejects parentheses. */
 function renderColumnType(column: ColumnDefinition, cfg: DialectConfig): string {
     const localType = (column.type || "").toLowerCase();
     let serverType = localType;
@@ -25,9 +20,8 @@ function renderColumnType(column: ColumnDefinition, cfg: DialectConfig): string 
         serverType = cfg.translate.localToServer[localType];
     }
 
-    // Unbounded text → NVARCHAR(MAX); "(max)" can't pass assertSafeTypeToken so it's appended after.
     const isUnboundedText = ["text", "mediumtext", "longtext", "json"].includes(localType);
-    // varchar wider than SQL Server's 4000 NVARCHAR limit also spills to NVARCHAR(MAX).
+    // NVARCHAR(n) stops at 4000.
     const isOverlongVarchar =
         (localType === "varchar" || serverType === "nvarchar") &&
         typeof column.length === "number" &&
@@ -48,7 +42,7 @@ function renderColumnType(column: ColumnDefinition, cfg: DialectConfig): string 
     return rendered;
 }
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const SqlServerTableQueryBuilder = {
     getCreateTableQuery(table: string, headers: MetadataHeader, databaseConfig?: DatabaseConfig): QueryInput[] {
@@ -68,7 +62,6 @@ export const SqlServerTableQueryBuilder = {
 
             let columnDef = `${q(columnName)} ${renderColumnType(column, DIALECT_CONFIG)}`;
 
-            // Auto-increment uses IDENTITY(1,1) (SQL Server has no SERIAL family).
             if (column.autoIncrement) {
                 columnDef += ` IDENTITY(1,1)`;
             }
@@ -87,7 +80,7 @@ export const SqlServerTableQueryBuilder = {
 
         if (primaryKeys.length) {
             columnDefs += `PRIMARY KEY (${primaryKeys.map(q).join(", ")}),\n`;
-            remainingIndexSlots--; // count primary key toward the limit
+            remainingIndexSlots--; // the primary key counts toward the limit
         }
         const includedUniqueKeys = uniqueKeys.slice(0, remainingIndexSlots);
         if (includedUniqueKeys.length) {
@@ -101,9 +94,9 @@ export const SqlServerTableQueryBuilder = {
                 .join(', ')},\n`;
         }
 
-        columnDefs = columnDefs.slice(0, -2); // strip trailing ",\n"
+        columnDefs = columnDefs.slice(0, -2);
 
-        // SQL Server has no `CREATE TABLE IF NOT EXISTS`; guard with sys.tables/sys.schemas.
+        // SQL Server has no `CREATE TABLE IF NOT EXISTS`.
         const createTable =
             `IF NOT EXISTS (SELECT 1 FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id ` +
             `WHERE t.name = ${lit(table)} AND s.name = ${lit(schema)})\n` +
@@ -112,7 +105,6 @@ export const SqlServerTableQueryBuilder = {
             `END;`;
         sqlQueries.push({ query: createTable, params: [] });
 
-        // One QueryInput per index, same as the pg builder.
         sqlQueries.push(...buildCreateIndexQueries("sqlserver", table, indexes, remainingIndexSlots, schemaPrefix));
 
         return sqlQueries;
@@ -123,8 +115,7 @@ export const SqlServerTableQueryBuilder = {
         const schemaPrefix = schema ? `${q(schema)}.` : "";
         const qualified = `${schemaPrefix}${q(table)}`;
 
-        // RENAME COLUMN via sp_rename: NEW name unqualified/unbracketed, OLD name fully qualified.
-        // One QueryInput per rename (sp_rename can't be batched).
+        // sp_rename takes the old name qualified and quoted but the new name bare, or the brackets become part of it.
         changes.renameColumns.forEach(({ oldName, newName }) => {
             const oldQualified = schema
                 ? `${q(schema)}.${q(table)}.${q(oldName)}`
@@ -135,7 +126,6 @@ export const SqlServerTableQueryBuilder = {
             });
         });
 
-        // ADD COLUMN: SQL Server uses `ADD` (not `ADD COLUMN`); multiple adds comma-separated.
         const addClauses: string[] = [];
         for (const [columnName, column] of Object.entries(changes.addColumns)) {
             if (!column.type) { throw new Error(`Attempted to add a new column '${columnName}' without a type`); }
@@ -145,8 +135,7 @@ export const SqlServerTableQueryBuilder = {
             if (column.default !== undefined) {
                 columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
             } else if (!column.allowNull && column.calculated) {
-                // NOT NULL calculated timestamp on a possibly-populated table needs a DEFAULT or ADD
-                // fails on pre-existing rows. Backfill with CURRENT_TIMESTAMP (calculated cols are timestamps).
+                // Without a DEFAULT, adding a NOT NULL column fails on existing rows; their true creation time is unknown.
                 columnDef += ` DEFAULT CURRENT_TIMESTAMP`;
             }
             addClauses.push(columnDef);
@@ -155,8 +144,7 @@ export const SqlServerTableQueryBuilder = {
             queries.push({ query: `ALTER TABLE ${qualified} ADD ${addClauses.join(", ")};`, params: [] });
         }
 
-        // MODIFY (type/nullability): SQL Server can't batch ALTER COLUMN, so one statement per column.
-        // ALTER COLUMN has no SET DEFAULT — a default change is deferred/skipped (see note below).
+        // SQL Server can't combine ALTER COLUMNs, so each column gets its own statement.
         const handledNullable = new Set<string>();
         for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
             handledNullable.add(columnName);
@@ -166,23 +154,18 @@ export const SqlServerTableQueryBuilder = {
             if (column.type) {
                 serverType = renderColumnType(column, DIALECT_CONFIG);
             } else {
-                // No type change requested, but ALTER COLUMN still requires a type. Fall back to
-                // previousType; without it there's nothing valid to emit (even for nullability) — skip.
+                // ALTER COLUMN always requires a type, even for a nullability-only change.
                 if (!column.previousType) {
                     continue;
                 }
                 serverType = renderColumnType({ ...column, type: column.previousType }, DIALECT_CONFIG);
             }
 
-            // Default-constraint handling (drop + re-add) is deferred — a default change in a
-            // modify is intentionally NOT emitted to avoid an invalid `ALTER COLUMN ... SET DEFAULT`.
+            // Default changes are deliberately not emitted: `ALTER COLUMN ... SET DEFAULT` is invalid in SQL Server.
             const nullability = wantsNull ? "NULL" : "NOT NULL";
 
-            // SQL Server rejects an ALTER COLUMN TYPE change while an index/unique constraint
-            // depends on the column (err 5074); nullability/length changes are fine. So a real
-            // type change drops the column's single-column indexes, alters, and recreates them in
-            // one transactional batch. Composite indexes are left alone and still fail (documented
-            // edge, spec-4 §3.6).
+            // A type change fails while an index depends on the column (error 5074), so single-column indexes are dropped
+            // and recreated in one batch. Composite indexes are left alone and still fail (spec-4 §3.6).
             const isTypeChange = !!(column.type && column.previousType && column.type !== column.previousType);
             if (isTypeChange) {
                 const qcol = q(columnName);
@@ -214,15 +197,13 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
             }
         }
 
-        // Not already handled by modifyColumns above — skipped if the type is unknown (can't
-        // emit a valid ALTER COLUMN).
         changes.nullableColumns.forEach(columnName => {
             if (handledNullable.has(columnName)) return;
             const meta = changes.modifyColumns[columnName];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- columnName comes from nullableColumns, a different list than modifyColumns' keys; meta genuinely may not be present.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- nullableColumns can name a column not in modifyColumns
             const typeSource = meta?.type || meta?.previousType;
-            if (!typeSource) return; // No known type → can't emit a valid ALTER COLUMN
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same reasoning as above: meta can genuinely be undefined here.
+            if (!typeSource) return; // ALTER COLUMN requires a type
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- meta can be undefined, as above
             const serverType = renderColumnType({ ...(meta || { type: typeSource }), type: typeSource }, DIALECT_CONFIG);
             queries.push({
                 query: `ALTER TABLE ${qualified} ALTER COLUMN ${q(columnName)} ${serverType} NULL;`,
@@ -230,7 +211,6 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
             });
         });
 
-        // DROP COLUMN — gated on databaseConfig.deleteColumns like pg; columns comma-separated.
         if (databaseConfig?.deleteColumns && changes.dropColumns.length > 0) {
             const dropCols = changes.dropColumns.map(c => q(c)).join(", ");
             queries.push({ query: `ALTER TABLE ${qualified} DROP COLUMN ${dropCols};`, params: [] });
@@ -252,7 +232,6 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
         const tempTableName = getTempTableName(table, stagingPrefix);
         const schemaPrefix = schema ? `${q(schema)}.` : "";
         const stagingQualified = `${schemaPrefix}${q(tempTableName)}`;
-        // Clone source structure empty (`SELECT * INTO ... WHERE 1=0`); guard so it's created once.
         return {
             query: `IF OBJECT_ID(${lit(stagingQualified)}, 'U') IS NULL ` +
                 `SELECT * INTO ${stagingQualified} FROM ${schemaPrefix}${q(table)} WHERE 1=0;`,
@@ -268,8 +247,7 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
     },
 
     getTableMetaDataQuery(schema: string, table: string): QueryInput {
-        // COLUMN_KEY derived from sys.* per column. LENGTH mirrors pg CONCAT/precision rules;
-        // nvarchar(max) reports CHARACTER_MAXIMUM_LENGTH -1, mapped to NULL.
+        // nvarchar(max) reports a CHARACTER_MAXIMUM_LENGTH of -1, mapped to NULL.
         return {
             query: `SELECT
                     c.COLUMN_NAME,
@@ -313,9 +291,7 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
     },
 
     getSplitTablesQuery(table: string, schema?: string): QueryInput {
-        // Match `<table>__part_<digits>` partition tables. No SIMILAR TO in SQL Server, so the
-        // "all digits" test is emulated: LIKE '...__part_%' requires the prefix, NOT LIKE
-        // '...__part_%[^0-9]%' rejects any non-digit after it. @p1 is the (autosql-generated) base name.
+        // SQL Server has no SIMILAR TO, so NOT LIKE '%[^0-9]%' is what enforces an all-digit suffix.
         return {
             query: `SELECT
                     c.COLUMN_NAME,

@@ -1,12 +1,11 @@
-// Shared by load.js and floor.js. Always 127.0.0.1: through Docker Desktop on Windows, `localhost`
-// can resolve to an IPv6 relay that stalls ~40ms on 20-70KB writes, which would swamp every result.
+// 127.0.0.1, not `localhost`: Docker Desktop on Windows can route that over an IPv6 relay that stalls ~40ms per write.
 const CONFIGS = {
     pgsql: { sqlDialect: "pgsql", host: "127.0.0.1", user: "test_user", password: "test_password", database: "postgres", schema: "test_schema", port: 5432 },
     mysql: { sqlDialect: "mysql", host: "127.0.0.1", user: "root", password: "root", database: "mysql", schema: "test_schema", port: 3306, allowPublicKeyRetrieval: true },
     sqlserver: { sqlDialect: "sqlserver", host: "127.0.0.1", user: "sa", password: "Str0ng!Passw0rd", database: "master", schema: "test_schema", port: 1433 },
 };
 
-/** Deterministic order feed. `shape: "unique"` adds a second unique column besides the key; "plain" does not. */
+/** `shape: "unique"` adds a second unique column besides the key; "plain" does not. */
 function makeOrders(n, shape = "unique") {
     const regions = ["north", "south", "east", "west"];
     return Array.from({ length: n }, (_, i) => {

@@ -1,13 +1,6 @@
-/**
- * Deterministic fake-data generator for larger-scale integration tests.
- *
- * Everything is seeded so datasets are byte-for-byte reproducible across runs (a failing
- * seed reproduces exactly). The multilingual corpus is the extension point: adding a new
- * language / script is a single line in `LANGUAGE_SAMPLES`, and every generated dataset picks
- * it up automatically.
- */
+/** Everything is seeded so a failing dataset can be reproduced exactly. */
 
-/** Mulberry32 — a tiny, fast, seeded PRNG. Deterministic given the same seed. */
+/** Mulberry32: small, fast and deterministic for a given seed. */
 export function makeRng(seed: number): () => number {
     let a = seed >>> 0;
     return function () {
@@ -19,11 +12,8 @@ export function makeRng(seed: number): () => number {
     };
 }
 
-/**
- * Multilingual text corpus. ADD A LANGUAGE HERE — one entry — and it flows into every dataset.
- * Includes multiple scripts, RTL (Arabic/Hebrew), combining marks, and multi-codepoint emoji
- * (4-byte + ZWJ sequence + regional-indicator flag) to stress charset/encoding end to end.
- */
+/** Mixes scripts, right-to-left text, combining marks and multi-codepoint emoji to stress encoding.
+ * A language added here flows into every dataset. */
 export const LANGUAGE_SAMPLES: { lang: string; text: string }[] = [
     { lang: "english", text: "The quick brown fox jumps" },
     { lang: "spanish", text: "El veloz murciélago añejo comía" },
@@ -55,12 +45,7 @@ export interface FakeRow {
     note: string;
 }
 
-/**
- * Generate `n` rows with a mix of inferred types (int, decimal, boolean, date, varchar) and a
- * multilingual `note`. `id` is a unique integer key (starting at 1000, outside the 0/1 boolean
- * range so it infers as int), and `note` embeds the row index so id→note is an exact mapping
- * for round-trip integrity checks.
- */
+/** `note` embeds the row index, so each id maps to exactly one note for round-trip checks. */
 export function makeRows(n: number, seed = 12345): FakeRow[] {
     const rng = makeRng(seed);
     const regions = ["north", "south", "east", "west", "central"];
@@ -82,10 +67,7 @@ export function makeRows(n: number, seed = 12345): FakeRow[] {
     return rows;
 }
 
-/**
- * Generate `n` rows drawn from a small categorical space so no single-column or composite
- * natural key is unique — forces the surrogate-key path. `tag` carries multilingual text.
- */
+/** Values come from a small set so no natural key is unique, which forces the surrogate-key path. */
 export function makeKeylessRows(n: number, seed = 999): { region: string; bucket: number; tag: string }[] {
     const rng = makeRng(seed);
     const regions = ["north", "south", "east"];
@@ -94,7 +76,7 @@ export function makeKeylessRows(n: number, seed = 999): { region: string; bucket
         const lang = LANGUAGE_SAMPLES[i % LANGUAGE_SAMPLES.length];
         rows.push({
             region: regions[Math.floor(rng() * regions.length)],
-            bucket: Math.floor(rng() * 5), // 0-4, heavily repeated
+            bucket: Math.floor(rng() * 5),
             tag: lang.text,
         });
     }

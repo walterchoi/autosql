@@ -1,11 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// autoSQLChunked locks the FIRST chunk's inferred types and reuses them. A later chunk can carry a
-// value the locked column can't hold (e.g. ids 1..100 -> tinyint, then id 128 overflows). The chunked
-// path now re-infers each chunk against the locked schema and WIDENS (ALTER + update the lock) when a
-// chunk needs it — so monotonically-growing keys/values no longer overflow, while a no-drift chunk
-// still skips the DDL.
+// The first chunk locks the inferred types, so a later chunk with bigger values must widen the column or it overflows.
 
 const mk = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => ({ id: from + i, name: "n" + ((from + i) % 7) }));
 
@@ -33,7 +29,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         test("a later chunk with a larger id widens the locked type instead of overflowing", async () => {
-            // Chunk 1 (ids 1..100) infers tinyint; chunks 2/3 carry ids the locked tinyint can't hold.
+            // Ids 1..100 infer tinyint, which can't hold the ids in chunks 2 and 3.
             async function* gen() {
                 yield mk(1, 100);
                 yield mk(101, 200);
@@ -43,12 +39,10 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(res.success).toBe(true);
 
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
-            expect(Number(Object.values(c.results![0])[0])).toBe(300); // no rows lost to overflow
+            expect(Number(Object.values(c.results![0])[0])).toBe(300);
 
-            // The id column was widened past tinyint to fit id 128..300.
             expect(["smallint", "int", "integer", "bigint", "int2", "int4"]).toContain(await colType("id"));
 
-            // Values are intact (e.g. the ones that would have overflowed tinyint).
             const r = await db.runQuery({ query: `SELECT ${qi("id")} AS id FROM ${ref} WHERE ${qi("id")} = 300`, params: [] });
             expect(Number((r.results![0] as any).id)).toBe(300);
         });

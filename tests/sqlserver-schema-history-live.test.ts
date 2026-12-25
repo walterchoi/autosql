@@ -2,14 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-2 slice 3 — schemaHistory on SQL Server (live). The bootstrap DDL + record/detect queries were
-// Postgres/MySQL-only (BIGSERIAL/JSONB/TIMESTAMPTZ, LIMIT, RETURNING); this slice retargets them to
-// T-SQL (BIGINT IDENTITY, NVARCHAR(MAX), DATETIME2, TOP, OUTPUT INSERTED.id) and removes the
-// validateConfig guard. Guard-removal rule (spec §7): the sad path must actually FIRE — an out-of-band
-// change is DETECTED as drift, not merely "bootstrap didn't throw".
-//
-// A baseline is recorded only on an actual schema CHANGE (not the initial CREATE — its changeset is
-// empty), so these tests evolve an existing table to force a recorded 'applied' version, then drift it.
+// A baseline is recorded on a schema change, not on the first CREATE, so these tests evolve the table first.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -37,17 +30,15 @@ describe("SQL Server schemaHistory + drift detection (live, spec-2 slice 3)", ()
     test("a schema change records an 'applied' migration with a checksum (bootstrap + record path)", async () => {
         const db = Database.create(baseConfig); await db.establishConnection();
         try {
-            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }])).success).toBe(true); // CREATE: no baseline yet
+            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }])).success).toBe(true); // CREATE records no baseline
             expect((await historyRows()).length).toBe(0);
 
-            // Evolve the schema (ADD a column) → a real changeset → recorded as version 1, 'applied'.
             expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }])).success).toBe(true);
             const rows = await historyRows();
             expect(rows.length).toBe(1);
             expect(rows[0].status).toBe("applied");
-            expect(rows[0].checksum).toBeTruthy(); // baseline checksum stored (NVARCHAR/DATETIME2 path works)
+            expect(rows[0].checksum).toBeTruthy();
 
-            // Re-ingesting the same shape must NOT false-positive drift (strict would throw).
             expect((await db.autoSQL(TABLE, [{ id: 2, name: "beta", score: 7 }])).success).toBe(true);
         } finally { await db.closeConnection(); }
     });
@@ -56,10 +47,9 @@ describe("SQL Server schemaHistory + drift detection (live, spec-2 slice 3)", ()
         const db = Database.create(baseConfig); await db.establishConnection();
         try {
             await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }]);
-            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }])).success).toBe(true); // records baseline
+            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }])).success).toBe(true);
             expect((await historyRows()).length).toBe(1);
 
-            // Modify the table outside autosql, then re-ingest: strict drift must reject it.
             await admin.runQuery({ query: `ALTER TABLE ${ref} ADD ${qi("sneaky")} INT`, params: [] });
             const after = await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }]);
             expect(after.success).toBe(false);

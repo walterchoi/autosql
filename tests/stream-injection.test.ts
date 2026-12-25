@@ -10,9 +10,7 @@ import type { DatabaseConfig, MetadataHeader, QueryInput } from "../src/config/t
 
 const sql = (qi: QueryInput): string => (typeof qi === "string" ? qi : qi.query);
 
-// H1: the streaming builders previously interpolated caller JSON keys / table names with bare
-// backticks/quotes and no quote-doubling — an identifier break-out injection reachable from the
-// public db.openStream() -> write()/end() path.
+// Column names here come from caller JSON keys through db.openStream(), so unescaped they allow injection (H1).
 
 describe("stream builders escape interpolated identifiers (unit / emitted SQL)", () => {
     (["mysql", "pgsql"] as const).forEach((dialect) => {
@@ -32,8 +30,8 @@ describe("stream builders escape interpolated identifiers (unit / emitted SQL)",
             const drop = sql(buildDropStreamStagingTableQuery(evil, config));
 
             for (const q of [create, insert, merge, drop]) {
-                expect(q).toContain(esc);            // fully-escaped (quote doubled)
-                expect(q).not.toContain(rawBreakout); // the raw break-out never appears
+                expect(q).toContain(esc);
+                expect(q).not.toContain(rawBreakout);
             }
         });
     });
@@ -43,7 +41,7 @@ describe("stream round-trip with a column name that requires escaping (live DB)"
     Object.values(DB_CONFIG).forEach((config) => {
         const isMysql = config.sqlDialect === "mysql";
         const TABLE = "stream_escape_test";
-        const weirdCol = isMysql ? "a`b" : 'a"b'; // contains the dialect quote char
+        const weirdCol = isMysql ? "a`b" : 'a"b'; // contains the dialect's quote character
         const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
         const tbl = `${qi(config.schema as string)}.${qi(TABLE)}`;
 
@@ -63,7 +61,7 @@ describe("stream round-trip with a column name that requires escaping (live DB)"
                 const handle = await db.openStream(TABLE);
                 await handle.write([{ id: 1, [weirdCol]: "hello" }]);
                 const res = await handle.end();
-                expect(res.success).toBe(true); // old raw-interpolation code errors here
+                expect(res.success).toBe(true);
 
                 const r = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${tbl}`, params: [] });
                 expect(Number(Object.values(r.results![0])[0])).toBe(1);

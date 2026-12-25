@@ -1,9 +1,7 @@
 import { Database } from "../src/db/database";
 
-// T1 — cross-dialect conformance matrix. Same input, asserted against each dialect's emitted SQL, so a
-// behavioural divergence (an A11/A12-class bug) fails here before a user migrating between destinations
-// hits it. Pure SQL generation — no live database. Where a divergence is intentional, it is asserted AS
-// the documented behaviour (see the no-PK case).
+// The same input is checked on every dialect so a divergence fails here before a user switching databases hits it (T1).
+// Intentional differences are asserted as documented behaviour, such as the no-PK case.
 const mk = (d: string) => Database.create({ sqlDialect: d as any, host: "h", user: "u", password: "p", database: "d", schema: "s" }) as any;
 const DIALECTS = ["mysql", "pgsql", "sqlserver"];
 
@@ -22,21 +20,21 @@ describe("cross-dialect conformance (T1)", () => {
             const s = createSql("mysql");
             expect(s).toMatch(/varchar\(50\)/i);
             expect(s).toMatch(/decimal\(10\s*,\s*2\)/i);
-            expect(s).toMatch(/\btinyint\b/i);      // boolean -> tinyint
+            expect(s).toMatch(/\btinyint\b/i);
         });
         test("Postgres", () => {
             const s = createSql("pgsql");
             expect(s).toMatch(/varchar\(50\)/i);
             expect(s).toMatch(/(decimal|numeric)\(10\s*,\s*2\)/i);
             expect(s).toMatch(/\bboolean\b/i);
-            expect(s).toMatch(/timestamp/i);        // datetime -> timestamp
+            expect(s).toMatch(/timestamp/i);
         });
         test("SQL Server", () => {
             const s = createSql("sqlserver");
-            expect(s).toMatch(/nvarchar\(50\)/i);   // varchar -> nvarchar (Unicode)
+            expect(s).toMatch(/nvarchar\(50\)/i);
             expect(s).toMatch(/decimal\(10\s*,\s*2\)/i);
-            expect(s).toMatch(/\bbit\b/i);          // boolean -> bit
-            expect(s).toMatch(/datetime2/i);        // datetime -> datetime2
+            expect(s).toMatch(/\bbit\b/i);
+            expect(s).toMatch(/datetime2/i);
         });
     });
 
@@ -66,7 +64,7 @@ describe("cross-dialect conformance (T1)", () => {
     });
 
     describe("UPDATE with no primary key — documented divergence (not silent)", () => {
-        const header: any = { a: { type: "int" }, b: { type: "int" } }; // no primary key
+        const header: any = { a: { type: "int" }, b: { type: "int" } };
         const rows = [{ a: 1, b: 2 }];
         test("Postgres throws (requires a primary key)", () => {
             expect(() => mk("pgsql").getInsertStatementQuery("t", rows, header, "UPDATE")).toThrow(/primary key/i);

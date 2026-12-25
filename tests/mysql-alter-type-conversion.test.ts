@@ -1,9 +1,6 @@
 import { getUsingClause } from "../src/db/queryBuilders/mysql/alterTableTypeConversion";
 
-// getUsingClause generates the data-migration UPDATE statement ALTER COLUMN needs to run BEFORE
-// the type change, for every old-type/new-type pair that needs real value transformation (not a
-// plain cast). Zero coverage anywhere — a regression in any one of these 9 branches would
-// silently produce the wrong migration SQL (not an error), corrupting data on the next ALTER.
+// This UPDATE runs before the type change, so a wrong branch corrupts data silently instead of failing.
 
 describe("getUsingClause (MySQL)", () => {
     test("same type: returns just the quoted column name, not an UPDATE", () => {

@@ -31,9 +31,9 @@ describe("applySurrogateKey", () => {
     test("injects a bigint auto-increment PK on a new table with no natural key", () => {
         const meta: MetadataHeader = { name: col(), age: col({ type: "int" }) };
         const result = applySurrogateKey(meta, null, on);
-        expect(Object.keys(result)[0]).toBe("autosql_id"); // prepended
+        expect(Object.keys(result)[0]).toBe("autosql_id");
         expect(result.autosql_id).toMatchObject({ type: "bigint", primary: true, autoIncrement: true, allowNull: false });
-        expect(result.autosql_id.unique).toBe(false); // PK is implicitly unique — no redundant constraint
+        expect(result.autosql_id.unique).toBe(false); // a primary key is already unique, so no extra constraint
     });
 
     test("does not inject when a natural primary key exists", () => {
@@ -57,16 +57,16 @@ describe("applySurrogateKey", () => {
     describe("stickiness to the existing table", () => {
         test("keeps the existing surrogate as sole PK even if this batch inferred a natural key", () => {
             const existing: MetadataHeader = { autosql_id: col({ type: "bigint", primary: true, autoIncrement: true }), code: col() };
-            // A coincidentally-unique batch inferred `code` as primary.
+            // `code` is only unique by coincidence in this batch.
             const inferred: MetadataHeader = { code: col({ primary: true, unique: true }) };
             const result = applySurrogateKey(inferred, existing, on);
             expect(result.autosql_id).toMatchObject({ primary: true, autoIncrement: true });
-            expect(result.code.primary).toBe(false); // competing natural key demoted
+            expect(result.code.primary).toBe(false);
         });
 
         test("never introduces a surrogate when the existing table has none", () => {
             const existing: MetadataHeader = { id: col({ type: "int", primary: true }), name: col() };
-            const inferred: MetadataHeader = { name: col() }; // no PK found this run
+            const inferred: MetadataHeader = { name: col() };
             const result = applySurrogateKey(inferred, existing, on);
             expect(result.autosql_id).toBeUndefined();
         });
@@ -111,10 +111,7 @@ describe("insert builders exclude auto-increment (surrogate) columns", () => {
         expect(q.params).toEqual(["a", 1, "b", 2]);
     });
 
-    // Regression guard: exclusion is gated on surrogateKey. A genuine AUTO_INCREMENT / SERIAL
-    // primary key (introspected as autoIncrement:true) whose values a caller supplies for upsert
-    // must NOT be dropped when surrogateKey is off — otherwise the ON DUPLICATE/ON CONFLICT match
-    // fails and rows are appended instead of upserted.
+    // With surrogateKey off, a caller may supply auto-increment ids to upsert. Dropping them would append rows instead.
     const idMeta: MetadataHeader = {
         id: col({ type: "int", primary: true, autoIncrement: true }),
         name: col(),
@@ -147,7 +144,7 @@ describe("validateConfig guards surrogateKey against incompatible modes", () => 
 });
 
 describe("surrogate DDL rendering", () => {
-    // Build the fixture the way the library does, so the surrogate column def is faithful.
+    // Built the way the library does, so the surrogate definition is faithful.
     const meta: MetadataHeader = applySurrogateKey({ name: col() }, null, on);
 
     test("Postgres renders BIGSERIAL for a bigint auto-increment key", () => {

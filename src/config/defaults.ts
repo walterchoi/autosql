@@ -5,8 +5,7 @@ export const DEFAULTS = {
     samplingMinimum: 100,
     maxKeyLength: 255,
     maxVarcharLength: 1024,
-    // Caps the composite-primary-key search, otherwise O(2^N) over pseudo-unique columns — a hang
-    // risk on a wide table with no natural key. Raise only for a genuine 5+ column natural key.
+    // Caps an O(2^N) search that can hang on a wide table with no natural key.
     maxCompositeKeyColumns: 4,
     autoIndexing: true,
     preferCompositeKeys: false,
@@ -18,13 +17,12 @@ export const DEFAULTS = {
     insertStack: 100,
     safeMode: false,
     deleteColumns: false,
-    // (decimalMaxLength has no default here: unset means full scale up to the dialect's max.)
+    // decimalMaxLength has no default: unset means full scale up to the dialect's max.
     decimalToVarchar: false,
     autoSplit: false,
     useWorkers: true,
     maxWorkers: 8,
-    // Seconds; 0 disables. A dying worker is already caught by the pool's exit/error handlers —
-    // this only guards an alive-but-wedged one. Off by default so a long batch isn't spuriously failed.
+    // Seconds, 0 disables. Off so a long batch isn't failed; the pool already catches a worker that dies.
     workerTaskTimeout: 0,
     stagingPrefix: "temp_staging__",
     historyTableSuffix: "__history",
@@ -52,8 +50,8 @@ export const DEFAULTS = {
 export const MAX_QUERY_ATTEMPTS = 3;
 
 export const MAX_COLUMN_COUNT = 100;
-export const MYSQL_MAX_ROW_SIZE = 16 * 1024; // 16KB
-export const POSTGRES_MAX_ROW_SIZE = 8 * 1024; // 8KB
+export const MYSQL_MAX_ROW_SIZE = 16 * 1024;
+export const POSTGRES_MAX_ROW_SIZE = 8 * 1024;
 export const DEFAULT_LENGTHS = {
     varchar: 255,
     text: 2, 
@@ -90,6 +88,5 @@ export const CREATED_TIMESTAMP_NAMES = [
     "dwloadtimestamp", "sync_timestamp", "imported_at", "import_timestamp",
     "staging_loaded_at", "data_loaded_time", "record_loaded_at"
   ];
-  
 
 export const NON_CATEGORICAL_TYPES = ["boolean", "tinyint", "smallint", "binary", "datetimetz", "datetime"]

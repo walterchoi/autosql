@@ -3,7 +3,7 @@ import { escapeIdentifier, assertSafeTypeToken } from "../../utils/escape";
 
 const q = (name: string) => escapeIdentifier(name, "mysql");
 
-// Generates a `USING` clause for ALTER COLUMN to safely convert data types.
+// MySQL has no USING clause, so this returns an UPDATE that converts the values before the ALTER.
 export function getUsingClause(columnName: string, oldType: string, newType: string, tableName: string, schema?: string): string | null {
     const schemaPrefix = schema ? `${q(schema)}.` : "";
     if (oldType === newType) return q(columnName);

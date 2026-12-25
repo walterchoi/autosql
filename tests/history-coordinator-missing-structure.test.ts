@@ -1,11 +1,7 @@
 import { HistoryCoordinator } from "../src/db/historyCoordinator";
 import type { InsertInput } from "../src/config/types";
 
-// buildHistoryInputs (private, reached via insertHistory/configureHistoryTables) throws
-// "Could not find structure of {table} for history table creation" when fetchTableMetadata can't
-// find the real table's current structure while building its history-table input — e.g. the table
-// was never created, or vanished between configureTables and this step. White-box unit test — no
-// existing test anywhere forces fetchTableMetadata to report a missing table at this point.
+// The real table can be missing here if it was never created or vanished after configureTables.
 
 function makeCoordinator(opts: { tableExists: boolean }) {
     const db: any = { getConfig: () => ({ addHistory: true, historyTables: ["t"], useStagingInsert: true }) };

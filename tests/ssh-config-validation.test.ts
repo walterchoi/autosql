@@ -2,10 +2,7 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 
-// setSSH's synchronous, network-free validation: the missing-username throw, and the
-// private_key_path -> file-read fallback. The actual connect() needs a live SSH server (an
-// integration concern, not a unit gap) — ssh2's Client is stubbed here specifically to avoid
-// that, capturing what connect() was called with instead of actually connecting.
+// ssh2's Client is stubbed because a real connect() needs a live SSH server.
 
 (globalThis as any).__capturedSshConnectConfigs = [];
 
@@ -18,15 +15,14 @@ jest.mock("ssh2", () => {
         }
         connect(cfg: unknown) {
             (globalThis as any).__capturedSshConnectConfigs.push(cfg);
-            // Reject quickly instead of actually connecting — this test only cares what connect()
-            // was called WITH, not the real handshake.
+            // Fail quickly: only the arguments passed to connect() matter here.
             process.nextTick(() => this.errCb?.(new Error("mock: no real connection attempted")));
         }
     }
     return { Client: FakeClient };
 });
 
-// Must load AFTER the ssh2 mock above is registered.
+// Must load after the ssh2 mock above is registered.
 const { setSSH } = require("../src/helpers/ssh");
 
 beforeEach(() => { (globalThis as any).__capturedSshConnectConfigs = []; });
@@ -35,7 +31,7 @@ describe("setSSH — synchronous validation", () => {
     test("a missing username throws before any connection attempt", async () => {
         await expect(setSSH({ host: "h", destination_address: "d", destination_port: 1 } as any))
             .rejects.toThrow("No SSH username provided in sshKeys config.");
-        expect((globalThis as any).__capturedSshConnectConfigs).toHaveLength(0); // never reached connect()
+        expect((globalThis as any).__capturedSshConnectConfigs).toHaveLength(0);
     });
 
     test("outlier: an entirely falsy sshKeys also throws the username error, not a TypeError", async () => {
@@ -51,7 +47,7 @@ describe("setSSH — synchronous validation", () => {
                     username: "u", host: "h", destination_address: "d", destination_port: 1,
                     private_key_path: tmpFile,
                 } as any)
-            ).rejects.toThrow(); // the mock Client always rejects — only the config matters here
+            ).rejects.toThrow(); // the mock Client always rejects
 
             const configs = (globalThis as any).__capturedSshConnectConfigs;
             expect(configs).toHaveLength(1);

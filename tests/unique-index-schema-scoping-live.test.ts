@@ -1,12 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// 2.8.0 fix: PgDatabase.getUniqueIndexesQuery's `schema` param was accepted but silently dropped —
-// `pg_class.relname` isn't schema-qualified, so without a pg_namespace join a lookup could match a
-// same-named table's unique index in a DIFFERENT schema. MySQL's sibling already scopes by
-// `table_schema`, so this regression is Postgres-only. Proven here with two schemas, each holding
-// a same-named table + same-named unique constraint but on DIFFERENT columns, so cross-schema
-// contamination is unmistakable (the wrong column name would show up).
+// `pg_class.relname` has no schema, so without a pg_namespace join a same-named table elsewhere can match.
+// The two constraints cover different columns so a leak is obvious.
 
 const config = DB_CONFIG.pgsql;
 
@@ -16,8 +12,8 @@ const config = DB_CONFIG.pgsql;
     const SCHEMA_B = "unique_index_scoping_other_schema";
     const TABLE = "unique_index_scoping_test";
 
-    let dbA: Database; // schema: SCHEMA_A
-    let dbB: Database; // schema: SCHEMA_B
+    let dbA: Database;
+    let dbB: Database;
 
     beforeAll(async () => {
         dbA = Database.create({ ...config, schema: SCHEMA_A, useWorkers: false });
@@ -45,8 +41,7 @@ const config = DB_CONFIG.pgsql;
         await dbB.closeConnection();
     });
 
-    // Results also include each table's own PRIMARY KEY index (also "unique" in pg_index) — find
-    // the shared-named constraint by name rather than assuming it's the only row.
+    // Results also include the primary key's index, so find the constraint by name.
     const find = (results: any[], name: string) => results.find((r) => String(r.index_name) === name);
 
     test("a schema-A lookup sees ONLY schema A's index, naming schema A's own column", async () => {
@@ -67,8 +62,7 @@ const config = DB_CONFIG.pgsql;
         expect(r.results).toHaveLength(1);
         expect(String(r.results![0].columns)).toBe("code_a");
 
-        // Asking schema A about schema B's own column name finds nothing — proves the join is
-        // doing the scoping, not an accidental column-name coincidence.
+        // Finding nothing here shows the join does the scoping, not a coincidence of column names.
         const none = await dbA.runQuery(dbA.getUniqueIndexesQuery(TABLE, "code_b"));
         expect(none.success).toBe(true);
         expect(none.results).toHaveLength(0);

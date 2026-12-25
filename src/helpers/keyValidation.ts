@@ -2,27 +2,22 @@ import type { DataRow, DialectConfig, DatabaseConfig, MetadataHeader } from "../
 import { DuplicateKeyError, NullKeyError } from "../errors";
 import { sqlize } from "./utilities";
 
-/** The cell values autosql's inference and `sqlize` already treat as NULL. */
+/** The cell values type inference treats as NULL. */
 export function isNullishKeyCell(value: unknown): boolean {
     return value === null || value === undefined || value === '' || value === '\\N' || value === 'null';
 }
 
-/**
- * One cell's comparable form. Staging and parameter binding both stringify, so `1` and `'1'` land as
- * the same key and must compare equal here (a raw JSON compare would miss that collision).
- */
+/** Staging and parameter binding both stringify, so `1` and `'1'` land as the same key and must compare equal here. */
 function keyCell(value: unknown): string {
     if (value instanceof Date) return value.toISOString();
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
     return JSON.stringify(value);
 }
 
-/** Resolve a row's key cells, through `normalize` (e.g. `sqlize`) when given. */
 function keyCells(row: DataRow, keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): unknown[] {
-    return keyColumns.map(col => normalize ? normalize(col, row[col]) : row[col]);
+    return keyColumns.map((col): unknown => normalize ? normalize(col, row[col]) : row[col]);
 }
 
-/** Indexes of rows with a nullish value in any key column, ascending. */
 export function findNullKeyRows(rows: DataRow[], keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): number[] {
     const out: number[] = [];
     rows.forEach((row, i) => {
@@ -31,17 +26,14 @@ export function findNullKeyRows(rows: DataRow[], keyColumns: string[], normalize
     return out;
 }
 
-/**
- * Indexes of every row that shares its key with another row, ascending. A row with a nullish key cell
- * is never a duplicate (NULL is not equal to NULL; `onNullKey` is the check for those).
- */
+/** Rows with a nullish key cell are never duplicates, since NULL is not equal to NULL; `onNullKey` covers those. */
 export function findDuplicateKeyRows(rows: DataRow[], keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): number[] {
     const firstSeen = new Map<string, number>();
     const duplicated = new Set<number>();
     rows.forEach((row, i) => {
         const cells = keyCells(row, keyColumns, normalize);
         if (cells.some(isNullishKeyCell)) return;
-        // JSON-encode the tuple so a separator inside a value can't make two keys look alike.
+        // JSON-encoded so a separator inside a value can't make two keys look alike.
         const key = JSON.stringify(cells.map(keyCell));
         const first = firstSeen.get(key);
         if (first === undefined) {
@@ -59,11 +51,7 @@ export interface KeyChecks {
     onNullKey?: 'driver' | 'error';
 }
 
-/**
- * Throw `NullKeyError` / `DuplicateKeyError` for the enabled checks. The null check runs first: a
- * blank key is the more fundamental defect, and blanks are never counted as duplicates. Does no work
- * (no pass over the rows) when both checks are off or there is no key.
- */
+/** Nulls are checked first: blank keys are never counted as duplicates. */
 export function assertKeyIntegrity(rows: DataRow[], keyColumns: string[], checks: KeyChecks, normalize?: (column: string, value: unknown) => unknown): void {
     if (keyColumns.length === 0) return;
     if (checks.onNullKey === 'error') {
@@ -76,12 +64,8 @@ export function assertKeyIntegrity(rows: DataRow[], keyColumns: string[], checks
     }
 }
 
-/**
- * The key columns a one-shot load will upsert on, with `normalize` set up to read each cell the way
- * the driver will receive it (`sqlize` under the column's resolved type). An auto-increment column
- * is DB-generated, so it is not a key the caller supplies. Key columns that no row of this load
- * carries at all (a defaulted or generated key) are left out rather than reported as all-null.
- */
+/** Omits auto-increment keys and key columns absent from every row: the database fills those, so they are not null keys.
+ * `normalize` reads each cell the way the driver will receive it. */
 export function resolveLoadKey(metaData: MetadataHeader, rows: DataRow[], dialectConfig: DialectConfig, config: DatabaseConfig): { keyColumns: string[]; normalize: (column: string, value: unknown) => unknown } {
     const present = new Set<string>();
     for (const row of rows) for (const k in row) present.add(k);
@@ -90,7 +74,7 @@ export function resolveLoadKey(metaData: MetadataHeader, rows: DataRow[], dialec
         .map(([name]) => name);
     const normalize = (column: string, value: unknown): unknown => {
         if (isNullishKeyCell(value)) return null;
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- column comes from the caller's key list, which is built from metaData today, but the signature doesn't prove it.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signature doesn't prove column is in metaData.
         return sqlize(value, metaData[column]?.type ?? null, dialectConfig, config);
     };
     return { keyColumns, normalize };

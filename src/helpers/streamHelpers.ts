@@ -14,7 +14,7 @@ export function orphanPattern(table: string, prefix: string): string {
     return `${prefix}${table}__%`;
 }
 
-/** Regex to confirm a table name is an autosql stream staging table (8-hex suffix) */
+/** The 8-hex suffix check stops cleanup from matching a user table that merely shares the prefix. */
 export function isAutosqlStreamTable(tableName: string, table: string, prefix: string): boolean {
     const expected = `${prefix}${table}__`;
     if (!tableName.startsWith(expected)) return false;
@@ -22,34 +22,22 @@ export function isAutosqlStreamTable(tableName: string, table: string, prefix: s
     return /^[0-9a-f]{8}$/.test(suffix);
 }
 
-/** Marker segment separating a resumable (session-keyed) staging table from a per-run one. */
 const RESUMABLE_MARKER = 'rs_';
 
-/**
- * Name a resumable staging table from a caller-owned session key — a pure function of the key,
- * so a later run resolves the same table. Hashed so the caller-owned string can't affect the
- * identifier's shape or length.
- */
+/** A pure function of the key, so a later run finds the same table; hashed so the key can't break the identifier. */
 export function buildResumableStagingTableName(table: string, prefix: string, sessionKey: string): string {
     const hash = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 8);
     return `${prefix}${table}__${RESUMABLE_MARKER}${hash}`;
 }
 
-/**
- * Orphan cleanup skips these — owned by a caller's session, so outliving the run that created it
- * is normal, not a crash. An explicit check rather than relying on {@link isAutosqlStreamTable}'s
- * regex rejecting `rs_`, so the exclusion survives that regex changing.
- */
+/** Orphan cleanup skips these: outliving a run is normal. Explicit, so it survives isAutosqlStreamTable's regex changing. */
 export function isResumableStreamTable(tableName: string, table: string, prefix: string): boolean {
     const expected = `${prefix}${table}__${RESUMABLE_MARKER}`;
     if (!tableName.startsWith(expected)) return false;
     return /^[0-9a-f]{8}$/.test(tableName.slice(expected.length));
 }
 
-/**
- * Columns of an existing staging table, so an adopted stream validates writes against the shape
- * that is really there rather than one inferred from its own first chunk.
- */
+/** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
 export function buildStagingColumnsQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
     const schema = config.schema || config.database || '';
     const where = config.sqlDialect === 'mysql' ? '? AND table_name = ?'
@@ -61,8 +49,7 @@ export function buildStagingColumnsQuery(stagingTable: string, config: DatabaseC
     };
 }
 
-// --- Identifier escaping. Column names come from arbitrary caller JSON keys and table/schema names
-//     from config, so every interpolated identifier must be quote-escaped. ---
+// Column names come from arbitrary caller JSON keys, so every identifier must be escaped.
 function qi(name: string, dialect: supportedDialects): string {
     return escapeIdentifier(name, dialect);
 }
@@ -70,23 +57,18 @@ function schemaPrefixFor(config: DatabaseConfig): string {
     return config.schema ? `${escapeIdentifier(config.schema, config.sqlDialect)}.` : '';
 }
 
-/**
- * Staging-only bookkeeping, never merged into the target. `_autosql_seq` carries the ordering: an
- * opaque cursor can't be sorted and `_autosql_staged_at` ties within MySQL's one-second resolution.
- * See docs/streaming.md, "Resuming across runs with a cursor".
- */
+/** Staging-only, never merged. `_autosql_seq` gives the order: cursors are opaque and staged_at ties on MySQL (1s). */
 export const STAGING_CURSOR_COLUMN = '_autosql_cursor';
 export const STAGING_STAGED_AT_COLUMN = '_autosql_staged_at';
 export const STAGING_SEQ_COLUMN = '_autosql_seq';
 export const STAGING_COLUMN_PREFIX = '_autosql_';
 export const STAGING_META_COLUMNS = [STAGING_SEQ_COLUMN, STAGING_CURSOR_COLUMN, STAGING_STAGED_AT_COLUMN];
 
-/** True for a column autosql injects into staging, so callers' data columns can be told apart. */
 export function isStagingMetaColumn(column: string): boolean {
     return column.startsWith(STAGING_COLUMN_PREFIX);
 }
 
-/** CREATE TABLE DDL for the untyped (all TEXT) staging table. Columns come from the first chunk. */
+/** All text: types are only applied by the merge. */
 export function buildCreateStreamStagingTableQuery(
     stagingTable: string,
     columns: string[],
@@ -110,13 +92,13 @@ export function buildCreateStreamStagingTableQuery(
 
     const allDefs = `${metaDefs},\n  ${colDefs}`;
     if (dialect === 'sqlserver') {
-        // No CREATE TABLE IF NOT EXISTS — guard with IF OBJECT_ID.
+        // SQL Server has no CREATE TABLE IF NOT EXISTS.
         return { query: `IF OBJECT_ID(${escapeLiteral(tableRef, 'sqlserver')}, 'U') IS NULL CREATE TABLE ${tableRef} (\n  ${allDefs}\n);`, params: [] };
     }
     return { query: `CREATE TABLE IF NOT EXISTS ${tableRef} (\n  ${allDefs}\n);`, params: [] };
 }
 
-/** Cursors ordered by their first row's seq; staged_at alone ties on MySQL's one-second resolution. */
+/** Ordered by each cursor's first seq; staged_at alone ties on MySQL's one-second resolution. */
 export function buildStagingStateQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
     const dialect = config.sqlDialect;
     const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
@@ -131,12 +113,7 @@ export function buildStagingStateQuery(stagingTable: string, config: DatabaseCon
     };
 }
 
-/**
- * Widen an existing stream staging table.
- *
- * Staging is all-text, so there is never a type to widen, only columns to add. Added columns stay
- * nullable because rows already staged genuinely had no value for them.
- */
+/** Added columns are nullable because rows already staged have no value for them. */
 export function buildAddStreamStagingColumnsQuery(
     stagingTable: string,
     newColumns: string[],
@@ -145,7 +122,7 @@ export function buildAddStreamStagingColumnsQuery(
     const dialect = config.sqlDialect;
     const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
     const colType = dialect === 'mysql' ? 'LONGTEXT' : dialect === 'sqlserver' ? 'NVARCHAR(MAX)' : 'TEXT';
-    // MySQL and SQL Server take several ADDs in one statement; Postgres needs ADD COLUMN per column.
+    // SQL Server takes one ADD with a column list; MySQL and Postgres repeat ADD COLUMN.
     const adds = dialect === 'pgsql'
         ? newColumns.map(c => `ADD COLUMN ${qi(c, dialect)} ${colType}`).join(', ')
         : dialect === 'sqlserver'
@@ -154,13 +131,7 @@ export function buildAddStreamStagingColumnsQuery(
     return { query: `ALTER TABLE ${tableRef} ${adds}`, params: [] };
 }
 
-// Objects/arrays serialise to JSON, not String()'s "[object Object]" / "a,b,c" (A18) — matching
-// sqlize's JSON handling on the batch path, so a JSON-bearing source round-trips the same via
-// openStream as via autoSQL.
-// Verified (by a minimal repro before relying on this): excluding a case from `unknown` (e.g. the
-// null/undefined/object checks below) and then calling String() in that SAME function scope trips
-// no-base-to-string; calling String() inside a SEPARATE function that takes a fresh `unknown`
-// parameter, as here, does not — regardless of what the caller already excluded.
+// A separate function because String() on a narrowed `unknown` in the same scope trips no-base-to-string.
 function stringifyUnknown(v: unknown): string {
     return String(v);
 }
@@ -171,7 +142,6 @@ function streamCell(v: unknown): string | null {
     return stringifyUnknown(v);
 }
 
-/** INSERT one chunk. Values are cast to strings (TEXT columns) and parameter-bound. */
 export function buildInsertIntoStreamStagingQuery(
     stagingTable: string,
     columns: string[],
@@ -185,8 +155,6 @@ export function buildInsertIntoStreamStagingQuery(
     const insertColumns = cursor !== undefined ? [...columns, STAGING_CURSOR_COLUMN] : columns;
     const cellFor = (row: DataRow, col: string) => {
         if (col !== STAGING_CURSOR_COLUMN) return streamCell(row[col]);
-        // Invariant: STAGING_CURSOR_COLUMN is only in insertColumns (and thus only ever passed to
-        // cellFor) when cursor is defined — see insertColumns above.
         if (cursor === undefined) throw new Error("buildInsertIntoStreamStagingQuery: STAGING_CURSOR_COLUMN requested with no cursor.");
         return cursor;
     };
@@ -203,8 +171,7 @@ export function buildInsertIntoStreamStagingQuery(
             }
         }
     } else if (dialect === 'sqlserver') {
-        // @pN zero-indexed. The caller (write()) chunks rows so a single request stays under SQL
-        // Server's 2,100-parameter cap.
+        // The caller chunks rows to stay under SQL Server's 2,100-parameter cap.
         let paramIdx = 0;
         for (const row of rows) {
             const holders = insertColumns.map(() => `@p${paramIdx++}`);
@@ -261,8 +228,6 @@ export function buildOrphanSearchQuery(
     };
 }
 
-// --- Type cast helpers for merge query ---
-
 const MYSQL_NUMERIC = ['int', 'bigint', 'smallint', 'tinyint', 'mediumint'];
 const MYSQL_FLOAT   = ['float', 'double'];
 const MYSQL_DATE    = ['date'];
@@ -270,10 +235,7 @@ const MYSQL_DATETIME = ['datetime', 'datetimetz', 'timestamp'];
 const MYSQL_TIME    = ['time'];
 const MYSQL_BOOL    = ['boolean'];
 
-// Postgres has no tinyint/mediumint — map to smallint/integer (matches the CREATE-path
-// translation). Without this a tinyint column falls through uncast and the INSERT is rejected
-// (`column "id" is of type smallint but expression is of type text`). Previously masked because
-// 0/1 inferred as boolean; now it's a small integer (R3), so the merge must cast it.
+// Postgres has no tinyint or mediumint, and rejects uncast text for an integer column (R3).
 const PG_INT     = ['int', 'integer', 'mediumint'];
 const PG_BIGINT  = ['bigint'];
 const PG_SMALL   = ['smallint', 'tinyint'];
@@ -283,8 +245,7 @@ const PG_TS      = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
 const PG_TIME    = ['time'];
 const PG_BOOL    = ['boolean'];
 
-// SQL Server: no tinyint (signed) — map to SMALLINT; datetime family → DATETIME2; boolean → BIT (SQL
-// Server casts 'true'/'false' and '1'/'0' to BIT).
+// SQL Server's tinyint is unsigned, so it maps to SMALLINT.
 const SS_INT      = ['int', 'integer', 'mediumint'];
 const SS_BIGINT   = ['bigint'];
 const SS_SMALL    = ['smallint', 'tinyint'];
@@ -294,10 +255,6 @@ const SS_DATETIME = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
 const SS_TIME     = ['time'];
 const SS_BOOL     = ['boolean'];
 
-// Shared control flow across dialects (previously three near-identical mysqlCast/pgCast/
-// sqlserverCast copies): each checks its type groups in order, decimal is special-cased, and an
-// unmatched type passes through unwrapped as text. Only the type→target mapping and cast syntax
-// vary per dialect.
 interface CastGroup { types: string[]; target: string; }
 interface CastDialect {
     wrap: (quotedCol: string, target: string) => string;
@@ -332,8 +289,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
             { types: PG_BOOL, target: 'BOOLEAN' },
         ],
     },
-    // NULLIF(x,'') so an empty staged string becomes NULL rather than a cast error (mirrors
-    // alterTableTypeConversion's text→numeric guard).
+    // NULLIF so an empty staged string becomes NULL rather than a cast error.
     sqlserver: {
         wrap: (q, target) => `CAST(NULLIF(${q}, '') AS ${target})`,
         decimalTarget: (len, dec) => `DECIMAL(${len},${dec})`,
@@ -362,10 +318,9 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
     for (const group of cfg.groups) {
         if (group.types.includes(t)) return cfg.wrap(q, group.target);
     }
-    return q; // text-like: no cast needed
+    return q;
 }
 
-/** The merge used at end(): INSERT INTO main SELECT ... FROM staging, with per-dialect casts. */
 export function buildMergeFromStreamQuery(
     table: string,
     stagingTable: string,
@@ -382,9 +337,8 @@ export function buildMergeFromStreamQuery(
     const mainRef    = `${schemaPrefix}${qi(table, dialect)}`;
     const rawStagingRef = `${schemaPrefix}${qi(stagingTable, dialect)}`;
 
-    // A resumed run re-sends the page it died on, so staging can hold a key twice. Postgres and SQL
-    // Server reject duplicate source keys outright (only MySQL tolerates it), so collapse to the
-    // last-staged row per key: the re-run wins.
+    // A resumed run re-sends the page it died on, so staging can hold a key twice; the last-staged row wins.
+    // Postgres and SQL Server reject duplicate source keys, only MySQL tolerates them.
     const dedupKeys = Object.keys(metaData).filter(c => metaData[c].primary);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
     const stagingRef = wantsDedup
@@ -409,12 +363,12 @@ export function buildMergeFromStreamQuery(
         return { query: q, params: [] };
     } else if (dialect === 'sqlserver') {
         const castList = columns.map(c => castColumn('sqlserver', c, metaData[c])).join(', ');
-        // Merge only on written PKs; a surrogate PK (excluded elsewhere) or no PK → plain append (§3.7).
+        // A surrogate or missing PK leaves nothing to match on, so append (§3.7).
         const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
         if (insertType === 'UPDATE' && mergeKeys.length > 0) {
             const onMatch = mergeKeys.map(pk => `target.${qi(pk, dialect)} = source.${qi(pk, dialect)}`).join(' AND ');
             const updateCols = columns.filter(c => !mergeKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            // WITH (HOLDLOCK) serialises match+insert (A11), same as the direct/staging MERGE.
+            // HOLDLOCK makes match and insert atomic against concurrent writers (A11).
             let q = `MERGE INTO ${mainRef} WITH (HOLDLOCK) AS target USING (SELECT ${castList} FROM ${stagingRef}) AS source (${colList}) ON ${onMatch} `;
             if (updateCols.length > 0) {
                 q += `WHEN MATCHED THEN UPDATE SET ${updateCols.map(c => `target.${qi(c, dialect)} = source.${qi(c, dialect)}`).join(', ')} `;
@@ -459,8 +413,7 @@ export function buildBootstrapRejectedRowsQuery(config: DatabaseConfig): QueryIn
   raw_data      JSON         NOT NULL
 );`;
     } else if (dialect === 'sqlserver') {
-        // No CREATE TABLE IF NOT EXISTS (IF OBJECT_ID guard), no BIGSERIAL (BIGINT IDENTITY),
-        // no JSONB (raw_data is NVARCHAR(MAX) JSON text), TIMESTAMPTZ→DATETIME2.
+        // SQL Server has no CREATE TABLE IF NOT EXISTS and no JSONB, so raw_data is JSON text.
         ddl = `IF OBJECT_ID(${escapeLiteral(tableRef, 'sqlserver')}, 'U') IS NULL
 CREATE TABLE ${tableRef} (
   id            BIGINT IDENTITY(1,1) PRIMARY KEY,
@@ -506,8 +459,6 @@ export function buildInsertRejectedRowsQuery(
             params
         };
     } else if (dialect === 'sqlserver') {
-        // @pN placeholders zero-indexed in params-array order; raw_data is NVARCHAR(MAX) text (no
-        // ::jsonb); rejected_at binds a Date to DATETIME2.
         let idx = 0;
         const placeholders = failures.map(() => `(@p${idx++}, @p${idx++}, @p${idx++}, @p${idx++})`).join(', ');
         const nowDate = new Date();

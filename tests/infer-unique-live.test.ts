@@ -1,10 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live regression for inferAdditionalUniques: false (found by Sprout, 2026-10-03). A shared table keyed
-// PRIMARY KEY (conn, id) also got UNIQUE(id), UNIQUE(name) and UNIQUE(conn), because each column was
-// 100% distinct within one batch. MySQL's ON DUPLICATE KEY UPDATE fires on any unique index, so
-// connection B's id = r1 overwrote connection A's; Postgres failed with a unique violation instead.
+// A stray UNIQUE(id) beside PRIMARY KEY (conn, id) makes MySQL's ON DUPLICATE KEY UPDATE overwrite
+// another connection's row, and makes Postgres fail with a unique violation.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")
@@ -48,7 +46,6 @@ Object.values(DB_CONFIG)
                 expect(await rowCount()).toBe(2);
                 expect(await uniqueConstraintCount()).toBe(0);
 
-                // An ordinary next load (repeated name and conn) still goes through.
                 expect((await db.autoSQL(TABLE, [{ conn: "A", id: "r2", name: "Acme" }], undefined, PK)).success).toBe(true);
                 expect(await rowCount()).toBe(3);
 
@@ -74,24 +71,23 @@ Object.values(DB_CONFIG)
             });
 
             test("existing table: a newly distinct column gets no UNIQUE on ALTER", async () => {
-                // code repeats → not unique at CREATE.
+                // `code` repeats, so it isn't unique at CREATE.
                 expect((await db.autoSQL(TABLE, [{ id: 1, code: "x" }, { id: 2, code: "x" }])).success).toBe(true);
                 const before = await uniqueConstraintCount();
 
-                // This batch: code is 100% distinct and `extra` is a brand-new, 100% distinct column.
+                // Here `code` is fully distinct, and `extra` is both new and fully distinct.
                 expect((await db.autoSQL(TABLE, [{ id: 3, code: "y", extra: "e1" }, { id: 4, code: "z", extra: "e2" }])).success).toBe(true);
                 expect(await uniqueConstraintCount()).toBe(before);
                 const meta = await liveMeta();
                 expect(meta.code.unique).toBe(false);
                 expect(meta.extra.unique).toBe(false);
 
-                // So a later batch repeating those values still loads.
                 expect((await db.autoSQL(TABLE, [{ id: 5, code: "y", extra: "e1" }])).success).toBe(true);
                 expect(await rowCount()).toBe(5);
             });
 
             test("existing table: a unique already on the table is kept", async () => {
-                // Keyless first load → email inferred unique (unchanged default for a new keyless table).
+                // A new keyless table still infers `email` as unique by default.
                 expect((await db.autoSQL(TABLE, [{ id: 1, email: "a@x.io" }, { id: 2, email: "b@x.io" }])).success).toBe(true);
                 expect((await liveMeta()).email.unique).toBe(true);
                 const before = await uniqueConstraintCount();

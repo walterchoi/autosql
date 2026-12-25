@@ -20,10 +20,8 @@ const DIALECT_CONFIG = MYSQL_CONFIG
 
 const CREATE_INDEX = /^CREATE INDEX (`(?:[^`]|``)+`) ON ((?:`(?:[^`]|``)+`\.)?`(?:[^`]|``)+`) (\(`(?:[^`]|``)+`\));$/;
 
-/**
- * Rewrite autosql's `CREATE TABLE` + N×`CREATE INDEX` list so the indexes are added by one ALTER: each
- * MySQL DDL statement is its own durable commit. Null when the list is any other shape.
- */
+/** Each MySQL DDL statement is its own durable commit, so N `CREATE INDEX` are folded into one ALTER.
+ * Null when the list is any other shape. */
 function foldCreateIndexes(queries: QueryInput[]): QueryInput[] | null {
     const texts = queries.map(query => typeof query === "string" ? query : query.query);
     if (texts.length < 3 || !texts[0].startsWith("CREATE TABLE IF NOT EXISTS ")) return null;
@@ -47,19 +45,16 @@ export class MySQLDatabase extends Database {
     }
 
     establishDatabaseConnection(): Promise<void> {
-        // Synchronous, but wrapped so a throw here rejects like every other dialect's implementation.
+        // Wrapped so a synchronous throw rejects like every other dialect's implementation.
         try {
             let mysql: typeof mysql2;
             try {
-                // Lazy require, not a static import: mysql2 is an OPTIONAL peer dependency — a static
-                // import would force every consumer to install all three drivers.
+                // Lazy require: a static import would force every consumer to install all three optional drivers.
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
-                mysql = require("mysql2/promise");
+                mysql = require("mysql2/promise") as typeof mysql2;
             } catch {
                 throw new Error("Missing required dependency 'mysql2'. Please install it to use MySQLDatabase.");
             }
-            // TLS passthrough. mysql2 rejects `ssl: true` (wants an object/named profile), so normalise
-            // `true` → `{}` (enable TLS, default verification); an object is passed as-is.
             const ssl = this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             this.connection = mysql.createPool({
@@ -69,20 +64,12 @@ export class MySQLDatabase extends Database {
                 database: this.config.database || this.config.schema,
                 port: this.config.port || 3306,
                 connectionLimit: this.config.connectionLimit || 5,
-                // Without this, mysql2 returns every BIGINT/large-DECIMAL value as a lossy JS
-                // Number — silently rounded past Number.MAX_SAFE_INTEGER (2^53-1), corrupting a
-                // large id on read and breaking uniqueness (two distinct bigints can round to the
-                // same double). pg/mssql's drivers already default to an exact string for these;
-                // this makes mysql2 match. A value already inside the safe range is unaffected
-                // (still a Number) — only genuinely-too-big values switch from a wrong Number to
-                // an exact String, which sqlize/predictType already handle as input.
+                // Without this mysql2 rounds BIGINT/DECIMAL past 2^53-1, corrupting large ids and making distinct ones collide.
+                // Values beyond the safe range come back as exact strings, matching pg and mssql.
                 supportBigNumbers: true,
-                // Pin the connection charset to a 4-byte-capable encoding. Without this mysql2 negotiates
-                // its default (historically 3-byte utf8_general_ci), so a 4-byte char (emoji, some CJK)
-                // throws `Incorrect string value` on INSERT even when the table is utf8mb4.
+                // mysql2 can default to 3-byte utf8, which rejects emoji on INSERT even when the table is utf8mb4.
                 charset: this.config.charset || DIALECT_CONFIG.charset,
-                // `ssl: false` == omitting it (plaintext/driver default); only truthy `ssl` is threaded.
-                // mysql2 rejects `ssl: true`, so normalise it to `{}`.
+                // mysql2 rejects `ssl: true`; `{}` enables TLS with default verification.
                 ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
                 ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
                 ...(this.config.sshStream ? { stream: this.config.sshStream } : {})
@@ -93,31 +80,23 @@ export class MySQLDatabase extends Database {
         }
     }
 
-    /**
-     * Stable, ≤64-char key for MySQL's `GET_LOCK`/`RELEASE_LOCK` (per-table advisory lock).
-     * `autosql_schema__` prefix + a long table name can exceed MySQL's 64-char lock-name limit, making
-     * `GET_LOCK` fail obscurely — so a too-long key is deterministically hash-truncated (same table →
-     * same key, so lock/release still match). NOTE: a truncated key differs from the raw form, so two
-     * processes on different autosql versions would not mutually exclude on it (see decisions.md).
-     */
+    /** MySQL caps lock names at 64 characters, so longer keys are hash-truncated deterministically.
+     * Changing this scheme stops processes on different autosql versions from excluding each other. */
     private static schemaLockKey(table: string): string {
-        const prefix = "autosql_schema__"; // 16 chars
+        const prefix = "autosql_schema__";
         const key = `${prefix}${table}`;
-        // Measure/truncate by Unicode CODE POINTS (MySQL counts characters) on character boundaries so
-        // truncation can't split a surrogate pair.
-        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- deliberate code-point count, not UTF-16 units.
+        // MySQL counts characters, so measure code points; this also avoids splitting a surrogate pair.
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- deliberate code-point count.
         if ([...key].length <= 64) return key;
         const hash = crypto.createHash("md5").update(key).digest("hex").slice(0, 8);
-        const budget = 64 - prefix.length - 1 - hash.length; // 39 code points
-        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- same code-point reasoning as above.
+        const budget = 64 - prefix.length - 1 - hash.length;
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- deliberate code-point count.
         const truncated = [...table].slice(0, budget).join("");
         return `${prefix}${truncated}_${hash}`;
     }
 
     public getMaxConnections(): number {
-        // mysql2's promise wrapper keeps the pool config on the underlying `.pool` (not `.config`).
-        // A structural type, not `Pool` itself: Pool's own type declares these as always-present,
-        // but the original double fallback here shows the author wasn't sure `.pool` always is.
+        // mysql2's promise wrapper keeps the pool config on the underlying `.pool`, not on `.config`.
         const conn = this.connection as { pool?: { config?: { connectionLimit?: number } }; config?: { connectionLimit?: number } } | null;
         return conn?.pool?.config?.connectionLimit ?? conn?.config?.connectionLimit ?? 5;
     }
@@ -136,14 +115,12 @@ export class MySQLDatabase extends Database {
         const body = serializeRowsToCopyText(rows);
         const client = await (this.connection as Pool).getConnection();
         try {
-            // The stream body matches serializeRowsToCopyText: TAB fields, newline rows, `\` escape,
-            // `\N` NULL. CHARACTER SET utf8mb4 so 4-byte characters load intact.
+            // Must match serializeRowsToCopyText's format; utf8mb4 so 4-byte characters load intact.
             const sql =
                 `LOAD DATA LOCAL INFILE 'autosql-bulk' INTO TABLE ${schemaPrefix}${escapeIdentifier(table, "mysql")} ` +
                 `CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (${colList})`;
-            // mysql2 streams the infile as Buffers (it calls Buffer.copy), so yield a Buffer.
-            // `infileStreamFactory` is only declared on ConnectionOptions in mysql2's types, but the
-            // driver also honors it as a per-query override (undocumented in QueryOptions' own type).
+            // mysql2 calls Buffer.copy on the infile stream, so it must yield Buffers.
+            // It honors `infileStreamFactory` per query, though its types only declare it on ConnectionOptions.
             const queryWithInfileStream: mysql2.QueryOptions & { infileStreamFactory: (path: string) => Readable } = {
                 sql,
                 infileStreamFactory: () => Readable.from([Buffer.from(body, "utf8")])
@@ -163,10 +140,9 @@ export class MySQLDatabase extends Database {
         try {
             client = await (this.connection as Pool).getConnection();
             const [rows] = await client.query<RowDataPacket[]>('SELECT GET_LOCK(?, ?) AS acquired', [lockKey, timeoutSeconds]);
-            const acquired = rows[0]?.acquired;
+            const acquired: unknown = rows[0]?.acquired;
             if (!acquired) {
-                // Don't release here — the catch below releases exactly once (map not set for this
-                // table, so its guard fires); releasing here too would double-release on timeout.
+                // The catch below releases it; releasing here too would double-release on timeout.
                 throw new SchemaLockTimeoutError(
                     `Could not acquire schema lock for table '${table}' within ${timeoutSeconds}s. ` +
                     `Another process may be modifying this table's schema. Increase schemaLockTimeout or retry later.`
@@ -183,15 +159,13 @@ export class MySQLDatabase extends Database {
         const lockKey = MySQLDatabase.schemaLockKey(table);
         const client = this.schemaLockConnections.get(table);
         if (!client) return;
-        // Drop the registration before awaiting so a concurrent acquire/release can't observe a
-        // half-torn-down entry.
+        // Unregister before awaiting so a concurrent acquire/release can't see a half-torn-down entry.
         this.schemaLockConnections.delete(table);
         try {
             await client.query('SELECT RELEASE_LOCK(?)', [lockKey]);
             client.release();
         } catch (error) {
-            // RELEASE_LOCK failed: destroy the connection rather than return it to the pool still
-            // holding the lock — MySQL releases session locks on connection close. Logged, not thrown.
+            // Destroy, don't pool, a connection still holding the lock: MySQL frees session locks on close.
             this.warn(`releaseSchemaLock: failed to release schema lock for '${table}'; destroying the connection so a lock-holding connection is not returned to the pool — ${error instanceof Error ? error.message : String(error)}`);
             try { client.destroy(); } catch { /* connection already broken */ }
         }
@@ -247,7 +221,7 @@ export class MySQLDatabase extends Database {
     }
 
     protected destroyConnection(client: PoolConnection): void {
-        // Discard rather than return to the pool (A24) — after a failed rollback the connection may be dirty.
+        // Never return it to the pool: after a failed rollback the connection may be dirty (A24).
         try { client.destroy(); } catch { /* already broken */ }
     }
 
@@ -268,8 +242,7 @@ export class MySQLDatabase extends Database {
             const rows = Array.isArray(rowsOrResult) ? rowsOrResult : [];
             let affectedRows = 0;
 
-            // For INSERT/UPDATE/DELETE, mysql2 returns a ResultSetHeader as rowsOrResult (not an array).
-            // For SELECT, rowsOrResult is the rows array and maybeHeader is FieldPacket[].
+            // mysql2 returns a ResultSetHeader instead of a rows array for INSERT/UPDATE/DELETE.
             if (!Array.isArray(rowsOrResult) && 'affectedRows' in rowsOrResult) {
                 affectedRows = rowsOrResult.affectedRows;
             } else if (maybeHeader && !Array.isArray(maybeHeader) && 'affectedRows' in maybeHeader) {
@@ -280,8 +253,7 @@ export class MySQLDatabase extends Database {
 
             return { rows, affectedRows };
         } catch (error) {
-            // Standalone query: roll back its throwaway connection. Pinned (transaction) connection:
-            // leave the ROLLBACK to runTransaction so the whole transaction aborts on this connection.
+            // A pinned connection leaves its ROLLBACK to runTransaction, so the whole transaction aborts.
             if (!pinned && conn) { try { await conn.query("ROLLBACK;"); } catch { /* autocommit: nothing to roll back */ } }
             throw error;
         } finally {
@@ -289,8 +261,7 @@ export class MySQLDatabase extends Database {
         }
     }
 
-    // MySQL commits implicitly before and after every DDL statement, so START/COMMIT around an all-DDL
-    // group never made it atomic; it only cost two round trips.
+    // MySQL commits implicitly around every DDL statement, so a transaction only costs two round trips.
     protected canAutocommit(queries: QueryWithParams[]): boolean {
         return super.canAutocommit(queries)
             || (queries.length > 0 && queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query) && isValidSingleQuery(q.query)));
@@ -300,8 +271,8 @@ export class MySQLDatabase extends Database {
         const folded = foldCreateIndexes(queriesOrStrings);
         if (folded === null) return super.runTransaction(queriesOrStrings);
         const result = await super.runTransaction(folded);
-        // One bad index fails the whole ALTER. Replaying the original list (its CREATE TABLE is IF NOT
-        // EXISTS) leaves exactly the indexes and error that statement-by-statement execution would.
+        // One bad index fails the whole ALTER. Replaying the original list (its CREATE is IF NOT EXISTS) leaves the
+        // same indexes and error as running statement by statement.
         return result.success ? result : super.runTransaction(queriesOrStrings);
     }
 
@@ -328,9 +299,7 @@ export class MySQLDatabase extends Database {
     async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
         let alterTableChanges: AlterTableChanges;
         let updatedMetaData: MetadataHeader
-        // Staging temp tables are throwaway CREATE TABLE AS SELECT intermediaries (columns only, no
-        // keys). Reconciling a PK would emit DROP/ADD PRIMARY KEY against a keyless table, which
-        // errors — so skip PK reconciliation for them (keyed off the staging-name prefix).
+        // Staging tables are cloned without keys, so DROP/ADD PRIMARY KEY against one would fail.
         const stagingPrefix = this.getConfig().stagingPrefix ?? "temp_staging__";
         const isStagingTable = table.startsWith(stagingPrefix);
         const alterPrimaryKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
@@ -339,10 +308,8 @@ export class MySQLDatabase extends Database {
                 throw new Error("Missing new headers for ALTER TABLE query");
             }
             ({ changes: alterTableChanges, updatedMetaData }  = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger));
-            // Only cache the widened `primary` flag when the ALTER below actually runs — otherwise a
-            // blocked (updatePrimaryKey: false) change would get flagged primary in memory while the
-            // live table still has the old key, and the next INSERT's ON CONFLICT would target a
-            // constraint that doesn't exist.
+            // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
+            // target a constraint the live table doesn't have.
             if (alterPrimaryKey) applyPendingPrimaryKeyFlags(updatedMetaData, alterTableChanges.primaryKeyChanges);
             this.updateTableMetadata(table, updatedMetaData, "metaData")
         } else {
@@ -352,18 +319,14 @@ export class MySQLDatabase extends Database {
         const schema = this.getConfig().schema;
         const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
 
-        // R9: surface schema changes that are computed but blocked by the safe-default flags.
         if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
 
-        // `primaryKeyExistedBefore` guards widening a genuinely keyless table: MySQL's `DROP PRIMARY
-        // KEY` has no `IF EXISTS` (unlike Postgres' `DROP CONSTRAINT IF EXISTS` and SQL Server's
-        // dynamic lookup) and errors outright against a table with no key at all.
+        // MySQL's `DROP PRIMARY KEY` has no `IF EXISTS` and errors on a table with no key.
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey && alterTableChanges.primaryKeyExistedBefore !== false) {
             queries.push(this.getDropPrimaryKeyQuery(table));
         }
 
-        // Only drop the unique when the caller opted in (A10); off (default) keeps it and the load
-        // fails loud / diverts on the collision. warnBlockedSchemaChanges emits the warning.
+        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
             const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
 
@@ -376,8 +339,8 @@ export class MySQLDatabase extends Database {
                 .filter(row => row.columns);
         
             const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => columns.split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name, "mysql")}`);
+                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
+                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "mysql")}`);
         
             if (indexesToDrop.length > 0) {
                 queries.push({
@@ -395,16 +358,11 @@ export class MySQLDatabase extends Database {
         return queries;
     }
 
-    /**
-     * R8: detect text columns whose charset differs from the target (`charset`, default utf8mb4) and,
-     * if any, return one `CONVERT TO CHARACTER SET` statement. Numeric/date columns have a NULL
-     * `CHARACTER_SET_NAME` and are ignored. Convergent: once all text columns match, returns `[]`.
-     */
+    /** Returns `[]` once every text column matches `charset` (default utf8mb4) (R8). */
     public async getCharsetUpgradeQueries(table: string): Promise<QueryInput[]> {
         const targetCharset = this.config.charset || DIALECT_CONFIG.charset;
         const targetCollate = this.config.collate || DIALECT_CONFIG.collate;
-        // charset/collate are config-derived identifiers, not row data — validate before
-        // interpolating (they can't be parameter-bound in a CONVERT clause).
+        // These can't be parameter-bound in a CONVERT clause, so validate before interpolating.
         const idOk = /^[A-Za-z0-9_]+$/;
         if (!idOk.test(targetCharset) || !idOk.test(targetCollate)) {
             throw new Error(`Invalid charset/collate for upgrade: ${JSON.stringify({ targetCharset, targetCollate })}`);

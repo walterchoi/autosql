@@ -3,17 +3,8 @@ import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
 
-// Resumable (session-keyed) stream staging on SQL Server.
-//
-// The cross-dialect resumable tests iterate DB_CONFIG, which carries no sqlserver entry, so their
-// `!== "sqlserver"` filter is a no-op and SQL Server gets no coverage from them. SQL Server reached
-// full streaming parity in 2.5.0, so the resumable path needs its own live test with the hardcoded
-// config the other SS live suites use.
-//
-// The interesting part here is `adopted`: it is decided by an information_schema lookup whose schema
-// falls back to `config.database` when no schema is set. On SQL Server that would be `master` rather
-// than `dbo`, so this pins the behaviour down on the dialect where the fallback is most obviously
-// wrong.
+// `adopted` depends on an information_schema lookup whose schema falls back to `config.database`.
+// On SQL Server that would be `master` instead of `dbo`. DB_CONFIG has no SQL Server entry, so this needs its own test.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -49,11 +40,10 @@ describe("SQL Server resumable stream staging (live)", () => {
         await first.write([{ id: 2, name: "b" }]);
         await first.suspend();
 
-        // Survived the run that created it.
         const staged = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref(stagingName)}`, params: [] });
         expect(Number(Object.values(staged.results![0])[0])).toBe(2);
 
-        // A genuinely separate connection + handler, as a later invocation would be.
+        // A separate connection and handler, as a later invocation would have.
         const db2 = Database.create(CONFIG);
         await db2.establishConnection();
         try {
@@ -74,7 +64,7 @@ describe("SQL Server resumable stream staging (live)", () => {
         await keyed.write([{ id: 10, name: "keep" }]);
         await keyed.suspend();
 
-        const plain: any = await db.openStream(TABLE); // runs orphan cleanup on the same target
+        const plain: any = await db.openStream(TABLE); // opening a plain stream runs orphan cleanup on the same target
         await plain.abort();
 
         const still = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref(stagingName)}`, params: [] });

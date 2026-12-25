@@ -16,7 +16,7 @@ export function shuffleArray<T>(array: T[]): T[] {
 
 export function validateConfig(config: DatabaseConfig): DatabaseConfig {
     try {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- validateConfig is the public entry point validating external config; a plain-JS caller can omit sqlDialect despite the TS type.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can omit sqlDialect.
         if (!config.sqlDialect) {
             throw new Error("Please provide a sqlDialect (such as pgsql, mysql) as part of the configuration object.");
         }
@@ -95,8 +95,7 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
         if (merged.streamMaxRetries !== undefined && merged.streamMaxRetries < 1) {
             throw new Error("streamMaxRetries must be at least 1.");
         }
-        // Only mysql/pgsql hand the SSH tunnel's stream to their driver; on SQL Server it would be
-        // opened then silently bypassed, connecting direct while the caller believes it's tunnelled.
+        // The mssql driver never gets the tunnel stream, so it would connect direct while the caller believes it is tunnelled.
         if (merged.sqlDialect === "sqlserver" && (merged.sshConfig || merged.sshStream)) {
             throw new Error(
                 "SSH tunnelling is not supported on SQL Server: the mssql driver is not given the tunnel's stream, "
@@ -120,27 +119,25 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             throw new Error("thousandsSeparator and decimalSeparator must be provided together.");
         }
         if (merged.numberFormat !== undefined) {
-            // Sugar: resolves to thousandsSeparator/decimalSeparator, the fields sqlize reads. IN
-            // shares US separators (lakh/crore grouping is handled by normalizeNumber).
+            // IN shares US separators; normalizeNumber handles lakh/crore grouping.
             const numberFormats: Record<string, { thousands: string; decimal: string }> = {
                 US: { thousands: ",", decimal: "." },
                 IN: { thousands: ",", decimal: "." },
                 EU: { thousands: ".", decimal: "," },
             };
             const preset = numberFormats[merged.numberFormat];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- this IS the validation for an unsupported numberFormat value; numberFormats is a bracket-indexed lookup (noUncheckedIndexedAccess isn't set).
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- an unsupported numberFormat has no preset.
             if (!preset) {
                 throw new Error(`Invalid numberFormat "${merged.numberFormat}": expected one of ${Object.keys(numberFormats).join(", ")}.`);
             }
-            // Explicit separators win (checking one suffices — enforced above to be supplied together).
+            // Explicit separators win. Checking one is enough: they must be supplied together.
             if (merged.thousandsSeparator === undefined) {
                 merged.thousandsSeparator = preset.thousands;
                 merged.decimalSeparator = preset.decimal;
             }
         }
         if (merged.sourceTimeZone !== undefined) {
-            // Validate up front (fail loud) — a bad zone would otherwise surface per-row inside
-            // sqlize's try/catch, which swallows it and silently skips the conversion.
+            // Fail here: sqlize's try/catch would swallow a bad zone per row and silently skip the conversion.
             try {
                 new Intl.DateTimeFormat("en-US", { timeZone: merged.sourceTimeZone });
             } catch {
@@ -148,9 +145,8 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             }
         }
         if (merged.surrogateKey) {
-            // A surrogate is unique per physical insert, so these features are incoherent with it:
-            // history diffs join on the primary key (nothing to match), nested extraction keys
-            // child tables off the parent key, and split tables would each need their own key.
+            // A surrogate differs on every insert, so history diffs have nothing to match on, and nested or split
+            // tables have no stable parent key.
             const incompatible = [
                 merged.addHistory && "addHistory",
                 merged.addNested && "addNested",
@@ -176,9 +172,7 @@ export function calculateColumnLength(column: ColumnDefinition, dataPoint: strin
         column.decimal = Math.min(column.decimal, sqlLookupTable.decimals_max_length || 10);
 
         const integerLen = dataPoint.split(".")[0].length;
-        // `?? 0`: column.length is optional — without this, Math.max(undefined, x) was silently
-        // producing NaN for a fresh column that had no length set yet (a pre-existing bug `any`
-        // hid; found while giving this function a real type).
+        // `length` is unset on a fresh column, and Math.max(undefined, n) is NaN.
         column.length = Math.max(column.length ?? 0, integerLen + column.decimal + 3);
     } else {
         column.length = Math.max(column.length ?? 0, dataPoint.length);
@@ -187,10 +181,7 @@ export function calculateColumnLength(column: ColumnDefinition, dataPoint: strin
 
 const NOT_PLAIN = -2;
 
-/**
- * For a canonical `-?digits[.digits]` string: the index of its dot, or -1 without one. `NOT_PLAIN` for
- * anything else. Lets the common case skip normalizeNumber's separator analysis.
- */
+/** Index of the dot in a canonical number (-1 without one), so the common case skips normalizeNumber's separator analysis. */
 function plainNumberDot(s: string): number {
     const n = s.length;
     const start = n > 0 && s.charCodeAt(0) === 45 ? 1 : 0;
@@ -212,7 +203,7 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
     if (!thousandsIndicatorOverride) {
         const dot = plainNumberDot(inputStr);
         if (dot !== NOT_PLAIN) {
-            // Already canonical. Same A24c ambiguity signal as the general path below.
+            // Same A24c ambiguity signal as the general path below.
             if (onAmbiguousSeparator && dot !== -1 && inputStr.length - dot === 4) {
                 const intDigits = inputStr.charCodeAt(0) === 45 ? dot - 1 : dot;
                 if (intDigits <= 3) onAmbiguousSeparator();
@@ -247,7 +238,7 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
     const dotCount = (inputStr.match(/\./g) || []).length;
     let commaCount = (inputStr.match(/,/g) || []).length;
 
-    // Swiss format: no commas but apostrophes present → treat apostrophes as thousands separators
+    // Swiss format groups thousands with apostrophes.
     if (commaCount === 0 && inputStr.includes("'")) {
         inputStr = inputStr.replace(/'/g, ",");
         commaCount = (inputStr.match(/,/g) || []).length;
@@ -273,8 +264,7 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
     const firstDot = inputStr.indexOf(".");
     const lastDot = inputStr.lastIndexOf(".")
 
-    // Both separators present but their relative order is ambiguous (one repeats, or interleaves
-    // with the other) — can't tell which is the decimal point.
+    // One separator repeats or interleaves with the other, so we can't tell which is the decimal point.
     if (firstComma !== -1 && firstDot !== -1 &&
         (
             (firstComma < firstDot && dotCount > 1) ||
@@ -303,15 +293,13 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
         thousandsIndicator = ",";
         decimalIndicator = ".";
     } else {
-        // Only one separator exists, assume it is the decimal separator
         thousandsIndicator = "";
         decimalIndicator = dotCount === 1 ? "." : ",";
-        // A24c: a lone separator with exactly 3 trailing digits is the one shape that could equally be
-        // a Western or Indian thousands group ("1,234" -> 1234), since Indian 2-digit groups are only
-        // ever middle. We assume decimal but signal the ambiguity so the caller can warn.
+        // A24c: exactly 3 trailing digits ("1,234") could also be a thousands group, Western or Indian.
+        // We assume decimal and signal it so the caller can warn.
         if (onAmbiguousSeparator) {
             const [before, after] = inputStr.split(decimalIndicator);
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- array destructuring from .split() isn't covered by strict's element typing (noUncheckedIndexedAccess isn't set); `after` genuinely can be undefined if decimalIndicator doesn't appear in inputStr.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- `after` is undefined when there is no separator.
             if (after !== undefined && after.length === 3 && before.length >= 1 && before.length <= 3) {
                 onAmbiguousSeparator();
             }
@@ -334,7 +322,6 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
                 return null;
             }
         } else {
-            // Detect Indian-style vs Western-style grouping
             const isWesternFormat = thousandsSplit.length > 1 && thousandsSplit.every((part, i) =>
                 (i === 0 ? part.length <= 3 : part.length === 3)
             );
@@ -381,7 +368,7 @@ export function parseDatabaseLength(lengthStr?: string): { length?: number; deci
 }
 
 export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectConfig ): MetadataHeader | Record<string, MetadataHeader> | null {
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- exported via internals.ts; a plain-JS caller can pass null/undefined despite the TS type.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can pass null/undefined.
     if (!rows || rows.length === 0) return null;
 
     const hasTableName = rows.some(row => "table_name" in row || "TABLE_NAME" in row);
@@ -395,23 +382,22 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
 
     rows.forEach((row) => {
         const normalizedRow = Object.keys(row).reduce<DataRow>((acc, key) => {
-            acc[key.toLowerCase()] = row[key];
+            acc[key.toLowerCase()] = row[key] as unknown;
             return acc;
         }, {});
 
         if (!normalizedRow.column_name) return;
 
         const lengthInfo = parseDatabaseLength(String(normalizedRow["length"]));
-        const serverType = normalizedRow["data_type"].toLowerCase();
-        // MySQL has no native boolean: `tinyint(1)` is the convention, plain `tinyint` is a small
-        // integer. DATA_TYPE is "tinyint" for both, so mapping on it made every tinyint boolean, a
-        // spurious conversion that collapsed values to 0/1. Use COLUMN_TYPE's display width instead.
+        const serverType = (normalizedRow["data_type"] as string).toLowerCase();
+        // MySQL reports DATA_TYPE "tinyint" for both booleans, `tinyint(1)`, and small integers, `tinyint`.
+        // Only COLUMN_TYPE tells them apart; mapping every tinyint to boolean would collapse values to 0/1.
         const columnType = String(normalizedRow["column_type"] || "").toLowerCase();
         const isNonBooleanTinyint = serverType === "tinyint" && columnType !== "" && columnType !== "tinyint(1)";
         const dataType = isNonBooleanTinyint
             ? "tinyint"
             : (dialectConfig?.translate.serverToLocal[serverType] || serverType);
-        const columnKey = (normalizedRow["column_key"] || "").toUpperCase();
+        const columnKey = ((normalizedRow["column_key"] || "") as string).toUpperCase();
 
         let normalizedLength: number | undefined = lengthInfo.length;
         if (dialectConfig?.noLength.includes(dataType)) {
@@ -425,18 +411,17 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
             String(normalizedRow["column_default"] || "").includes("nextval") ||      // Postgres SERIAL/IDENTITY
             String(normalizedRow["is_identity"]) === "1" || normalizedRow["is_identity"] === true; // SQL Server IDENTITY
 
-        const tableName = normalizedRow.table_name || "noTableName"; // Default for single-table case
+        const tableName = (normalizedRow.table_name || "noTableName") as string;
 
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key; noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key is missing on first sight.
         if (!metadata[tableName]) {
             metadata[tableName] = {};
         }
 
-        // Real DB name of a non-primary unique index the column belongs to (when supplied) — from the
-        // same catalog view as getUniqueIndexesQuery so it matches getDropUniqueConstraintQuery. "" → absent.
-        const uniqueIndexName = normalizedRow["unique_index_name"];
+        // Must be the real catalog name, as getUniqueIndexesQuery returns it, for getDropUniqueConstraintQuery to match.
+        const uniqueIndexName = normalizedRow["unique_index_name"] as string | number | null | undefined;
 
-        metadata[tableName][normalizedRow.column_name] = {
+        metadata[tableName][normalizedRow.column_name as string] = {
             type: dataType,
             length: normalizedLength,
             allowNull: normalizedRow["is_nullable"] === "YES",
@@ -446,14 +431,12 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
             index: columnKey === "INDEX",
             autoIncrement: autoIncrement,
             decimal: lengthInfo.decimal ?? undefined,
-            // Introspected DDL default expression → ddlDefault, NOT default. `default` feeds
-            // getInsertValues' missing-value substitution; an expression string bound as a row value
-            // corrupts stored data (A3). DDL builders read ddlDefault instead.
-            ddlDefault: normalizedRow["column_default"],
+            // Not `default`: getInsertValues would bind the DDL expression string as a row value and corrupt stored data (A3).
+            ddlDefault: normalizedRow["column_default"] as ColumnDefinition["ddlDefault"],
         };
     });
 
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- "noTableName" is only a real key when some row actually lacked table_name; a single-table-only result set never created it.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- "noTableName" exists only if a row lacked table_name.
     return hasTableName ? metadata : metadata["noTableName"] || null;
 }
 
@@ -475,9 +458,8 @@ export function isCombinationUnique(data: DataRow[], columns: string[]): boolean
     const seenValues = new Set<string>();
 
     for (const row of data) {
-        // JSON-encode the tuple (A24) so the composite key is unambiguous: a plain "|" join collides on
-        // an embedded "|", conflates null with "", and reads 1 the same as "1".
-        const key = JSON.stringify(columns.map(col => row[col] ?? null));
+        // A plain "|" join would collide on an embedded "|" and conflate null with "" (A24).
+        const key = JSON.stringify(columns.map((col): unknown => row[col] ?? null));
         if (seenValues.has(key)) return false;
         seenValues.add(key);
     }
@@ -537,9 +519,8 @@ export function isMetadataHeader(input: unknown): input is MetadataHeader {
 
 export function estimateRowSize(mergedMetaData: MetadataHeader, dbType: supportedDialects): { rowSize: number; exceedsLimit: boolean, nearlyExceedsLimit: boolean } {
     let totalSize = 0;
-    // Row-size limits are in BYTES but a varchar char can be multi-byte (utf8mb4 MySQL up to 4, SQL
-    // Server NVARCHAR UTF-16 = 2). Scale declared CHAR length by max bytes/char, else autoSplit
-    // under-triggers on multibyte-capable columns (A25).
+    // Row limits are in bytes: up to 4 per character on MySQL utf8mb4, 2 on SQL Server NVARCHAR.
+    // Counting characters would make autoSplit trigger too late (A25).
     const varcharBytesPerChar = dbType === "mysql" ? 4 : dbType === "sqlserver" ? 2 : 1;
 
     for (const columnName in mergedMetaData) {
@@ -561,8 +542,8 @@ export function estimateRowSize(mergedMetaData: MetadataHeader, dbType: supporte
       } else if (["varchar"].includes(type)) {
         columnSize = (column.length ?? DEFAULT_LENGTHS.varchar) * varcharBytesPerChar;
       } else if (["text", "mediumtext", "longtext", "json"].includes(type)) {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the `as` cast asserts a key that happens to always be valid for this branch's 4 types today; kept as a safety net against that drifting (e.g. a new type added to the list above without a matching DEFAULT_LENGTHS entry).
-        columnSize = DEFAULT_LENGTHS[type as keyof typeof DEFAULT_LENGTHS] ?? 4; // Only store pointer size
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- guards against a type missing from DEFAULT_LENGTHS.
+        columnSize = DEFAULT_LENGTHS[type as keyof typeof DEFAULT_LENGTHS] ?? 4; // stored off-row, so only the pointer counts
       } else if (["date"].includes(type)) {
         columnSize = 3;
       } else if (["time"].includes(type)) {
@@ -572,17 +553,17 @@ export function estimateRowSize(mergedMetaData: MetadataHeader, dbType: supporte
       }
   
       if (column.allowNull) {
-        columnSize += 1; // Add 1 byte for NULL flag
+        columnSize += 1; // NULL flag
       }
   
       if (column.primary || column.unique || column.index) {
-        columnSize += 8; // Approximate index storage
+        columnSize += 8; // approximate index storage
       }
   
       totalSize += columnSize;
     }
   
-    // Add row overhead (~20 bytes for metadata, depends on storage engine)
+    // Approximate per-row metadata in bytes; varies by storage engine.
     const rowOverhead = 20;
     totalSize += rowOverhead;
   
@@ -601,7 +582,7 @@ export function isValidDataFormat(data: unknown): boolean {
 export const normalizeKeysArray = (data: DataRow[]): DataRow[] => {
     return data.map(obj =>
         Object.keys(obj).reduce<DataRow>((acc, key) => {
-            acc[key.toLowerCase()] = obj[key];
+            acc[key.toLowerCase()] = obj[key] as unknown;
             return acc;
         }, {})
     );
@@ -621,9 +602,9 @@ export function organizeSplitTable(table: string, newMetaData: MetadataHeader, c
         if (!parsedMetadata) {
             normalizedMetaData = { [table]: {} };
         } else if (Object.values(parsedMetadata).some(value => typeof value === "object" && !Array.isArray(value))) {
-            normalizedMetaData = parsedMetadata as Record<string, MetadataHeader>; // multiple tables
+            normalizedMetaData = parsedMetadata as Record<string, MetadataHeader>;
         } else {
-            normalizedMetaData = { [table]: parsedMetadata as MetadataHeader }; // single table
+            normalizedMetaData = { [table]: parsedMetadata as MetadataHeader };
         }
     }
 
@@ -646,7 +627,7 @@ export function organizeSplitTable(table: string, newMetaData: MetadataHeader, c
 
         if (matchingTables.length > 0) {
             matchingTables.forEach(tableName => {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key; noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key is missing on first sight.
             if (!acc[tableName]) acc[tableName] = {};
             acc[tableName][columnName] = columnDef;
             });
@@ -666,19 +647,19 @@ export function organizeSplitTable(table: string, newMetaData: MetadataHeader, c
 
     while (Object.keys(unallocatedColumns).length > 0) {
         for (let i = 0; i < Object.keys(unallocatedColumns).length; i++) {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a brand-new table name from getNextTableName() genuinely isn't a newGroupedByTable key yet (noUncheckedIndexedAccess isn't set).
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a new table name has no entry yet.
             const currentTableData = newGroupedByTable[tableName] || { ...primaryKeys };
             const columnName = Object.keys(unallocatedColumns)[i]
             const columnDef = unallocatedColumns[columnName]
-            const mergedMetaData = { ...currentTableData, [columnName]: columnDef }; // Simulate adding column
+            const mergedMetaData = { ...currentTableData, [columnName]: columnDef };
             const columnCount = Object.keys(mergedMetaData).length;
             const exceedsColumnLimit = columnCount >= MAX_COLUMN_COUNT
 
             const { nearlyExceedsLimit } = estimateRowSize(mergedMetaData, dialectConfig.dialect);
             if (!nearlyExceedsLimit && !exceedsColumnLimit) {
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same new-table-name case as currentTableData above.
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a new table name has no entry yet.
                 if (!newGroupedByTable[tableName]) {
-                    newGroupedByTable[tableName] = { ...primaryKeys }; // Ensure primary keys exist in new table
+                    newGroupedByTable[tableName] = { ...primaryKeys }; // every split table repeats the primary key
                 }
                 newGroupedByTable[tableName][columnName] = columnDef;
                 Reflect.deleteProperty(unallocatedColumns, columnName);
@@ -703,12 +684,12 @@ export function organizeSplitData(data: DataRow[], splitMetaData: Record<string,
 
             Object.keys(columns).forEach((columnName) => {
                 if (row.hasOwnProperty(columnName)) {
-                    rowDataByTable[tableName][columnName] = row[columnName];
+                    rowDataByTable[tableName][columnName] = row[columnName] as unknown;
                 }
             });
 
             if (Object.keys(rowDataByTable[tableName]).length > 0) {
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- lazy-init on first sight of this key; noUncheckedIndexedAccess isn't set so the type hides the missing-key case.
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key is missing on first sight.
                 if (!groupedData[tableName]) {
                     groupedData[tableName] = [];
                 }
@@ -733,11 +714,8 @@ export function splitInsertData(data: DataRow[], config: DatabaseConfig): DataRo
     return chunks;
 }  
 
-/**
- * Remove characters a SQL text column cannot store, so garbage-byte free text doesn't hard-fail the
- * insert: NUL (illegal in Postgres text) and unpaired UTF-16 surrogates (replaced with U+FFFD, since
- * they can't encode to valid UTF-8). Well-formed text including emoji is unchanged. Opt-in.
- */
+/** One bad byte would fail the insert: Postgres text rejects NUL, and unpaired surrogates have no valid UTF-8 encoding.
+ * Well-formed text, including emoji, is unchanged. */
 export function sanitizeString(value: string): string {
     return value
         .replace(/\u0000/g, "")
@@ -748,21 +726,18 @@ export function getInsertValues(metaData: MetadataHeader, row: DataRow, dialectC
     return createRowBinder(metaData, dialectConfig, databaseConfig, sqlizeValues)(row);
 }
 
-// Bounds the per-column date memo below, so a column of distinct timestamps can't grow it without limit.
+// Stops a column of distinct timestamps growing its memo without limit.
 const DATE_MEMO_LIMIT = 4096;
 
-/** `getInsertValues` for many rows of one table: resolves the column plan once and returns a per-row function. */
+/** Build once per table and reuse for every row: resolving the column plan per row is wasteful. */
 export function createRowBinder(metaData: MetadataHeader, dialectConfig?: DialectConfig, databaseConfig?: DatabaseConfig, sqlizeValues: boolean = false): (row: DataRow) => unknown[] {
     const sanitize = databaseConfig?.sanitizeInvalidChars === true;
-    // Surrogate key is DB-generated, so omit it (Postgres rejects NULL into a BIGSERIAL NOT NULL).
-    // Gated on `surrogateKey`, not just autoIncrement — a genuine AUTO_INCREMENT PK is also
-    // autoIncrement:true and callers legitimately upsert values for it. Insert builders gate the
-    // column list the same way, keeping columns and params aligned.
+    // Omit the generated surrogate: Postgres rejects NULL into a BIGSERIAL. Not gated on autoIncrement alone, as callers may
+    // upsert a real AUTO_INCREMENT PK. Insert builders use the same gate, keeping columns and params aligned.
     const excludeAutoIncrement = databaseConfig?.surrogateKey === true;
     const convert = (value: unknown, meta: ColumnDefinition): unknown => {
       const out = sqlizeValues && dialectConfig ? sqlize(value, meta.type, dialectConfig, databaseConfig) : value;
-      // After value resolution so it covers both raw and sqlized paths. About storability, not
-      // escaping — the driver still parameter-binds.
+      // About what a column can store, not escaping: the driver still binds parameters.
       return sanitize && typeof out === "string" ? sanitizeString(out) : out;
     };
     const plan = Object.entries(metaData)
@@ -770,11 +745,11 @@ export function createRowBinder(metaData: MetadataHeader, dialectConfig?: Dialec
       .map(([column, meta]) => ({
         column,
         meta,
-        // Date conversion is the costliest per value and dates repeat heavily (incl. the dwh_* defaults).
+        // Date conversion is the costliest per value, and dates repeat heavily (including the dwh_* defaults).
         memo: sqlizeValues && meta.type !== null && GROUPINGS.dateGroup.includes(meta.type) ? new Map<string, unknown>() : null,
       }));
     return (row) => plan.map(({ column, meta, memo }) => {
-      let value = row[column];
+      let value: unknown = row[column];
 
       if (value === null || value === undefined) {
         if (meta.calculatedDefault !== undefined) {
@@ -796,8 +771,7 @@ export function createRowBinder(metaData: MetadataHeader, dialectConfig?: Dialec
     });
 }
 
-// One Intl.DateTimeFormat per zone, cached module-level. Construction is ~100× a formatToParts call,
-// so the per-value insert hot path pays it once per zone, not per value. Only runs when sourceTimeZone set.
+// Constructing a formatter costs about 100x a formatToParts call, so pay it once per zone rather than per value.
 const TZ_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
 function tzFormatter(timeZone: string): Intl.DateTimeFormat {
     let f = TZ_FORMATTER_CACHE.get(timeZone);
@@ -812,8 +786,7 @@ function tzFormatter(timeZone: string): Intl.DateTimeFormat {
     return f;
 }
 
-// Minutes `timeZone` is ahead of UTC at the given absolute instant. Host-independent: it reads an
-// EXPLICIT IANA zone via Intl, never the host's local Date methods (which would reintroduce A1).
+// Reads the named zone through Intl; the host's local Date methods would shift values by the host offset (A1).
 function tzOffsetMinutes(utcMs: number, timeZone: string): number {
     const p: Record<string, string> = {};
     for (const part of tzFormatter(timeZone).formatToParts(new Date(utcMs))) p[part.type] = part.value;
@@ -821,10 +794,7 @@ function tzOffsetMinutes(utcMs: number, timeZone: string): number {
     return (asIfUtc - utcMs) / 60000;
 }
 
-// Interpret Y-Mo-D h:mi:se[.frac] as a WALL-CLOCK in `timeZone` and return the matching UTC instant
-// as an ISO string. Two passes so a DST boundary (offset differs either side of the wall time)
-// resolves to one deterministic instant. Uses Date.UTC + Intl only (host-independent). Precision on
-// this converted path is milliseconds.
+// Two passes so a wall-clock near a DST change resolves to one deterministic instant. Precision is milliseconds.
 function zonedWallClockToUtcIso(Y: string, Mo: string, D: string, h: string, mi: string, se: string, frac: string | undefined, timeZone: string): string {
     const ms = frac ? Math.round(parseFloat(frac) * 1000) : 0;
     const naiveUtc = Date.UTC(+Y, +Mo - 1, +D, +h, +mi, +se, ms);
@@ -835,84 +805,62 @@ function zonedWallClockToUtcIso(Y: string, Mo: string, D: string, h: string, mi:
     return new Date(utc).toISOString();
 }
 
-/**
- * Normalise a date/time string for `sqlize` into an ISO-ish form the per-dialect regex rules reduce to
- * the final literal (`T`→space, strip trailing `Z`).
- *
- * CRITICAL (A1): never route a ZONELESS value through `new Date()` — it parses in the process LOCAL
- * zone and toISOString() re-emits UTC, silently shifting the wall-clock by the host offset on non-UTC
- * machines (a corruption UTC-only CI can't see). Only a zone-qualified value (`Z`/`±HH:MM`) is an
- * absolute instant convertible to UTC. `date`/`time` columns keep the wall-clock regardless of zone —
- * converting a zoned value can shift the stored day (`2024-01-15T02:00:00+05:00` into `date` → 2024-01-14).
- */
+/** A1: never pass a zoneless value to `new Date()`. It parses in the host zone and silently shifts the time, which UTC-only
+ * CI can't see. date/time columns ignore the zone too, since converting to UTC can change the stored day. */
 function normalizeDateValue(strValue: string, columnType: string, sourceTimeZone?: string, dialect?: string): string {
     const s = strValue.trim();
     const dateOnly = columnType === "date";
     const timeOnly = columnType === "time";
 
-    // ASP.NET "/Date(<epoch-ms>[±offset])/" — epoch ms is an absolute UTC instant.
+    // ASP.NET "/Date(<epoch-ms>)/": epoch ms is an absolute UTC instant.
     const aspNet = s.includes("/Date(") ? s.match(/\/Date\((\d+)(?:[+-]\d+)?\)\//) : null;
     if (aspNet) {
-        const iso = new Date(parseInt(aspNet[1], 10)).toISOString(); // 2024-01-15T12:00:00.000Z
+        const iso = new Date(parseInt(aspNet[1], 10)).toISOString();
         if (dateOnly) return iso.slice(0, 10);
         if (timeOnly) return iso.slice(11, 19);
         return iso;
     }
 
-    // Zone-qualified datetime → absolute instant, safe to convert to UTC (the zone is explicit, no
-    // local guessing). Never for date/time columns — see the day-shift note above.
+    // An explicit zone makes this an absolute instant, so UTC conversion is safe, except for date/time columns (day shift).
     const hasZone = /\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:Z|[+-]\d{2}:?\d{2})$/.test(s);
     if (hasZone && !dateOnly && !timeOnly) {
-        // A genuine tz-aware column on a dialect whose type STORES the offset (SQL Server `datetimeoffset`,
-        // Postgres `timestamptz`) keeps the original offset rather than normalising to UTC — otherwise the
-        // zone the caller sent is silently lost. Plain `datetime`/`timestamp`, or MySQL (whose `timestamp`
-        // literal rejects an offset), still get the UTC instant. The dialect rules turn `T`→space and, for
-        // a `Z`, strip it (= UTC); an explicit `±HH:MM` survives to the literal.
+        // These types store the offset, so converting to UTC would lose the zone the caller sent.
+        // MySQL rejects an offset in the literal, so it gets the UTC instant.
         if (columnType === "datetimetz" && (dialect === "sqlserver" || dialect === "pgsql")) {
             return s;
         }
         const d = new Date(s);
         if (!isNaN(d.getTime())) return d.toISOString();
-        // Unparseable despite a zone marker — fall through to textual handling.
+        // Unparseable despite its zone marker: fall through to textual handling.
     }
 
-    // Otherwise keep the WALL-CLOCK exactly as written: parse the components textually, never via Date.
+    // Keep the wall-clock as written: read the parts as text, never through Date (A1).
     const dt = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?/);
     if (dt) {
         const [, y, mo, d, h, mi, se, frac] = dt;
-        /* eslint-disable @typescript-eslint/no-unnecessary-condition -- h/mi/se/frac are optional regex capture groups; RegExpMatchArray types every element as `string`, not `string | undefined`, so they genuinely can be undefined at runtime when a group didn't match. */
+        /* eslint-disable @typescript-eslint/no-unnecessary-condition -- optional capture groups can be undefined. */
         if (timeOnly) return h !== undefined ? `${h}:${mi}:${se ?? "00"}${frac ?? ""}` : s;
         if (dateOnly || h === undefined) return `${y}-${mo}-${d}`;
-        // datetime/timestamp/datetimetz, zoneless. If the caller declared the source zone, interpret
-        // this wall-clock in THAT zone and convert to a UTC instant; otherwise preserve the wall-clock
-        // verbatim (no timezone assumed). Neither path involves the host zone.
         if (sourceTimeZone) {
             return zonedWallClockToUtcIso(y, mo, d, h, mi, se ?? "00", frac, sourceTimeZone);
         }
-        // Canonical ISO (with Z) from the SAME digits; the dialect rules reduce it to
-        // 'YYYY-MM-DD HH:MM:SS' with the wall-clock unchanged.
+        // The Z is only for the dialect rules, which strip it; the wall-clock digits are unchanged.
         return `${y}-${mo}-${d}T${h}:${mi}:${se ?? "00"}${frac ?? ""}Z`;
         /* eslint-enable @typescript-eslint/no-unnecessary-condition */
     }
 
-    // A bare time value "HH:MM[:SS]" for a time column.
     if (timeOnly) {
         const tm = s.match(/^(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?/);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- tm[3]/tm[4] are optional regex capture groups (bracket-indexed into the match array); genuinely can be undefined.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- optional capture groups can be undefined.
         if (tm) return `${tm[1]}:${tm[2]}:${tm[3] ?? "00"}${tm[4] ?? ""}`;
     }
 
-    // Unrecognised shape — do NOT risk a local-zone shift; hand the original to the driver/DB.
+    // Unknown shape: let the driver or DB decide rather than risk a local-zone shift.
     return s;
 }
 
-// Kept as its own function, taking a bare `unknown` with no other narrowing in scope.
-// no-base-to-string is correct, not a false positive, about the call site below: excluding
-// "string" from `unknown` via a typeof check still leaves a type that could be a plain object, so
-// stringifying it directly would risk `[object Object]`. This preserves that exact pre-existing
-// behavior (an object reaching a non-JSON column still becomes `[object Object]`, same as before)
-// rather than fixing it — fixing it for real would mean rejecting non-primitive values here the
-// way escapeCopyValue/sqlServerBulkCoerce now do, which is a behavior change this pass didn't make.
+// A separate function because no-base-to-string rejects String() on an `unknown` narrowed in the same scope.
+// An object in a non-JSON column still becomes "[object Object]".
 function stringifyValue(value: unknown): string {
     return String(value);
 }
@@ -920,7 +868,7 @@ function stringifyValue(value: unknown): string {
 interface CompiledRule { regex: RegExp; replace: string }
 const COMPILED_RULES = new WeakMap<SqlizeRule[], Map<string, CompiledRule[]>>();
 
-/** The dialect's sqlize rules that apply to `type`, compiled once instead of per value. */
+/** Compiled once per type instead of per value. */
 function compiledRules(rules: SqlizeRule[], type: string): CompiledRule[] {
     let byType = COMPILED_RULES.get(rules);
     if (!byType) COMPILED_RULES.set(rules, byType = new Map<string, CompiledRule[]>());
@@ -944,11 +892,10 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
             try {
                 if (typeof value === "string") {
                     try {
-                        // Parse first (in case it's a JSON string), store re-stringified
-                        const parsed = JSON.parse(value);
+                        const parsed: unknown = JSON.parse(value);
                         return JSON.stringify(parsed);
                     } catch {
-                        return value; // Not parseable: return original string
+                        return value;
                     }
                 } else if (typeof value === "object") {
                     return JSON.stringify(value);
@@ -963,17 +910,15 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
         
         let strValue = typeof value === "string" ? value : stringifyValue(value);
 
-        // Boolean columns store a canonical 0/1. Without this, a string flag ("true"/"false" as CSV/text
-        // sources deliver) reaches the driver unchanged: MySQL rejects it against TINYINT(1) (`Incorrect
-        // integer value: 'true'`) and distinct strings ("true"/"TRUE"/1) inflate sampled cardinality into
-        // a spurious UNIQUE. Normalise to "1"/"0" — both dialects accept it (MySQL tinyint, PG boolean).
+        // MySQL rejects 'true' for TINYINT(1), and mixed forms ("true"/"TRUE"/1) inflate cardinality into a false UNIQUE.
+        // "1"/"0" is accepted by every dialect.
         if (columnType === "boolean") {
             const b = strValue.trim().toLowerCase();
-            // Absence stays null (matches inference layer's ""/"null" nullish) — a missing flag must not become false.
+            // A missing flag must not become false.
             if (b === "" || b === "null") return null;
             if (b === "1" || b === "true" || b === "t" || b === "yes") return "1";
             if (b === "0" || b === "false" || b === "f" || b === "no") return "0";
-            // Out of domain: leave unchanged so the DB surfaces it rather than coercing.
+            // Unchanged, so the DB reports the bad value instead of us coercing it.
             return strValue;
         }
 
@@ -985,7 +930,6 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
         const isNumberLike = GROUPINGS.intGroup.includes(columnType) || GROUPINGS.specialIntGroup.includes(columnType);
         if (isNumberLike) {
             const normalised = normalizeNumber(value, databaseConfig?.thousandsSeparator, databaseConfig?.decimalSeparator) || strValue;
-            // Round to the column's scale: configured cap, else dialect numeric limit (not an arbitrary low default).
             const precision = databaseConfig?.decimalMaxLength ?? dialectConfig.maxDecimalScale;
             strValue = roundStringDecimal(normalised, precision);
         }
@@ -1005,7 +949,7 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
 }
   
 export function getNextTableName(tableName: string): string {
-    const match = tableName.match(/^(.*?)(__part_(\d+))?$/); // matches `table__part_001`
+    const match = tableName.match(/^(.*?)(__part_(\d+))?$/);
     if (match && match[3]) {
         const baseName = match[1];
         const num = parseInt(match[3], 10) + 1;
@@ -1041,11 +985,8 @@ export async function wait_x_mseconds (x: number) {
     })
 }
 
-// Round a numeric string to `precision` decimals, half-up (away from zero), using digit-string
-// arithmetic only — never float (A4). The old float path (`Math.round(Number(...))`) always truncated
-// downward (currency bias) and lost precision above ~15 significant digits. String carry is exact at
-// any magnitude, so the former `precision > 15` truncation compromise (D-G) is gone. Half-away-from-zero
-// matches MySQL/Postgres numeric rounding.
+// Works on digit strings, never floats, which lose precision above about 15 significant digits (A4).
+// Half away from zero, matching MySQL and Postgres.
 function roundStringDecimal(valueStr: string, precision: number): string {
     if (!valueStr.includes('.')) return valueStr;
 
@@ -1056,7 +997,6 @@ function roundStringDecimal(valueStr: string, precision: number): string {
 
     const [intPart, decimalPartRaw = ""] = body.split('.');
 
-    // Already within the cap — nothing to trim or round.
     if (decimalPartRaw.length <= precision) return valueStr;
 
     const kept = decimalPartRaw.slice(0, precision);
@@ -1066,15 +1006,14 @@ function roundStringDecimal(valueStr: string, precision: number): string {
         return sign + (precision > 0 && kept.length > 0 ? `${intPart}.${kept}` : intPart);
     }
 
-    // Half-up: add 1 in the last kept place by incrementing concatenated integer+kept digits, then
-    // re-split. A carry can grow the integer part or ripple across the decimal point.
+    // Integer and kept digits are incremented as one number, so a carry can cross the decimal point.
     const incremented = incrementDigits(intPart + kept);
     if (precision === 0) return sign + incremented;
     const splitAt = incremented.length - precision;
     return sign + `${incremented.slice(0, splitAt) || "0"}.${incremented.slice(splitAt)}`;
 }
 
-// Add 1 to a non-negative integer represented as a digit string (no float, arbitrary length).
+// String arithmetic, so any length stays exact.
 function incrementDigits(digits: string): string {
     const arr = (digits || "0").split('');
     let i = arr.length - 1;
@@ -1089,14 +1028,13 @@ function incrementDigits(digits: string): string {
 export function generateSafeConstraintName(table: string, column: string, type: 'unique' | 'index' = 'unique'): string {
     const base = `${table}_${column}_${type}`;
 
-    // Keep within the TIGHTEST dialect identifier limit (Postgres, 63 BYTES) so output always passes
-    // escapeIdentifier for every dialect. Measure AND truncate by UTF-8 bytes: a char count can yield
-    // ≤63 chars but >63 bytes for a multibyte (é/CJK) source column, which escapeIdentifier then rejects.
+    // 63 bytes is the tightest identifier limit (Postgres), so the name is valid on every dialect.
+    // Count bytes, not characters: escapeIdentifier rejects a multibyte (é/CJK) name that is over in bytes only.
     if (Buffer.byteLength(base, "utf8") <= 63) return base;
 
-    // Truncate on whole-character boundaries until the byte budget, then append a hash for uniqueness.
+    // Cut on whole characters so none is split; the hash keeps truncated names unique.
     const hash = crypto.createHash('md5').update(base).digest('hex').slice(0, 6);
-    const budget = 63 - hash.length - 1; // room for the "_" separator + hash
+    const budget = 63 - hash.length - 1; // 1 for the "_" separator
     let truncated = "";
     let bytes = 0;
     for (const ch of base) {
@@ -1124,8 +1062,7 @@ export function throwIfFailedResults(results: QueryResult[], action = "operation
           .map(r => `- ${r.table || "Unknown Table"}: ${r.error || "Unknown Error"}`)
           .join("\n");
 
-      // Carry the first failed query's driver error code on the thrown Error so a top-level catch
-      // (autoSQL / autoSQLChunked / stream end) can surface it as QueryResult.errorCode.
+      // Lets a top-level catch report the driver error code as QueryResult.errorCode.
       const err = new Error(message) as Error & { code?: string };
       const withCode = failed.find(r => r.errorCode);
       if (withCode?.errorCode) err.code = withCode.errorCode;

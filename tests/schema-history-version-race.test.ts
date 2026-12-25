@@ -1,8 +1,6 @@
 import { recordMigrationStart } from "../src/helpers/schemaHistory";
 
-// recordMigrationStart computes version = MAX(version)+1 against a UNIQUE(table_name, version)
-// constraint. Under concurrency without a schema lock, two migrations can collide on the same
-// version; the loser must recompute and retry rather than fail.
+// version is MAX(version)+1 under a unique constraint, so without a schema lock two migrations can pick the same one.
 
 function makeDb(insertResults: { success: boolean; error?: string; results?: any[] }[]) {
     let call = 0;
@@ -10,7 +8,7 @@ function makeDb(insertResults: { success: boolean; error?: string; results?: any
         getConfig: () => ({ sqlDialect: "mysql" as const, schema: "s" }),
         runQuery: jest.fn().mockResolvedValue({ success: true }), // sweepStalePending
         runTransaction: jest.fn().mockImplementation(() => Promise.resolve(insertResults[call++])),
-        warn: jest.fn(), // recordMigrationStart now warns when it can't record a start (A19)
+        warn: jest.fn(), // called when a migration start cannot be recorded (A19)
     } as any;
 }
 

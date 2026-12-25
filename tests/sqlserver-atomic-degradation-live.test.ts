@@ -2,10 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-4 slice D (§3.8): the atomic staging-degradation + row-level-history combo (rejectedRowsTable +
-// addHistory) now works on SQL Server. Each PK's before-image capture and its merge run in ONE
-// transaction (via the new SQL Server pkFilter path), so a diverted row leaves neither a data change nor
-// a spurious before-image. Mirrors staging-degradation-history-live (pg/mysql), hardcoded for SQL Server.
+// The before-image and the merge must share one transaction, or a diverted row leaves a false history entry.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -42,10 +39,10 @@ describe("SQL Server atomic degradation + history (live, spec-4 slice D)", () =>
         try {
             const r = await db.autoSQL(TABLE, [{ id: 1, val: 15 }, { id: 2, val: -5 }]);
             expect(r.success).toBe(true);
-            expect(await valOf(1)).toBe(15);   // id=1 updated
-            expect(await valOf(2)).toBe(20);   // id=2 diverted, unchanged
+            expect(await valOf(1)).toBe(15);
+            expect(await valOf(2)).toBe(20);
             expect(await rowCount(rejRef)).toBe(1);
-            expect(await historyIds()).toEqual([{ id: 1, val: 10 }]); // only the changed row's before-image
+            expect(await historyIds()).toEqual([{ id: 1, val: 10 }]);
         } finally { await db.closeConnection(); }
     });
 
@@ -55,10 +52,10 @@ describe("SQL Server atomic degradation + history (live, spec-4 slice D)", () =>
         const mergeSpy = jest.spyOn(db, "getInsertFromStagingQuery").mockReturnValue(failing);
         try {
             const r = await db.autoSQL(TABLE, [{ id: 1, val: 15 }]);
-            expect(r.success).toBe(true);       // degraded: diverted
-            expect(await valOf(1)).toBe(10);    // merge never applied
+            expect(r.success).toBe(true);
+            expect(await valOf(1)).toBe(10);
             expect(await rowCount(rejRef)).toBe(1);
-            expect(await historyIds()).toEqual([]); // before-image shared the failing txn → rolled back
+            expect(await historyIds()).toEqual([]); // rolled back with the failed merge
         } finally { mergeSpy.mockRestore(); await db.closeConnection(); }
     });
 });

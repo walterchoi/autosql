@@ -1,7 +1,4 @@
-/**
- * Internal utility exports — not part of the stable public API.
- * These may change without a semver bump.
- */
+/** Not part of the stable public API: may change without a semver bump. */
 export { predictType, collateTypes } from "./helpers/columnTypes";
 export { predictIndexes } from "./helpers/keys";
 export {

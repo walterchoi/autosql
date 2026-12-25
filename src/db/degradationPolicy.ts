@@ -6,11 +6,7 @@ import { getMetaData, compareMetaData, restrictInferredUniques } from "../helper
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
 
-/**
- * Graceful-degradation collaborator: the shared per-row retry engine plus the direct-insert,
- * staging non-atomic, and staging atomic-per-PK adapters. Keeps a `handler` back-ref since
- * schema widening is worker-dispatched (`configureTables`).
- */
+/** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
     private handler: AutoSQLHandler;
     private db: Database;
@@ -20,26 +16,20 @@ export class DegradationPolicy {
         this.db = db;
     }
 
-    /**
-     * Per-row fallback for the direct-insert path: retry each row of a failed batch, widening the
-     * schema between rounds, and divert still-failing rows to `rejectedRowsTable`. The failed batch
-     * ran as a transaction and rolled back, so re-inserting every row cannot double-insert.
-     */
+    /** Re-inserting every row cannot double-insert: the failed batch ran as a transaction and rolled back. */
     async applyPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
             if (allInsertResults[i]?.success) continue;
             const input = insertInput[i];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- insertInput[i] is a bracket-indexed lookup (noUncheckedIndexedAccess isn't set); insertInput/allInsertResults aren't statically provable to stay the same length.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the two arrays may differ in length
             if (!input?.data?.length || !input.metaData) {
-                // Nothing to retry per-row (no rows/metadata) — surface the original failure.
                 throwIfFailedResults([allInsertResults[i]], "data insert queries");
                 continue;
             }
             const insertType = input.insertType ?? config.insertType ?? 'UPDATE';
-            // Preserve already-resolved key columns during widening re-inference so it can't re-infer
-            // different keys for the failed rows.
+            // Keeps widening re-inference from picking different keys for the failed rows.
             const primaryKey = Object.keys(input.metaData).filter(col => input.metaData[col].primary);
             this.db.warn(`autoSQL: batch insert for '${input.table}' failed (${allInsertResults[i]?.error ?? 'unknown error'}); retrying per-row with schema widening, diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
             const { inserted } = await this.perRowInsertWithRetry(
@@ -51,11 +41,7 @@ export class DegradationPolicy {
         return allInsertResults;
     }
 
-    /**
-     * Insert `rows` one at a time after a bulk insert failed, widening the table between rounds to
-     * fit whatever failed (up to `maxRetries`). Rows still failing divert to `rejectedRowsTable`, or
-     * this throws. Shared by the streaming end() flush and the direct-insert path.
-     */
+    /** Rows still failing after `maxRetries` rounds go to `rejectedRowsTable`; without one, this throws. */
     async perRowInsertWithRetry(
         table: string,
         rows: DataRow[],
@@ -76,13 +62,10 @@ export class DegradationPolicy {
             const failures: { row: DataRow; error: string }[] = [];
 
             for (const row of pendingRows) {
-                // Pre-sqlize like the bulk path (separators, decimal rounding, timezone, booleans)
-                // instead of binding raw — otherwise a locale-formatted number could never land here.
+                // Sqlize as the bulk path does: bound raw, a locale-formatted number could never land.
                 const normalisedRow = getInsertValues(workingMeta, row, this.db.getDialectConfig(), this.db.getConfig(), true);
                 const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], workingMeta, insertType);
-                // Single attempt: this loop already retries across rounds, so the internal retry is
-                // redundant — and for "INSERT" (non-idempotent) could duplicate a row whose ambiguous
-                // failure actually applied server-side (A15).
+                // Single attempt: an internal retry of an INSERT could duplicate a row whose ambiguous failure had applied (A15).
                 const result = await this.db.runQuery(insertQ, 1);
                 if (result.success) {
                     totalInserted += result.affectedRows ?? 1;
@@ -91,13 +74,11 @@ export class DegradationPolicy {
                 }
             }
 
-            // Assign before the break: a fully successful round must leave pendingRows empty, or
-            // those rows would be diverted as "rejects" below.
+            // Assign before the break, or rows that landed in a fully successful round would be diverted as rejects.
             pendingRows = failures.map(f => f.row);
             if (pendingRows.length === 0) break;
 
             if (round < maxRetries) {
-                // Widen the schema to fit the rows that failed, then loop retries only those rows.
                 const failedMeta = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey), workingMeta, config);
                 const { changes, updatedMetaData } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
                 if (tableChangesExist(changes)) {
@@ -125,9 +106,7 @@ export class DegradationPolicy {
                     config, table,
                     pendingRows.map(row => ({ row, error: 'failed after max retries' }))
                 );
-                // Fail loud if the divert itself fails (bootstrap or insert). runTransaction returns
-                // {success:false} rather than throwing, so an unchecked result would let rows vanish
-                // while the load reported success — the exact loss rejectedRowsTable prevents (A5).
+                // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
                 const divert = bootstrap.success ? await this.db.runTransaction([rejQ]) : bootstrap;
                 if (!divert.success) {
                     throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
@@ -138,24 +117,18 @@ export class DegradationPolicy {
             }
         }
 
-        // `rejected` is the set of rows diverted to rejectedRowsTable (empty when all rows landed).
-        // The staging path uses it to compensate row-level history for rows that never merged.
         return { inserted: totalInserted, rejected: pendingRows };
     }
 
-    /**
-     * Per-row fallback for the STAGING path without row-level history. The atomic merge rolled back,
-     * so nothing from the failed table landed; re-run its rows as upserts to match merge semantics.
-     */
+    /** The atomic merge rolled back, so nothing landed; rows re-run as upserts to match merge semantics. */
     async applyStagingPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
             if (allInsertResults[i]?.success) continue;
             const input = insertInput[i];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- insertInput[i] is a bracket-indexed lookup (noUncheckedIndexedAccess isn't set); insertInput/allInsertResults aren't statically provable to stay the same length.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the two arrays may differ in length
             if (!input?.data?.length || !input.metaData) {
-                // Nothing to retry per-row — surface the original failure.
                 throwIfFailedResults([allInsertResults[i]], 'insert from staging table queries');
                 continue;
             }
@@ -170,11 +143,8 @@ export class DegradationPolicy {
         return allInsertResults;
     }
 
-    /**
-     * Per-PK fallback for the atomic history path: [before-image, single-PK merge] in ONE
-     * transaction, so a constraint violation rolls back with no history and no data. No widening
-     * here — `configureTables` already fitted the schema, so a failure is a data problem.
-     */
+    /** Before-image and merge share ONE transaction per PK, so a violation leaves neither history nor data.
+     * No widening: `configureTables` already fitted the schema, so a failure is a data problem. */
     async perPkAtomicStagingMerge(input: InsertInput, stagingInput: InsertInput, historyInput?: InsertInput): Promise<QueryResult> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
@@ -194,7 +164,7 @@ export class DegradationPolicy {
             if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
             group.push(this.db.getInsertFromStagingQuery(stagingInput, undefined, undefined, pkFilter));
             const result = await this.db.runTransaction(group);
-            if (result.success) inserted += 1; // one data row per PK landed (history rows aren't counted)
+            if (result.success) inserted += 1; // history rows aren't counted
             else rejected.push(row);
         }
 
@@ -208,8 +178,7 @@ export class DegradationPolicy {
                     buildInsertRejectedRowsQuery(config, input.table, rejected.map(row => ({ row, error: 'failed to merge after per-row retry' })))
                   ])
                 : bootstrap;
-            // Fail loud if the divert itself fails — otherwise rows vanish while the load reports
-            // success (A5). runTransaction returns {success:false} rather than throwing, so check it.
+            // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
             if (!divert.success) {
                 throw new Error(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
             }

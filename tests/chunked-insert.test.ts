@@ -1,20 +1,9 @@
-/**
- * Tests for autoSQLChunked.
- *
- * Because autoSQLChunked orchestrates several async methods on AutoSQLHandler
- * that require a live database connection, we test it by mocking the internal
- * methods — verifying call counts and sequencing rather than SQL output.
- */
+/** autoSQLChunked needs a live connection, so the handler's internals are mocked and only call counts and order are checked. */
 import { AutoSQLHandler } from "../src/db/autosql";
 import type { InsertInput, QueryResult } from "../src/config/types";
 import type { Database } from "../src/db/database";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/** Minimal passing QueryResult */
 const OK: QueryResult = {
     start: new Date(),
     end: new Date(),
@@ -24,7 +13,6 @@ const OK: QueryResult = {
     results: []
 };
 
-/** Build a minimal fake InsertInput */
 function makeInsertInput(table: string, data: Record<string, any>[]): InsertInput {
     return {
         table,
@@ -37,16 +25,11 @@ function makeInsertInput(table: string, data: Record<string, any>[]): InsertInpu
     };
 }
 
-/** Async generator that yields each array in `chunks` */
 async function* makeChunks(chunks: Record<string, any>[][]): AsyncIterable<Record<string, any>[]> {
     for (const chunk of chunks) {
         yield chunk;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Build a minimal mock Database
-// ---------------------------------------------------------------------------
 
 function buildMockDb(overrides: Partial<Database> = {}): Database {
     return {
@@ -64,8 +47,7 @@ function buildMockDb(overrides: Partial<Database> = {}): Database {
             insertStack: 100,
             insertType: "UPDATE" as const,
         } as any),
-        // Subsequent chunks re-infer to detect schema drift; they compare against the locked schema
-        // using the dialect config.
+        // Later chunks are compared against the locked schema using the dialect config.
         getDialectConfig: () => MYSQL_CONFIG,
         updateSchema: jest.fn(),
         log: jest.fn(),
@@ -77,10 +59,6 @@ function buildMockDb(overrides: Partial<Database> = {}): Database {
     } as unknown as Database;
 }
 
-// ---------------------------------------------------------------------------
-// Tests: basic chunked flow (non-staging)
-// ---------------------------------------------------------------------------
-
 describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
     let handler: AutoSQLHandler;
     let mockDb: Database;
@@ -89,7 +67,6 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
         mockDb = buildMockDb();
         handler = new AutoSQLHandler(mockDb as any);
 
-        // Stub internal methods
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
@@ -151,7 +128,6 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
             makeChunks([[{ id: 1 }], chunk2])
         );
 
-        // The second insertData call should carry chunk2 as its data
         expect(secondCallInput![0].data).toBe(chunk2);
     });
 
@@ -161,7 +137,7 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
             "users",
             makeChunks([[{ id: 1 }], [{ id: 2 }]])
         );
-        expect(result.affectedRows).toBe(10); // 5 per chunk × 2 chunks
+        expect(result.affectedRows).toBe(10);
     });
 
     test("returns success: false with error message when prepareInsertData throws", async () => {
@@ -188,9 +164,8 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
     });
 
     test("forwards early termination to the source chunks iterator (cursor/stream cleanup)", async () => {
-        // The load fails on the 2nd chunk, abandoning the source iterator mid-stream. Since the
-        // first-chunk peek takes over manual iteration, the source's own `return()` (its cleanup hook)
-        // must still be invoked — otherwise a DB-cursor/stream-backed `chunks` would leak.
+        // The first-chunk peek takes over manual iteration, so the source's own `return()` must still be called
+        // or a DB cursor behind `chunks` would leak.
         let calls = 0;
         (handler as any).insertData = jest.fn().mockImplementation(async () => {
             if (++calls === 2) throw new Error("boom on chunk 2");
@@ -211,13 +186,9 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
 
         const result = await handler.autoSQLChunked("users", source);
         expect(result.success).toBe(false);
-        expect(ret).toHaveBeenCalled(); // source cleanup ran despite the early abort
+        expect(ret).toHaveBeenCalled();
     });
 });
-
-// ---------------------------------------------------------------------------
-// Tests: advisory lock integration in autoSQLChunked
-// ---------------------------------------------------------------------------
 
 describe("autoSQLChunked — advisory lock sequencing", () => {
     let handler: AutoSQLHandler;
@@ -281,13 +252,9 @@ describe("autoSQLChunked — advisory lock sequencing", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// Tests: autoSQLChunked does not call acquireSchemaLock when useSchemaLock: false
-// ---------------------------------------------------------------------------
-
 describe("autoSQLChunked — lock skipped when useSchemaLock: false", () => {
     test("acquireSchemaLock is NOT called when useSchemaLock is false", async () => {
-        const mockDb = buildMockDb(); // useSchemaLock: false
+        const mockDb = buildMockDb();
         const handler = new AutoSQLHandler(mockDb as any);
 
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([

@@ -3,10 +3,8 @@ import { generateSafeConstraintName } from "../src/helpers/utilities";
 import { Database } from "../src/db/database";
 import { MySQLDatabase } from "../src/db/mysql";
 
-// C7 (BYOD hardening): an over-long identifier — a source-derived table/column name, or an
-// autosql-derived staging/history name built from it — must fail LOUDLY with a clear error rather
-// than be emitted (MySQL dies mid-load) or, worse, SILENTLY TRUNCATED by Postgres (which can collide
-// two distinct names). Limits: MySQL 64 chars, Postgres 63 BYTES, SQL Server 128 chars.
+// Postgres silently truncates a long name, which can make two names collide, and MySQL dies mid-load (C7).
+// Limits: MySQL 64 characters, Postgres 63 bytes, SQL Server 128 UTF-16 units.
 
 const name = (n: number) => "a".repeat(n);
 
@@ -30,12 +28,12 @@ describe("escapeIdentifier — length validation (C7)", () => {
     });
 
     test("Postgres is measured in BYTES (a multibyte name under 63 chars can still exceed 63 bytes)", () => {
-        // 32 × "é" = 32 characters but 64 UTF-8 bytes → over the 63-byte Postgres limit.
+        // 32 characters but 64 UTF-8 bytes, over Postgres's 63-byte limit.
         const multibyte = "é".repeat(32);
         expect(multibyte.length).toBe(32);
         expect(Buffer.byteLength(multibyte, "utf8")).toBe(64);
         expect(() => escapeIdentifier(multibyte, "pgsql")).toThrow(/64 bytes\) exceeds the 63-byte identifier limit/);
-        // The same 32-char name is fine on MySQL (character-counted, well under 64).
+        // MySQL counts characters, so 32 is well under its 64.
         expect(() => escapeIdentifier(multibyte, "mysql")).not.toThrow();
     });
 
@@ -45,11 +43,10 @@ describe("escapeIdentifier — length validation (C7)", () => {
         expect(escapeIdentifier("my_col", "sqlserver")).toBe("[my_col]");
     });
 
-    // §3 — the limit is counted the way each dialect counts it, so a legal international name isn't
-    // false-rejected. An astral char (emoji) is 2 UTF-16 code units but 1 MySQL character.
+    // Each dialect counts its own way: an emoji is 2 UTF-16 units but only 1 MySQL character.
     test("§3 MySQL counts CODE POINTS (an astral-char name within 64 chars is accepted)", () => {
         expect([..."😀".repeat(40)].length).toBe(40);
-        expect("😀".repeat(40).length).toBe(80); // UTF-16 code units — the naive count that used to reject
+        expect("😀".repeat(40).length).toBe(80); // UTF-16 units: counting these would wrongly reject the name
         expect(() => escapeIdentifier("😀".repeat(40), "mysql")).not.toThrow();
         expect(() => escapeIdentifier("😀".repeat(65), "mysql")).toThrow(); // 65 code points > 64
     });
@@ -63,17 +60,15 @@ describe("escapeIdentifier — length validation (C7)", () => {
     });
 });
 
-// §1 — the CONTRACT: generateSafeConstraintName's output must always be escapable for every dialect
-// (it used to truncate by chars while escapeIdentifier rejects pg by bytes, so a multibyte column
-// produced a name the helper itself made "safe" but escapeIdentifier then threw on).
+// Truncating by characters isn't enough, because Postgres rejects by bytes and would refuse the "safe" name (C7).
 describe("generateSafeConstraintName output is always escapable (C7 §1)", () => {
     const adversarial = [
-        "a".repeat(80),            // long ASCII
+        "a".repeat(80),
         "é".repeat(60),            // 2-byte multibyte
         "名".repeat(40),           // 3-byte CJK
         "😀".repeat(30),           // 4-byte astral
-        "café_" + "x".repeat(60),  // mixed
-        "a".repeat(63),            // ASCII boundary
+        "café_" + "x".repeat(60),
+        "a".repeat(63),
     ];
     for (const dialect of ["mysql", "pgsql", "sqlserver"] as const) {
         for (const col of adversarial) {
@@ -85,7 +80,7 @@ describe("generateSafeConstraintName output is always escapable (C7 §1)", () =>
     }
 });
 
-// §2 — the derived staging/history name (not the base) is what overflows; the check must fire on it.
+// The base name fits, and only the derived staging name overflows.
 describe("derived staging names enforce the identifier limit (C7 §2)", () => {
     const mk = (d: "mysql" | "pgsql") => Database.create({ sqlDialect: d, host: "h", user: "u", password: "p", database: "db", schema: "s" });
     test("mysql: a 55-char base (legal alone) overflows temp_staging__ (69>64) and throws", () => {
@@ -99,8 +94,7 @@ describe("derived staging names enforce the identifier limit (C7 §2)", () => {
     });
 });
 
-// §4 — the MySQL advisory-lock key (a bound param, so it bypasses escapeIdentifier) has its own
-// 64-char GET_LOCK limit; a long BYOD table must not silently break lock acquisition.
+// The lock key is a bound parameter, so escapeIdentifier never checks it, and GET_LOCK has its own 64-character limit (C7).
 describe("MySQL advisory-lock key stays within GET_LOCK's 64-char limit (C7 §4)", () => {
     const key = (t: string) => (MySQLDatabase as any).schemaLockKey(t) as string;
     test("short table → raw key", () => {
@@ -109,20 +103,20 @@ describe("MySQL advisory-lock key stays within GET_LOCK's 64-char limit (C7 §4)
     test("long table → stable hashed key ≤ 64 chars", () => {
         const t = "t".repeat(60);
         expect(key(t).length).toBeLessThanOrEqual(64);
-        expect(key(t)).toBe(key(t)); // deterministic
+        expect(key(t)).toBe(key(t));
         expect(key(t).startsWith("autosql_schema__")).toBe(true);
     });
     test("two different long tables get different keys (no collision)", () => {
         expect(key("a".repeat(60))).not.toBe(key("b".repeat(60)));
     });
     test("measures/slices by code points — an astral table within 64 chars is NOT truncated", () => {
-        // 40 emoji + "autosql_schema__" (16) = 56 CODE POINTS (≤64), though 96 UTF-16 units.
+        // 40 emoji plus the 16-character prefix is 56 code points, under 64, though it is 96 UTF-16 units.
         const t = "😀".repeat(40);
         const k = key(t);
-        expect(k).toBe(`autosql_schema__${t}`); // not hashed/truncated
-        // A longer one IS truncated, but never leaves a lone surrogate (slice on char boundaries).
+        expect(k).toBe(`autosql_schema__${t}`);
+        // Cutting by UTF-16 unit could split an emoji and leave a lone surrogate.
         const long = key("😀".repeat(60));
         expect([...long].length).toBeLessThanOrEqual(64);
-        expect(long).not.toMatch(/�/); // no replacement char from a split pair
+        expect(long).not.toMatch(/�/);
     });
 });

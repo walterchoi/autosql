@@ -1,8 +1,6 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 
-// R5: the driver connection-pool size was hardcoded to 5 (MySQL connectionLimit / Postgres max),
-// which bottlenecks parallel/worker loads. It is now configurable via `connectionLimit` (default 5).
-// The pool is created lazily, so this does not require a live query.
+// The pool is created lazily, so this needs no live query (R5).
 
 Object.values(DB_CONFIG).forEach((config) => {
     describe(`configurable connection pool (${config.sqlDialect.toUpperCase()}) — R5`, () => {

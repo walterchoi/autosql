@@ -1,11 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// A18: a stream's staging columns are fixed at creation (from the first chunk). A key that first
-// appears in a LATER row/chunk had no column to land in and was SILENTLY DROPPED (data loss). It must
-// now fail loud, and the first chunk's columns come from the UNION of its rows (not just row[0]).
+// Staging columns are fixed by the first chunk, so a key that first appears later must fail loudly, not be dropped (A18).
 
-// Streaming is deferred on SQL Server (D-F).
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect !== "sqlserver")
     .forEach((config) => {
@@ -32,9 +29,9 @@ Object.values(DB_CONFIG)
 
             test("the first chunk's columns are the UNION of its rows (a later row in chunk 1 isn't dropped)", async () => {
                 const handle: any = await db.openStream(TABLE);
-                // 'b' first appears in the 2nd row of the FIRST chunk — it must still become a column.
+                // 'b' is missing from the first row, so columns must come from every row of the first chunk.
                 await handle.write([{ id: 1, a: "x" }, { id: 2, a: "y", b: "z" }]);
-                await handle.abort(); // don't need to merge; the write succeeding proves 'b' was accepted
+                await handle.abort(); // no merge needed: the write succeeding shows 'b' was accepted
             });
         });
     });

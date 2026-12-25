@@ -31,7 +31,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             db = Database.create(config);
             await db.establishConnection();
             
-            // Create the initial table
             const queries = db.createTableQuery(TEST_TABLE_NAME, BASE_COLUMNS);
             for (const query of queries) {
                 await db.runQuery(query);
@@ -68,7 +67,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         test("Generate and execute ALTER TABLE query - Modify primary key (if enabled)", async () => {
-            if (!config.updatePrimaryKey) return; // Skip if auto primary key updates are disabled
+            if (!config.updatePrimaryKey) return;
         
             const queries = await db.alterTableQuery(TEST_TABLE_NAME, MODIFIED_COLUMNS_1, MODIFIED_COLUMNS_2);
             expect(Array.isArray(queries)).toBe(true);

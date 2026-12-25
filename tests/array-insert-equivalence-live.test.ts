@@ -3,9 +3,8 @@ import type { DataRow, DatabaseConfig, MetadataHeader, QueryInput } from "../src
 import { DB_CONFIG } from "./utils/testConfig";
 import { SQLSERVER_TEST_CONFIG } from "./utils/allDialects";
 
-// Staging batches are bound as arrays on Postgres (unnest) and SQL Server (OPENJSON). That must be
-// indistinguishable from one placeholder per cell: same stored value, or same database error, for every
-// column type, including types autosql never creates but an existing table may have.
+// Array binding (unnest, OPENJSON) must store the same value or raise the same error as one placeholder per cell,
+// even for column types autosql never creates but an existing table may have.
 
 const VALUES = [
     null, "0", "1", "-7", "128", "3000000000", "99999999999999999999", "1.5", "2.345", "-0.005", "1e-7", "1E+3", "1.23e10", " 5 ", "NaN", "Infinity",
@@ -48,7 +47,7 @@ describe.each(CASES)("array-bound staging insert — $config.sqlDialect (live)",
     });
 
     const outcome = async (query: QueryInput) => {
-        const r = await db.runQuery(query, 1); // one attempt: conversion errors would otherwise be retried with waits
+        const r = await db.runQuery(query, 1); // conversion errors would otherwise be retried with waits
         const rows = r.success ? await exec(`SELECT n, v FROM ${ref} ORDER BY n`) : [];
         if (r.success) await exec(`DELETE FROM ${ref}`);
         return r.success ? { rows, affected: r.affectedRows } : { error: r.error, code: r.errorCode };
@@ -71,7 +70,7 @@ describe.each(CASES)("array-bound staging insert — $config.sqlDialect (live)",
             if ("rows" in expected) { stored++; accepted.push([String(accepted.length), value]); }
         }
         expect(stored).toBeGreaterThan(1); // null plus at least one real value, or the comparison is vacuous
-        // And all accepted values together, so columns and rows can't be transposed.
+        // All accepted values together, so transposed columns or rows would show up.
         const query = build(accepted);
         if (!query) throw new Error("batch unexpectedly refused");
         expect(await outcome(query)).toEqual(await outcome(db.getInsertStatementQuery(TABLE, accepted as unknown as DataRow[], meta, "INSERT")));

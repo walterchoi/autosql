@@ -1,8 +1,6 @@
 import { Database } from "../src/db/database";
 
-// runWithSchema replaces the old updateSchema(this.config.schema) mutation. Concurrent
-// schema-scoped operations on one Database instance must each see their own schema across
-// await points, without corrupting the shared instance config.
+// Concurrent operations share one Database instance, so a schema kept on its config would leak between them.
 
 describe("per-operation schema context", () => {
     const makeDb = () =>

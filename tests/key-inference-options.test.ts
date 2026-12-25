@@ -3,14 +3,12 @@ import { getMetaData } from "../src/helpers/metadata";
 import { validateConfig } from "../src/helpers/utilities";
 import type { DataRow, DatabaseConfig, MetadataHeader } from "../src/config/types";
 
-// Key-inference quality options (3.2.0): extendHintWithUniqueId, excludeKeyCandidates,
-// minRowsForKeyInference. Every one defaults to today's behaviour; the existing
-// predict-indexes*.test.ts files pin that and are unchanged.
+// Every option must default to off, which the predict-indexes*.test.ts files pin.
 
 const primaryColumnsOf = (result: MetadataHeader): string[] =>
     Object.entries(result).filter(([, c]) => c.primary).map(([name]) => name).sort();
 
-// A Sprout-shaped batch: one connection (constant), a unique id, a unique metric, a few categoricals.
+// One connection (constant), a unique id, a unique metric and a few categoricals.
 function tenantBatch(): { headers: MetadataHeader; data: DataRow[] } {
     const headers: MetadataHeader = {
         connection: { type: "varchar", length: 36, allowNull: false },
@@ -47,7 +45,7 @@ describe("extendHintWithUniqueId", () => {
         const withId = predictIndexes(headers, undefined, ["connection"], data, undefined, undefined, { extendHintWithUniqueId: true });
         expect(primaryColumnsOf(withId)).toEqual(["connection", "row_id"]);
 
-        // No id-named unique column: the 3.1.0 guarantee holds, the metric is NOT dragged into the key.
+        // A unique metric must not be dragged into the key just because there is no id column.
         const { sessions, connection } = headers;
         const metricOnly = predictIndexes({ connection, sessions }, undefined, ["connection"], data, undefined, undefined, { extendHintWithUniqueId: true });
         expect(primaryColumnsOf(metricOnly)).toEqual(["connection"]);
@@ -89,10 +87,10 @@ describe("excludeKeyCandidates", () => {
 
     test("an excluded unique column is never picked as the single key (shortest-name tie broken by exclusion)", () => {
         const { headers, data } = withCiphertext();
-        // Unexcluded, the integer-first rule picks qty; excluding qty must move on, not pick payload by accident...
+        // Integers are picked first, so `qty` wins when nothing is excluded.
         expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data))).toEqual(["qty"]);
         const result = predictIndexes(headers, undefined, undefined, data, undefined, undefined, { excludeKeyCandidates: ["qty", "payload"] });
-        // ...and with every unique column excluded the composite search takes over, from non-excluded columns only.
+        // With every unique column excluded, the composite search takes over using only the columns left.
         expect(primaryColumnsOf(result)).toEqual(["day", "region"]);
     });
 

@@ -4,9 +4,7 @@ import type { DatabaseConfig } from "../src/config/types";
 
 const CRASH_WORKER = resolve(process.cwd(), "tests", "fixtures", "crashWorker.js");
 
-// A8: the config handed to a worker goes through structured clone, which cannot serialise functions or
-// live handles. A configured `logger` (or a live sshClient/sshStream) threw DataCloneError synchronously
-// and crashed the default-on worker path. The pool now strips those fields before spawning.
+// Structured clone throws on functions and live handles such as `logger` or sshClient, crashing the worker path (A8).
 describe("worker config is cloneable (A8)", () => {
     test("stripNonCloneable removes functions/live handles, keeps everything else", () => {
         const cfg: Partial<DatabaseConfig> = {
@@ -20,8 +18,7 @@ describe("worker config is cloneable (A8)", () => {
         expect(s.sshStream).toBeUndefined();
     });
 
-    // A plain-JS caller can pass null/undefined despite the TS type — the early-return guard this
-    // function opens with was never actually exercised.
+    // A plain JS caller can pass null despite the type.
     test("outlier: null returns null unchanged, not a throw on the destructure", () => {
         expect(stripNonCloneable(null as any)).toBeNull();
     });
@@ -31,7 +28,7 @@ describe("worker config is cloneable (A8)", () => {
     });
 
     test("a pool spawns and runs a task even when the config carries a logger (no DataCloneError)", async () => {
-        // Pre-fix, constructing the Worker with { workerData: { dbConfig: { logger } } } throws synchronously.
+        // Without stripping, constructing the Worker throws synchronously.
         const pool = new WorkerPool(2, { sqlDialect: "pgsql", host: "x", logger: console }, CRASH_WORKER);
         try {
             const r = await pool.runTask("ok", "hello");
@@ -43,13 +40,12 @@ describe("worker config is cloneable (A8)", () => {
         }
     });
 
-    // A14: close() asks each worker to close its DB connections (graceful) before terminating, so pooled
-    // server-side connections aren't leaked. The fixture acks the handshake, so close resolves promptly.
+    // Terminating a worker without this handshake leaks its pooled server-side connections (A14).
     test("close() completes the graceful-shutdown handshake", async () => {
         const pool = new WorkerPool(2, { sqlDialect: "pgsql", host: "x" }, CRASH_WORKER);
         await pool.runTask("ok", "a");
         const start = Date.now();
         await pool.close(2000);
-        expect(Date.now() - start).toBeLessThan(1500); // acked, didn't wait out the grace timeout
+        expect(Date.now() - start).toBeLessThan(1500); // did not wait for the grace timeout
     });
 });

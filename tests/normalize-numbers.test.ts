@@ -1,7 +1,6 @@
 import { normalizeNumber } from "../src/helpers/utilities";
 
 describe("normalizeNumber function", () => {
-    /** ✅ Valid Number Formats */
     test("correctly normalizes US format with comma thousands and decimal point", () => {
         expect(normalizeNumber("1,234,567.89")).toBe("1234567.89");
         expect(normalizeNumber("1,000.50")).toBe("1000.50");
@@ -58,7 +57,6 @@ describe("normalizeNumber function", () => {
         expect(normalizeNumber("-127")).toBe("-127");
     });
 
-    /** ❌ Invalid Number Formats */
     test("returns null for mixed separators", () => {
         expect(normalizeNumber("1,234.567.89")).toBe(null);
         expect(normalizeNumber("1.234,567.89")).toBe(null);
@@ -81,7 +79,6 @@ describe("normalizeNumber function", () => {
         expect(normalizeNumber("")).toBe(null);
     });
 
-    /** ✅ Special Cases */
     test("keeps numbers unchanged when there are no separators", () => {
         expect(normalizeNumber("1000")).toBe("1000");
         expect(normalizeNumber("123456789")).toBe("123456789");
@@ -89,7 +86,7 @@ describe("normalizeNumber function", () => {
 
     test("handles large numbers correctly", () => {
         expect(normalizeNumber("9,223,372,036,854,775,807")).toBe("9223372036854775807"); // Max bigint
-        expect(normalizeNumber("9.223.372.036.854.775.807")).toBe("9223372036854775807"); // Max bigint EU
+        expect(normalizeNumber("9.223.372.036.854.775.807")).toBe("9223372036854775807");
     });
 
     test("handles floating point precision correctly", () => {

@@ -3,9 +3,7 @@ import { GROUPINGS } from "../config/groupings";
 import { normalizeNumber, setToArray } from "./utilities";
 import type { ColumnDefinition } from "../config/types";
 
-// Verified (by a minimal repro before relying on this): excluding a case from `unknown` and then
-// calling String() in that SAME function scope trips no-base-to-string; calling String() inside a
-// SEPARATE function that takes a fresh `unknown` parameter, as here, does not.
+// A separate function because no-base-to-string rejects String() on an `unknown` narrowed in the same scope.
 function stringifyUnknown(v: unknown): string {
     return String(v);
 }
@@ -18,22 +16,17 @@ function textTypeForLength(length: number): string {
     throw new Error("data_too_long: Data is too long for longtext field");
 }
 
-/**
- * True when the first few characters rule out every non-text pattern in REGEX_PATTERNS, so the regex
- * chain can be skipped. Only a filter: false means "run the chain", never "not text".
- */
+/** A filter to skip the slow regex chain: false means "run the chain", never "not text". */
 function isPlainText(s: string): boolean {
     if (s.length === 0) return false;
-    const c = s.charCodeAt(0) | 32; // ASCII lower-case
+    const c = s.charCodeAt(0) | 32;
     if (c < 97 || c > 122 || s.charCodeAt(0) < 65) return false;
-    // Letter-led candidates: true/false, and "Mon Jan 01 2024 …" / "Jan 01, 2024 …" (space at index 3).
+    // These could still be a boolean or a date: true/false, "Mon Jan 01 2024 ..." and "Jan 01, 2024 ..." (space at index 3).
     if (s.charCodeAt(3) === 32) return false;
     return !((c === 116 && s.length === 4) || (c === 102 && s.length === 5));
 }
 
-// Using regex, when provided a data point, predict what data type this will be.
-// thousandsSeparator/decimalSeparator disambiguate locale-specific number formats (e.g.
-// whether "1.000" is 1 or 1000) — see normalizeNumber. Omit both to use the auto-heuristic.
+// Pass both separators to settle a value like "1.000" (1 or 1000); omit both to use the heuristic in normalizeNumber.
 export function predictType(data: unknown, thousandsSeparator?: string, decimalSeparator?: string, onAmbiguousSeparator?: () => void): string | null {
     try {
         if(data === undefined || data === null) {
@@ -43,16 +36,13 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
         let strData : string | null = null;
         let json : boolean = false;
 
-        // Fast path for native JS scalars: a boolean/finite-number is unambiguous, so skip the
-        // stringify + regex chain + normalizeNumber the string path runs for every value — the
-        // dominant per-value inference cost. Non-finite numbers, Dates, objects and strings still
-        // take the full string path.
+        // Native scalars are unambiguous, so skip the string path: it dominates per-value inference cost.
         if (typeof data === "boolean") {
             return "boolean";
         }
         if (typeof data === "number" && Number.isFinite(data)) {
             strData = String(data);
-            // A huge integer can stringify as "1e+21" — check exponential form first.
+            // A huge integer can stringify as "1e+21", so exponential form is checked first.
             if (/[eE]/.test(strData)) {
                 currentType = "exponent";
             } else if (Number.isInteger(data)) {
@@ -63,9 +53,8 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
         } else {
         if (typeof data === "object") {
             strData = JSON.stringify(data);
-            // Serialised objects/arrays are valid JSON by construction; no other pattern starts { or [.
-            // (A Date serialises to a quoted string, so it still takes the full path.)
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- JSON.stringify returns undefined when a toJSON() does, despite its declared type.
+            // Serialised objects and arrays are always valid JSON. A Date serialises to a quoted string, so it takes the full path.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- JSON.stringify returns undefined when toJSON() does.
             if ((strData?.[0] === "{" || strData?.[0] === "[") && strData.length <= 4294967295) return "json";
         } else if (typeof data === "string") {
             strData = data
@@ -73,9 +62,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
             strData = stringifyUnknown(data);
         }
         if (isPlainText(strData)) return textTypeForLength(strData.length);
-        // Gate the JSON.parse attempt on the first char (`[`/`{`/`"`) instead of always trying it:
-        // behaviour-identical since only those shapes can parse, but skips the try/catch exception
-        // throw (slow in V8) that a non-JSON string triggered on every value otherwise.
+        // Only parse what could be JSON: a throw for every ordinary string is slow in V8.
         if (/^\s*[[{"]/.test(strData)) {
             try {
                 JSON.parse(strData);
@@ -83,8 +70,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
             } catch {}
         }
 
-        // Fidelity: a digit string with a leading zero ("007", "07030", phone numbers) is an
-        // identifier, not a number — coercing to int would drop the leading zeros. Keep as text.
+        // A leading zero ("007", "07030", phone numbers) means an identifier; an int would drop the zeros.
         if (/^-?0[0-9]+$/.test(strData)) {
             return "varchar";
         }
@@ -118,7 +104,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
         } else {
             currentType = "varchar";
         }
-        } // end string path (native number/boolean took the fast path above)
+        }
 
         if (currentType === "int") {
             const numValue = Number(strData);
@@ -171,7 +157,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
 
 export function collateTypes(typeSetOrArray: Set<string | null> | (string | null)[]): string {
     try {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- exported via internals.ts; a plain-JS caller can pass null/undefined despite the TS type.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can pass null/undefined.
         if (!typeSetOrArray || (typeSetOrArray instanceof Set ? typeSetOrArray.size === 0 : typeSetOrArray.length === 0)) {
             return 'varchar'
         }
@@ -224,19 +210,16 @@ export function collateTypes(typeSetOrArray: Set<string | null> | (string | null
 
             let collatedType: string | null = null;
 
-            // boolean + binary → binary
             if ((currentType === "boolean" && overallType === "binary") || (currentType === "binary" && overallType === "boolean")) {
                 overallType = "binary";
                 continue;
             }
 
-            // decimal + exponent → exponent
             if ((currentType === "decimal" && overallType === "exponent") || (overallType === "decimal" && currentType === "exponent")) {
                 overallType = "exponent";
                 continue;
             }
 
-            // datetimetz + datetime → datetimetz
             if ((currentType === "datetimetz" && overallType === "datetime") || (overallType === "datetimetz" && currentType === "datetime")) {
                 overallType = "datetimetz";
                 continue;
@@ -266,9 +249,8 @@ export function collateTypes(typeSetOrArray: Set<string | null> | (string | null
 
             if (overallTypeGroup === currentTypeGroup) {
                 if (overallTypeGroup === "specialInt") {
-                    // Widen toward the later entry (decimal < double < exponent). decimal+double ->
-                    // double is deliberate: "double" only enters via a pre-existing DOUBLE column,
-                    // and narrowing back to decimal would be a lossy/erroring ALTER.
+                    // decimal + double must give double: "double" only comes from an existing DOUBLE column,
+                    // and narrowing it to decimal would be a lossy or failing ALTER.
                     for (let i = GROUPINGS.specialIntGroup.length - 1; i >= 0; i--) {
                         if (GROUPINGS.specialIntGroup[i] === currentType || GROUPINGS.specialIntGroup[i] === overallType) {
                             overallType = GROUPINGS.specialIntGroup[i];
@@ -290,8 +272,7 @@ export function collateTypes(typeSetOrArray: Set<string | null> | (string | null
                         }
                     }
                 } else if (overallTypeGroup === "date") {
-                    // Dates and times collapse to datetime — but preserve timezone-awareness:
-                    // any tz-aware member (e.g. date + datetimetz) widens the mix to datetimetz.
+                    // Any tz-aware member keeps the mix tz-aware, so the offset is not lost.
                     overallType = (currentType === "datetimetz" || overallType === "datetimetz") ? "datetimetz" : "datetime";
                 }
             }

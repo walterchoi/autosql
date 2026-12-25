@@ -2,11 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import type { AlterTableChanges, MetadataHeader, QueryInput } from "../src/config/types";
 
-// Staging temp tables (CREATE TABLE AS SELECT — columns only, no keys) were run through the
-// normal alter path, so with updatePrimaryKey:true a DROP/ADD PRIMARY KEY was emitted on a
-// keyless table and errored. Since useStagingInsert defaults true, this hard-failed autoSQL on
-// the first fresh table for anyone who set updatePrimaryKey:true. PK reconciliation is now
-// skipped for staging tables (keyed off the staging-name prefix) — the real target is untouched.
+// Staging tables are created without keys, so a DROP or ADD PRIMARY KEY on one errors and fails the load.
 
 const sql = (q: QueryInput): string => (typeof q === "string" ? q : q.query);
 const changes = (): AlterTableChanges => ({
@@ -26,19 +22,19 @@ Object.values(DB_CONFIG).forEach((config) => {
             const stagingSql = (await db.getAlterTableQuery("temp_staging__users", changes(), newHeaders)).map(sql).join(" | ");
             const realSql = (await db.getAlterTableQuery("users", changes(), newHeaders)).map(sql).join(" | ");
 
-            expect(stagingSql).not.toMatch(PK_RECON);      // staging: no DROP/ADD primary key
-            expect(realSql).toMatch(PK_RECON);              // real target: reconciliation untouched
+            expect(stagingSql).not.toMatch(PK_RECON);
+            expect(realSql).toMatch(PK_RECON);
         });
 
         test("live: autoSQL with updatePrimaryKey:true + default staging succeeds on a fresh table", async () => {
             const TABLE = "staging_pk_test";
             const ref = `${qi("test_schema")}.${qi(TABLE)}`;
-            const db = Database.create({ ...config, schema: "test_schema", updatePrimaryKey: true }); // staging is default-on
+            const db = Database.create({ ...config, schema: "test_schema", updatePrimaryKey: true }); // staging is on by default
             await db.establishConnection();
             try {
                 await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref}`, params: [] }).catch(() => {});
                 const res = await db.autoSQL(TABLE, [{ id: 100, name: "a", score: 9 }, { id: 200, name: "b", score: 8 }], undefined);
-                expect(res.success).toBe(true); // pre-fix: "Can't DROP 'PRIMARY'" / constraint does not exist
+                expect(res.success).toBe(true);
                 const r = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
                 expect(Number(Object.values(r.results![0])[0])).toBe(2);
             } finally {

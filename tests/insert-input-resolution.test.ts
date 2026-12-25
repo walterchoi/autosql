@@ -1,11 +1,7 @@
 import { resolveStatementInput, resolveStagingInput, resolveHistoryInput } from "../src/db/queryBuilders/shared/insertBuilderShared";
 import type { InsertInput, MetadataHeader } from "../src/config/types";
 
-// 3.0.0 fix (no-non-null-assertion): calling the table-name overload of
-// getInsertStatementQuery/getInsertFromStagingQuery/getInsertChangedRowsToHistoryQuery without
-// metaData used to reach a raw TypeError from Object.keys(undefined) further down. These three
-// functions are where that got a clear, named guard instead — direct unit coverage, since nothing
-// calls them with a bare table name and no metaData today (which is exactly why the gap existed).
+// A table name without metaData must fail with a named error, not a raw TypeError from Object.keys(undefined).
 
 const META: MetadataHeader = { id: { type: "int", allowNull: false } };
 const INPUT: InsertInput = { table: "t", data: [{ id: 1 }], metaData: META, previousMetaData: null, comparedMetaData: undefined };

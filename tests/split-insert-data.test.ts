@@ -1,10 +1,6 @@
 import { splitInsertData } from "../src/helpers/utilities";
 import type { DatabaseConfig } from "../src/config/types";
 
-// Pure chunking by config.insertStack (default 100) — simple, but the boundary math
-// (i += insertStack, slice(i, i+insertStack)) is exactly the kind of thing that silently breaks
-// on an off-by-one edit. Zero coverage anywhere.
-
 const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: i }));
 const cfg = (insertStack?: number): DatabaseConfig => ({ sqlDialect: "mysql", insertStack } as DatabaseConfig);
 

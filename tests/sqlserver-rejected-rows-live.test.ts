@@ -2,12 +2,6 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-2 slice 4 — rejectedRowsTable (dead-letter) on SQL Server (live). The bootstrap + insert builders
-// were Postgres/MySQL-only (BIGSERIAL/JSONB/TIMESTAMPTZ, $n/::jsonb); this slice adds a T-SQL branch
-// (BIGINT IDENTITY, NVARCHAR(MAX) JSON text, DATETIME2, @pN) and removes the validateConfig guard.
-// Guard-removal rule (spec §7): the sad path must FIRE and land data — a CHECK-violating row must divert
-// to the dead-letter table with the RIGHT raw_data + error_message, not vanish.
-
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
     database: "master", schema: "test_schema", port: 1433, useWorkers: false,
@@ -32,8 +26,7 @@ describe("SQL Server rejectedRowsTable dead-letter (live, spec-2 slice 4)", () =
     afterAll(async () => { await dropAll(); await admin.closeConnection(); });
     beforeEach(async () => {
         await dropAll();
-        // A CHECK on amount forces a bad row's insert to fail (inference can't "fix" it), triggering the
-        // per-row degradation → divert. val is a plain INT for the surviving good row.
+        // Inference cannot work around a CHECK, so the bad row is certain to fail and divert.
         await admin.runQuery({ query: `CREATE TABLE ${ref} (${qi("id")} INT PRIMARY KEY, ${qi("amount")} INT, ${qi("val")} INT, CONSTRAINT ${qi("ss_amt_nonneg")} CHECK (${qi("amount")} >= 0))`, params: [] });
     });
 
@@ -43,16 +36,14 @@ describe("SQL Server rejectedRowsTable dead-letter (live, spec-2 slice 4)", () =
             await db.establishConnection();
             try {
                 const r = await db.autoSQL(TABLE, [
-                    { id: 2, amount: -5, val: 100 }, // violates CHECK → diverted
-                    { id: 3, amount: 20, val: 200 }, // good → lands
+                    { id: 2, amount: -5, val: 100 }, // violates the CHECK
+                    { id: 3, amount: 20, val: 200 },
                 ]);
-                expect(r.success).toBe(true);           // degraded gracefully, not a hard failure
-                expect(Number(await valOf(3))).toBe(200); // good row landed
-                expect(await valOf(2)).toBeNull();      // bad row not in the target
-                expect(await rowCount(rejRef)).toBe(1); // exactly the bad row diverted
+                expect(r.success).toBe(true);
+                expect(Number(await valOf(3))).toBe(200);
+                expect(await valOf(2)).toBeNull();
+                expect(await rowCount(rejRef)).toBe(1);
 
-                // The dead-letter row carries the right target, a non-empty error, and the ORIGINAL row
-                // as JSON (NVARCHAR(MAX) round-trips through JSON.parse).
                 const dlq = await dlqRow();
                 expect(dlq.target_table).toBe(TABLE);
                 expect(String(dlq.error_message).length).toBeGreaterThan(0);

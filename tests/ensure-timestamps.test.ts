@@ -10,7 +10,7 @@ describe("ensureTimestamps", () => {
     };
 
     const result = ensureTimestamps(dbConfig, metadata);
-    expect(result).toEqual(metadata); // Should return unchanged metadata
+    expect(result).toEqual(metadata);
   });
 
   it("adds missing timestamp columns if addTimestamps is true", () => {
@@ -59,7 +59,6 @@ describe("ensureTimestamps", () => {
 
     const result = ensureTimestamps(dbConfig, metadata);
 
-    // Should NOT add duplicates (using equivalent existing timestamps)
     expect(result).not.toHaveProperty("dwh_created_at"); // 'created_at' already exists
     expect(result).not.toHaveProperty("dwh_modified_at"); // 'updatedon' already exists
     expect(result).not.toHaveProperty("dwh_loaded_at"); // 'dw_timestamp' already exists
@@ -71,12 +70,12 @@ describe("ensureTimestamps", () => {
     const dbConfig = { sqlDialect: "mysql" as supportedDialects, addTimestamps: true };
     const metadata: MetadataHeader = {
       id: { type: "int", primary: true },
-      created_at: { type: "datetime", allowNull: false } // Equivalent to 'dwh_created_at'
+      created_at: { type: "datetime", allowNull: false }
     };
 
     const result = ensureTimestamps(dbConfig, metadata);
 
-    expect(result).not.toHaveProperty("dwh_created_at"); // Already exists as 'created_at'
+    expect(result).not.toHaveProperty("dwh_created_at");
     expect(result).toHaveProperty("dwh_modified_at");
     expect(result).toHaveProperty("dwh_loaded_at");
   });

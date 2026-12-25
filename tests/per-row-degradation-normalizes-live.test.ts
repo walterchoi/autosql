@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof that the per-row degradation fallback NORMALIZES values (sqlize), like the bulk path,
-// instead of binding them raw. A CHECK violation forces the batch to degrade to per-row; a good row
-// in the same batch carries a locale-formatted number. Before the fix it was bound raw ("1.234")
-// and rejected by an INT column; now it is sqlized (numberFormat EU -> 1234) and lands.
+// Per-row inserts must normalize values like the bulk path does, or an INT column rejects the raw EU "1.234".
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")
@@ -32,8 +29,7 @@ Object.values(DB_CONFIG)
             }
             beforeEach(async () => {
                 await dropAll();
-                // amount has a CHECK so a bad row fails the whole batch insert (inference can't "fix" it),
-                // forcing the per-row degradation path. val is a plain INT that must receive 1234.
+                // The CHECK fails the whole batch and inference can't widen it away, which forces the per-row path.
                 await admin.runQuery({
                     query: `CREATE TABLE ${ref} (${qi("id")} INT PRIMARY KEY, ${qi("amount")} INT, ${qi("val")} INT, CONSTRAINT ${qi("amt_nonneg")} CHECK (${qi("amount")} >= 0))`,
                     params: [],
@@ -54,13 +50,13 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     const r = await db.autoSQL(TABLE, [
-                        { id: 2, amount: -5, val: "9.999" }, // violates CHECK -> diverted
-                        { id: 3, amount: 20, val: "1.234" }, // good -> lands via per-row, EU 1.234 = 1234
+                        { id: 2, amount: -5, val: "9.999" }, // violates the CHECK, so it is diverted
+                        { id: 3, amount: 20, val: "1.234" }, // EU format for 1234
                     ]);
-                    expect(r.success).toBe(true);       // degraded gracefully
-                    expect(Number(await valOf(3))).toBe(1234); // sqlized on the per-row path, not bound raw
-                    expect(await valOf(2)).toBeNull();  // bad row not stored
-                    expect(await rowCount(rejRef)).toBe(1); // bad row diverted
+                    expect(r.success).toBe(true);
+                    expect(Number(await valOf(3))).toBe(1234);
+                    expect(await valOf(2)).toBeNull();
+                    expect(await rowCount(rejRef)).toBe(1);
                 } finally {
                     await db.closeConnection();
                 }

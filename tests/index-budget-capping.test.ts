@@ -5,12 +5,9 @@ import type { MetadataHeader, QueryInput } from "../src/config/types";
 
 const sql = (q: QueryInput): string => typeof q === "string" ? q : q.query;
 
-// maxIndexCount (mysql/pgsql: 64, sqlserver: 250) is budgeted PK -> unique -> regular index, each
-// slicing what's left in that order, independently implemented in each dialect's tableBuilder.
-// Zero coverage anywhere: a table whose unique+regular index count approaches the limit could
-// silently drop indexes in the wrong order (or the wrong COUNT) with nothing catching it.
+// The index limit (64, or 250 on SQL Server) is spent on the PK, then uniques, then indexes.
+// Each dialect implements that itself, so a mistake could silently drop the wrong ones.
 
-/** `count` unique columns named `${prefix}0`..`${prefix}(count-1)`, in that insertion order. */
 function namedColumns(count: number, prefix: string, flag: "unique" | "index"): MetadataHeader {
     const header: MetadataHeader = {};
     for (let i = 0; i < count; i++) {
@@ -23,20 +20,17 @@ describe("index budget capping — MySQL (maxIndexCount: 64)", () => {
     test("PK takes 1 slot, unique keys take the next 63 in order, indexes get none of what's left", () => {
         const headers: MetadataHeader = {
             pk0: { type: "int", allowNull: false, primary: true },
-            ...namedColumns(70, "u", "unique"),  // 70 candidates, only 63 slots remain after PK
-            ...namedColumns(70, "ix", "index"),  // budget is already 0 by the time these are considered
+            ...namedColumns(70, "u", "unique"),  // 70 candidates, only 63 slots left after the PK
+            ...namedColumns(70, "ix", "index"),  // no slots left for these
         };
         const queries = MySQLTableQueryBuilder.getCreateTableQuery("t", headers);
         const createTableSql = sql(queries[0]);
 
         expect(createTableSql).toContain("PRIMARY KEY (`pk0`)");
-        // First 63 unique columns included, by insertion order.
         expect(createTableSql).toContain("UNIQUE(`u0`)");
         expect(createTableSql).toContain("UNIQUE(`u62`)");
-        // The 64th+ candidate (budget exhausted) is NOT included.
         expect(createTableSql).not.toContain("UNIQUE(`u63`)");
         expect(createTableSql).not.toContain("UNIQUE(`u69`)");
-        // Nothing left for regular indexes at all — zero CREATE INDEX statements.
         const createIndexQueries = queries.slice(1);
         expect(createIndexQueries).toHaveLength(0);
     });
@@ -45,12 +39,12 @@ describe("index budget capping — MySQL (maxIndexCount: 64)", () => {
         const headers: MetadataHeader = {
             pk0: { type: "int", allowNull: false, primary: true },
             pk1: { type: "int", allowNull: false, primary: true },
-            ...namedColumns(64, "u", "unique"), // if PK cost 2 slots, only 62 would fit; if 1, all 63 that CAN fit do
+            ...namedColumns(64, "u", "unique"), // if the PK cost 2 slots only 62 would fit, not 63
         };
         const queries = MySQLTableQueryBuilder.getCreateTableQuery("t", headers);
         const createTableSql = sql(queries[0]);
-        expect(createTableSql).toContain("UNIQUE(`u62`)"); // the 63rd unique key (index 62) still fits
-        expect(createTableSql).not.toContain("UNIQUE(`u63`)"); // the 64th does not (63 slots total after PK)
+        expect(createTableSql).toContain("UNIQUE(`u62`)");
+        expect(createTableSql).not.toContain("UNIQUE(`u63`)");
     });
 
     test("under budget: every unique key and every index is included, nothing dropped", () => {
@@ -90,7 +84,7 @@ describe("index budget capping — SQL Server (maxIndexCount: 250)", () => {
     test("PK takes 1 slot, unique keys take the next 249 in order, indexes get none of what's left", () => {
         const headers: MetadataHeader = {
             pk0: { type: "int", allowNull: false, primary: true },
-            ...namedColumns(252, "u", "unique"), // 252 candidates, only 249 slots remain after PK
+            ...namedColumns(252, "u", "unique"), // 252 candidates, only 249 slots left after the PK
             ...namedColumns(5, "ix", "index"),
         };
         const queries = SqlServerTableQueryBuilder.getCreateTableQuery("t", headers);
@@ -98,8 +92,8 @@ describe("index budget capping — SQL Server (maxIndexCount: 250)", () => {
 
         expect(createTableSql).toContain("PRIMARY KEY ([pk0])");
         expect(createTableSql).toContain("UNIQUE([u0])");
-        expect(createTableSql).toContain("UNIQUE([u248])"); // the 249th (index 248) still fits
-        expect(createTableSql).not.toContain("UNIQUE([u249])"); // the 250th candidate does not
+        expect(createTableSql).toContain("UNIQUE([u248])");
+        expect(createTableSql).not.toContain("UNIQUE([u249])");
         expect(queries.slice(1)).toHaveLength(0);
     });
 });

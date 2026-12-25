@@ -1,10 +1,7 @@
 import { Database } from "../src/db/database";
 import type { AlterTableChanges } from "../src/config/types";
 
-// A9: the Postgres adapter injected literal COMMIT;/BEGIN; around a primary-key change, splitting one
-// logical migration into three transactions — a failure after the first COMMIT left the table with no
-// primary key (durably) while the caller got success:false. Postgres DDL is transactional, so the
-// drop-PK + alters + add-PK must all run in the single transaction runTransaction provides.
+// A COMMIT inside the primary-key change would leave the table with no key if a later step fails (A9).
 describe("Postgres PK change is a single transaction (A9)", () => {
     test("getAlterTableQuery emits no embedded COMMIT;/BEGIN; around the PK change", async () => {
         const db: any = Database.create({
@@ -20,7 +17,6 @@ describe("Postgres PK change is a single transaction (A9)", () => {
 
         expect(allSql).not.toMatch(/\bCOMMIT\b/i);
         expect(allSql).not.toMatch(/\bBEGIN\b/i);
-        // It still drops and re-adds the primary key — just within one transaction.
         expect(allSql).toMatch(/DROP CONSTRAINT|DROP PRIMARY KEY/i);
         expect(allSql).toMatch(/ADD (CONSTRAINT|PRIMARY KEY)/i);
     });

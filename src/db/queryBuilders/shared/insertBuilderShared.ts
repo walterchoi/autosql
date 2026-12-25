@@ -1,9 +1,7 @@
 import type { MetadataHeader, DatabaseConfig, InsertInput, QueryInput, DataRow } from "../../../config/types";
 import { createRowBinder, getTempTableName, getHistoryTableName, getTrueTableName } from "../../../helpers/utilities";
 
-// Shared, dialect-agnostic logic for the three insert builders. SQL assembly diverges too much
-// to unify (ON CONFLICT / ON DUPLICATE KEY / MERGE), but input resolution, column derivation, the
-// updatable-column rule, and the row-level history query are identical.
+// Only the dialect-neutral parts: ON CONFLICT, ON DUPLICATE KEY and MERGE diverge too much to unify.
 
 export interface ResolvedStatement { table: string; rows: DataRow[]; header: MetadataHeader; insertType: "UPDATE" | "INSERT"; }
 export interface ResolvedStaging { table: string; header: MetadataHeader; insertType: "UPDATE" | "INSERT"; stagingPrefix?: string; }
@@ -38,8 +36,7 @@ export function resolveHistoryInput(tableOrInput: string | InsertInput, metaData
     return { table: tableOrInput, header: metaData };
 }
 
-// Columns for the INSERT list: drop the DB-generated auto-increment surrogate (only in surrogateKey
-// mode — a genuine AUTO_INCREMENT/SERIAL/IDENTITY key whose values a caller supplies must be kept).
+// Only surrogateKey mode drops auto-increment columns; otherwise the caller supplies their values.
 export function insertColumns(header: MetadataHeader, cfg?: DatabaseConfig): string[] {
     return Object.keys(header).filter(col => !(cfg?.surrogateKey && header[col].autoIncrement === true));
 }
@@ -48,8 +45,6 @@ export function primaryKeysOf(header: MetadataHeader): string[] {
     return Object.keys(header).filter(col => header[col].primary === true);
 }
 
-// The columns an upsert may UPDATE: everything except the primary key(s) and protected calculated
-// fields (calculated && updatedCalculated === false).
 export function updatableColumns(columns: string[], header: MetadataHeader, primaryKeys: string[]): string[] {
     return columns.filter(col => {
         const m = header[col];
@@ -57,7 +52,7 @@ export function updatableColumns(columns: string[], header: MetadataHeader, prim
     });
 }
 
-// Flatten a chunk of row objects into the bound-parameter array (or pass through pre-flattened arrays).
+// Rows that are already arrays pass through unchanged.
 export function flattenInsertParams(rows: DataRow[], header: MetadataHeader, cfg?: DatabaseConfig): unknown[] {
     if (typeof rows[0] === "object" && !Array.isArray(rows[0])) {
         return rows.map(createRowBinder(header, undefined, cfg, false)).flat();
@@ -67,16 +62,14 @@ export function flattenInsertParams(rows: DataRow[], header: MetadataHeader, cfg
 
 export interface HistoryHooks {
     quote: (name: string) => string;
-    // A NULL-safe "values differ" test between two already-quoted column refs (t1.col, t2.col).
+    // Must be NULL-safe: a change to or from NULL counts as a difference.
     colDiff: (t1Col: string, t2Col: string) => string;
-    now: string;                     // server clock: NOW() (MySQL) or CURRENT_TIMESTAMP
-    placeholder: (n: number) => string; // 1-based bound-parameter placeholder (only used with pkFilter)
+    now: string;
+    placeholder: (n: number) => string; // 1-based; only used with pkFilter
 }
 
-// Row-level history before-image (A2): capture the CURRENT row for every batch row that will
-// change. INNER JOIN (not LEFT) so only rows present in BOTH tables are captured — a LEFT JOIN
-// historised every absent row on each incremental load. pkFilter scopes it to one primary key
-// (the atomic degradation path, same transaction as that PK's merge).
+// INNER JOIN, not LEFT: a LEFT JOIN would historise every row absent from the batch on each load (A2).
+// pkFilter scopes it to one primary key for the atomic degradation path.
 export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: string, hooks: HistoryHooks, pkFilter?: DataRow): QueryInput {
     const q = hooks.quote;
     const table = getTrueTableName(resolved.table, resolved.stagingPrefix, resolved.historyTableSuffix);

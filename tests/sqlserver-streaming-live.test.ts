@@ -2,11 +2,6 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-4 slice B — openStream on SQL Server (live). The stream builders (create/insert/merge/drop/orphan)
-// were Postgres/MySQL-only; this slice adds T-SQL branches (NVARCHAR(MAX) staging, @pN inserts,
-// MERGE WITH (HOLDLOCK) + CAST/NULLIF casts, IF OBJECT_ID guards) and removes the openStream guard.
-// Covers: typed round-trip, streaming upsert, the 2,100-parameter sub-batching, and abort cleanup.
-
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
     database: "master", schema: "test_schema", port: 1433, useWorkers: false,
@@ -34,8 +29,8 @@ describe("SQL Server streaming openStream (live, spec-4 slice B)", () => {
         expect(await count(TABLE)).toBe(2);
         const r = await db.runQuery({ query: `SELECT ${qi("amount")} AS amount, ${qi("active")} AS active, ${qi("note")} AS note FROM ${ref(TABLE)} WHERE ${qi("id")} = 1`, params: [] });
         expect(Number((r.results![0] as any).amount)).toBe(9.99);
-        expect(Number((r.results![0] as any).active)).toBe(1);     // boolean → BIT
-        expect((r.results![0] as any).note).toBe("日本語 😀 café"); // NVARCHAR round-trip
+        expect(Number((r.results![0] as any).active)).toBe(1);
+        expect((r.results![0] as any).note).toBe("日本語 😀 café");
         await drop(TABLE);
     });
 
@@ -47,7 +42,7 @@ describe("SQL Server streaming openStream (live, spec-4 slice B)", () => {
         expect((await h.end()).success).toBe(true);
 
         h = await db.openStream(TABLE);
-        await h.write([{ id: 2, val: 25 }, { id: 3, val: 30 }]); // update id=2, insert id=3
+        await h.write([{ id: 2, val: 25 }, { id: 3, val: 30 }]);
         expect((await h.end()).success).toBe(true);
 
         expect(await count(TABLE)).toBe(3);
@@ -60,7 +55,7 @@ describe("SQL Server streaming openStream (live, spec-4 slice B)", () => {
         const TABLE = "ss_stream_bigchunk";
         await drop(TABLE);
         const h = await db.openStream(TABLE);
-        // 800 rows × 3 cols = 2400 bound params > 2100 → write() must split into sub-batches.
+        // 800 rows x 3 columns is 2,400 parameters, over the 2,100 limit, so write() must split it.
         const big = Array.from({ length: 800 }, (_, i) => ({ id: i + 1, a: "x" + i, b: i % 7 }));
         await h.write(big);
         expect((await h.end()).success).toBe(true);

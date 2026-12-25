@@ -1,21 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof for the ZERO-WINDOW staging-path degradation WITH row-level history (decisions.md D-N).
-// On the default staging path, when a merge fails and the user opted in (rejectedRowsTable) with
-// addHistory, autosql retries per primary key and — crucially — runs each PK's before-image capture
-// and its merge in ONE transaction, so history and data commit or roll back together. A diverted row
-// leaves neither a data change nor a history before-image; there is no window in which a spurious
-// before-image could persist.
-//
-// Two tests:
-//  1. Outcome (natural CHECK violation): id=1→valid lands with its before-image; id=2→CHECK-violating
-//     diverts with NO before-image; real table and rejectedRowsTable are correct.
-//  2. Discriminating control (the one that proves the transaction boundary): force the per-PK MERGE to
-//     fail while the before-image query is untouched (would succeed on its own). If before-image and
-//     merge share a transaction, the failing merge rolls the before-image back → history is empty. If
-//     they were separate transactions (the regression this rebuild prevents), the before-image would
-//     persist → history would be non-empty → this test fails.
+// The before-image and the merge must share one transaction, or a diverted row leaves a false history entry (D-N).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -84,15 +70,12 @@ Object.values(DB_CONFIG).forEach((config) => {
                 const r = await db.autoSQL(TABLE, [{ id: 1, val: 15 }, { id: 2, val: -5 }]);
                 expect(r.success).toBe(true);
 
-                // Real table: id=1 updated (10→15), id=2 unchanged (its merge rolled back + diverted).
                 expect(await valOf(1)).toBe(15);
                 expect(await valOf(2)).toBe(20);
 
-                // The diverted row is captured.
                 expect(await rowCount(rejRef)).toBe(1);
 
-                // History holds ONLY the before-image of the row that actually changed (id=1, old val 10).
-                // id=2 never merged, so it has no before-image — captured and rolled back atomically.
+                // id=2 never merged, so its before-image must have rolled back.
                 expect(await historyIds()).toEqual([{ id: 1, val: 10 }]);
             } finally {
                 await db.closeConnection();
@@ -102,23 +85,17 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("discriminating: a per-PK merge failure rolls back its before-image (proves single transaction)", async () => {
             const db = Database.create(baseConfig);
             await db.establishConnection();
-            // Force EVERY staging merge to fail (whole-table attempt AND each per-PK merge), while the
-            // before-image query is left untouched. A failing SELECT against a missing table aborts the
-            // transaction it runs in.
+            // Every merge fails while the before-image query stays valid, so only a shared transaction can undo the before-image.
             const failing = { query: `SELECT * FROM ${qi("test_schema")}.${qi("__no_such_table_xyz__")}`, params: [] as any[] };
             const mergeSpy = jest.spyOn(db, "getInsertFromStagingQuery").mockReturnValue(failing);
             try {
-                // id=1 exists (val 10); the update to 15 differs, so the before-image WOULD insert a row
-                // for id=1 if it ran in its own transaction.
+                // The value differs, so the before-image would insert a row if it ran in its own transaction.
                 const r = await db.autoSQL(TABLE, [{ id: 1, val: 15 }]);
-                expect(r.success).toBe(true); // degraded: the row diverted
+                expect(r.success).toBe(true);
 
-                // The merge never applied, so id=1 is unchanged and diverted...
                 expect(await valOf(1)).toBe(10);
                 expect(await rowCount(rejRef)).toBe(1);
 
-                // ...and because the before-image shared the failing merge's transaction, it rolled back
-                // too: history is EMPTY. (Separate transactions would have left id=1's before-image here.)
                 expect(await historyIds()).toEqual([]);
             } finally {
                 mergeSpy.mockRestore();

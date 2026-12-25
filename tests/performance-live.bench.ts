@@ -2,10 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { makeRows } from "./utils/fakeData";
 
-// Opt-in live throughput benchmark (`npm run bench`). Absolute rows/s varies by machine and database,
-// so the assertions are deliberately GENEROUS ceilings — they catch a catastrophic regression (e.g.
-// losing multi-row batching and falling back to row-by-row inserts), not micro-changes. The logged
-// rows/s figures are the useful signal for tracking trends across runs.
+// Rows/s varies by machine, so the ceilings only catch a collapse such as falling back to row-by-row inserts.
 
 const N = 3_000;
 const rows = makeRows(N);
@@ -42,7 +39,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             });
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
             expect(Number(Object.values(c.results![0])[0])).toBe(N);
-            expect(ms).toBeLessThan(60_000); // generous catastrophic-regression ceiling
+            expect(ms).toBeLessThan(60_000);
         });
 
         test(`re-ingest (upsert) ${N} rows`, async () => {

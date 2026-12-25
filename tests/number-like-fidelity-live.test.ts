@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live guarantee: number-like fields fed as STRINGS keep their exact representation end to end — the
-// leading zero does not "fall off" and a > bigint value is not rounded. Guards the real-world contract
-// (and the native-number inference fast path, which must never touch string inputs) against future
-// changes. Fields are supplied as strings on purpose; `id` is the integer key.
+// The fields are strings on purpose: native numbers would already have lost the leading zeros and extra digits.
 
 const ROWS = [
     { id: 1, zip: "07030", account: "00012345", phone: "0412345678", big_id: "12345678901234567890" },
@@ -34,7 +31,6 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("string number-like columns are typed as text and round-trip exactly (leading zeros intact)", async () => {
             expect((await db.autoSQL(TABLE, ROWS)).success).toBe(true);
 
-            // The number-like columns must be text, not a numeric type.
             const { currentMetaData } = await (db as any).autoSQLHandler.fetchTableMetadata(TABLE);
             const textTypes = ["varchar", "text", "mediumtext", "longtext"];
             for (const col of ["zip", "account", "phone", "big_id"]) {
@@ -46,10 +42,10 @@ Object.values(DB_CONFIG).forEach((config) => {
                 params: [],
             });
             const row = r.results![0] as any;
-            expect(row.zip).toBe("07030");                     // leading zero preserved
-            expect(row.account).toBe("00012345");              // leading zeros preserved
-            expect(row.phone).toBe("0412345678");              // leading zero preserved
-            expect(row.big_id).toBe("12345678901234567890");   // 20 digits, not rounded
+            expect(row.zip).toBe("07030");
+            expect(row.account).toBe("00012345");
+            expect(row.phone).toBe("0412345678");
+            expect(row.big_id).toBe("12345678901234567890");
         });
 
         test("a high-precision decimal is preserved exactly when forced to text", async () => {
@@ -61,7 +57,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 await fdb.runQuery({ query: `DROP TABLE IF EXISTS ${r2}`, params: [] }).catch(() => {});
                 expect((await fdb.autoSQL(T2, [{ id: 1, pi: "3.14159265358979323846" }])).success).toBe(true);
                 const r = await fdb.runQuery({ query: `SELECT ${qi("pi")} AS pi FROM ${r2} WHERE ${qi("id")} = 1`, params: [] });
-                expect((r.results![0] as any).pi).toBe("3.14159265358979323846"); // full precision, no rounding
+                expect((r.results![0] as any).pi).toBe("3.14159265358979323846");
                 await fdb.runQuery({ query: `DROP TABLE IF EXISTS ${r2}`, params: [] }).catch(() => {});
             } finally {
                 await fdb.closeConnection();
@@ -71,14 +67,13 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("by default a high-precision decimal is preserved (fits the dialect's numeric scale — no rounding)", async () => {
             const T3 = "numlike_defaultdec_test";
             const r3 = `${qi("test_schema")}.${qi(T3)}`;
-            // 20 fractional digits — within MySQL (30) and Postgres (16383) numeric limits, so the
-            // default fits the column to the data and stores it exactly, no forceStringColumns needed.
+            // 20 fractional digits is within both the MySQL (30) and Postgres (16383) limits, so no forceStringColumns is needed.
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${r3}`, params: [] }).catch(() => {});
             expect((await db.autoSQL(T3, [{ id: 1, pi: "3.14159265358979323846" }])).success).toBe(true);
             const { currentMetaData } = await (db as any).autoSQLHandler.fetchTableMetadata(T3);
             expect((currentMetaData as any).pi.type).toBe("decimal");
             const r = await db.runQuery({ query: `SELECT ${qi("pi")} AS pi FROM ${r3} WHERE ${qi("id")} = 1`, params: [] });
-            expect(String((r.results![0] as any).pi)).toBe("3.14159265358979323846"); // exact, not rounded to 6dp
+            expect(String((r.results![0] as any).pi)).toBe("3.14159265358979323846");
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${r3}`, params: [] }).catch(() => {});
         });
     });

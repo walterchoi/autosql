@@ -1,11 +1,8 @@
 import { Database } from "../src/db/database";
 import type { InsertInput, MetadataHeader, AlterTableChanges } from "../src/config/types";
 
-// R1 Slice 2, PR 2f: resolveConflicts's unique-constraint DROP (opt-in dropUniqueConstraints) runs
-// AFTER the entry point released the load's schema lock, so — to stay serialized against a concurrent
-// load that would drop the same constraint — it must RE-ACQUIRE the per-table lock around the DROP.
-// A real concurrency test would be timing-flaky; spying on acquire/release deterministically proves the
-// serialization (and that release runs in the finally even when the DROP throws).
+// This DROP runs after the load released its schema lock, so it must take the lock again to stay serialized.
+// Spies are used because a real concurrency test would be timing-flaky.
 
 const meta: MetadataHeader = {
     id: { type: "int", primary: true },
@@ -15,8 +12,7 @@ const noChanges = (): AlterTableChanges => ({
     addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
     nullableColumns: [], noLongerUnique: [], primaryKeyChanges: [],
 });
-// Metadata derivable to { uniques: { uq_code: ["code"] }, primary: ["id"] } so resolveConflicts skips
-// live introspection and reaches the conflict-check → DROP path directly.
+// This metadata is derivable, so resolveConflicts skips live introspection and goes straight to the DROP path.
 const input = (): InsertInput[] => [{
     table: "t", data: [{ id: 1, code: "x" }], previousMetaData: null, metaData: meta,
     comparedMetaData: { changes: noChanges(), updatedMetaData: meta },
@@ -26,7 +22,6 @@ function setup(over: Record<string, any> = {}) {
     const db: any = Database.create({ sqlDialect: "pgsql", host: "h", user: "u", password: "p", database: "d", dropUniqueConstraints: true, schemaLockTimeout: 30, ...over });
     db.getConstraintConflictQuery = jest.fn().mockReturnValue({ query: "conflict", params: [] });
     db.getDropUniqueConstraintQuery = jest.fn().mockReturnValue({ query: "DROP", params: [] });
-    // The conflict query reports a violating unique index (count > 0); the DROP succeeds.
     db.runTransactionsWithConcurrency = jest.fn(async (groups: any[]) =>
         groups.map((g: any) => (g?.[0]?.query === "conflict"
             ? { success: true, results: [{ uq_code: 1 }] }
@@ -43,7 +38,7 @@ describe("resolveConflicts — serializes the unique-constraint DROP under the s
         await staging.resolveConflicts(input());
         expect(db.acquireSchemaLock).toHaveBeenCalledWith("t", 30);
         expect(db.releaseSchemaLock).toHaveBeenCalledWith("t");
-        expect(db.getDropUniqueConstraintQuery).toHaveBeenCalledWith("t", "uq_code"); // the DROP still ran
+        expect(db.getDropUniqueConstraintQuery).toHaveBeenCalledWith("t", "uq_code");
     });
 
     test("useSchemaLock:false → no lock (nothing to serialize on); DROP still runs", async () => {
@@ -62,6 +57,6 @@ describe("resolveConflicts — serializes the unique-constraint DROP under the s
         });
         await expect(staging.resolveConflicts(input())).rejects.toThrow("drop boom");
         expect(db.acquireSchemaLock).toHaveBeenCalledWith("t", 30);
-        expect(db.releaseSchemaLock).toHaveBeenCalledWith("t"); // finally ran despite the throw
+        expect(db.releaseSchemaLock).toHaveBeenCalledWith("t");
     });
 });
