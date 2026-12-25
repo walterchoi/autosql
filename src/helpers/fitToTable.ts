@@ -1,7 +1,7 @@
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import { chooseKey, keysOf, withKey } from "./chooseKey";
-import { isOwnerId, isStrongKey } from "./keyNames";
+import { isStrongKey } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
 
@@ -30,6 +30,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         }
     }
     const kept = keepBlankColumns(inferred, data, existing, config);
+    assertKeySupplied(inferred, existing, table);
     if (given.length > 0) return kept;
     const keys = keysOf(existing);
     if (keys.length === 0 && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
@@ -46,8 +47,18 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     // Nor is a missing key added: stored rows may already repeat it.
     if (!config.updatePrimaryKey || keys.length === 0) return withKey(kept, keys);
     if (trustGuess) return kept;
-    const found = chooseKey(kept, data, config, table, true);
-    return withKey(kept, [...keys, ...found.filter(column => isOwnerId(column, table) || !keys.some(key => isStrongKey(key, table)))]);
+    // A key that already identifies a row stays, and so does one that autosql didn't make: somebody chose it.
+    const settled = !("dwh_created_at" in existing) || keys.some(key => isStrongKey(key, table));
+    return withKey(kept, settled ? keys : [...keys, ...chooseKey(kept, data, config, table, true)]);
+}
+
+/** Matching on what is left of the key would update other rows, such as the same order id in every account. */
+export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader, table?: string): void {
+    const missing = keysOf(existing).filter(key => {
+        const { autoIncrement, default: value, ddlDefault } = existing[key];
+        return !(key in sent) && !autoIncrement && value === undefined && (ddlDefault ?? null) === null;
+    });
+    if (missing.length > 0) throw new Error(`${missing.map(key => `"${key}"`).join(" and ")} ${missing.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but no row in this load has a value for it. Nothing was written. Send it, or create the table again with the right primaryKey.`);
 }
 
 function warnKeyless(suggested: string[], config: DatabaseConfig, table?: string): void {

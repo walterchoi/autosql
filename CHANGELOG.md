@@ -89,12 +89,15 @@
 - **A caller's `primaryKey` could gain an extra column.** `['day', 'campaign']` also took in `channel`, although the first two
   were already unique, so a corrected `channel` was stored as a new row. Columns are now added only when they are needed.
 - **The load that added or widened a key with `updatePrimaryKey` didn't use it yet**, so it failed on rows already stored.
+- **SQL Server updated other rows when a load left out part of the key.** With the key `account_id` + `order_id`, a load of
+  only `order_id` changed that order in every account. Such a load now fails on every database and names the column.
+- **MySQL lost the primary key when a key change failed.** The old key now stays.
 - **`runAudit` stored MySQL times in the host's time zone**, not UTC, and its warning said a failed load had succeeded.
 - **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
 - **JavaScript `Date` values failed to load.**
 - **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
 - **SQL Server stored nested objects as `[object Object]` from the second load on**, and so did any database for an object
-  going into a text column. **Such rows need reloading.** They are now stored as JSON, and one too long for its column fails.
+  going into a text column. **Such rows need reloading.** They are now stored as JSON, and one too long for its column fails. A list in a text column is `[1,2]` instead of `1,2`.
 - **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
 - **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
 - **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because

@@ -18,7 +18,7 @@ import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHea
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
-import { fitToTable } from "../helpers/fitToTable";
+import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
 import { keysOf, withKey } from "../helpers/chooseKey";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
@@ -477,6 +477,7 @@ export class AutoSQLHandler {
         if (assumeSchema && Object.keys(assumeSchema).length > 0) {
             const provided = fillColumnDefaults(assumeSchema);
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
+                if (currentMetaData) assertKeySupplied(provided, currentMetaData, table);
                 newMetaData = provided;
             } else {
                 const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());

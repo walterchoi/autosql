@@ -355,11 +355,6 @@ export class MySQLDatabase extends Database {
 
         if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
 
-        // MySQL's `DROP PRIMARY KEY` has no `IF EXISTS` and errors on a table with no key.
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey && alterTableChanges.primaryKeyExistedBefore !== false) {
-            queries.push(this.getDropPrimaryKeyQuery(table));
-        }
-
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
             queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
@@ -377,7 +372,10 @@ export class MySQLDatabase extends Database {
             if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
         }
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
-            queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
+            const add = this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges) as QueryWithParams;
+            // One statement, because MySQL can't roll back DDL: a refused new key would leave the table without any.
+            // `DROP PRIMARY KEY` has no `IF EXISTS` and errors on a table with no key.
+            queries.push(alterTableChanges.primaryKeyExistedBefore === false ? add : { ...add, query: add.query.replace(" ADD PRIMARY KEY ", " DROP PRIMARY KEY, ADD PRIMARY KEY ") });
         }
         return queries;
     }

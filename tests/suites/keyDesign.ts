@@ -94,7 +94,10 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         expect(await key("tasks")).toBe("parent_id+task_id");
         const r = await db.autoSQL("tasks", [{ task_id: 2, parent_id: null, title: "b" }]);
         expect(r.success).toBe(false);
-        expect(r.warnings.join()).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
+        expect(r.error).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
+        const some = await db.autoSQL("tasks", [{ task_id: 2, parent_id: null, title: "b" }, { task_id: 3, parent_id: 1, title: "c" }]);
+        expect(some.success).toBe(false);
+        expect(some.warnings.join()).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
         expect((await stored("tasks")).length).toBe(1);
     });
     test.each(["chunked", "stream", "direct"])("a table without a key keeps every row: %s", async path => {
@@ -172,6 +175,43 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         expect((await keyed.autoSQL("daily_ads4", ads(200), undefined, ["date", "campaign"])).success).toBe(false);
         expect((await stored("daily_ads4")).length).toBe(56);
         expect(await key("daily_ads4")).toBe("");
+    });
+    test("a strong key isn't widened, even when key changes are allowed", async () => {
+        await drop("contacts");
+        const keyed = await connect({ updatePrimaryKey: true });
+        const people = (from: number, company: (i: number) => number) => rows(10, i => ({ id: from + i, company_id: company(i), name: "n" }));
+        ok(await db.autoSQL("contacts", people(0, () => 1), undefined, ["id"]));
+        ok(await keyed.autoSQL("contacts", people(0, i => i % 3)));
+        expect(await key("contacts")).toBe("id");
+        expect((await stored("contacts")).length).toBe(10);
+    });
+    test("only a table that autosql made gets its weak key widened", async () => {
+        await drop("shipments");
+        const keyed = await connect({ updatePrimaryKey: true, addTimestamps: false });
+        ok(await keyed.autoSQL("shipments", rows(10, i => ({ carrier_ref: `c${i}`, shipment_id: i })), undefined, ["carrier_ref"]));
+        ok(await keyed.autoSQL("shipments", rows(10, i => ({ carrier_ref: `c${i}`, shipment_id: i }))));
+        expect(await key("shipments")).toBe("carrier_ref");
+    });
+    test("a failed key change leaves the old key in place", async () => {
+        await drop("parcels");
+        ok(await db.autoSQL("parcels", [{ parcel_id: 1, depot: "a", n: 1 }, { parcel_id: 2, depot: null, n: 1 }], undefined, ["parcel_id"]));
+        const keyed = await connect({ updatePrimaryKey: true });
+        const r = await keyed.autoSQL("parcels", [{ parcel_id: 1, depot: "b", n: 2 }], undefined, ["parcel_id", "depot"]);
+        expect(r.success).toBe(false);
+        expect(await key("parcels")).toBe("parcel_id");
+    });
+    test.each(["staged", "direct", "stream", "chunked", "staged with a partial key"])("a load without part of the key fails and changes nothing: %s", async path => {
+        await drop("orders");
+        ok(await db.autoSQL("orders", rows(4, i => ({ account_id: i % 2, order_id: Math.floor(i / 2), status: "open" })), undefined, ["account_id", "order_id"]));
+        for (const part of [{ order_id: 1, status: "paid" }, { account_id: null, order_id: 1, status: "paid" }]) {
+            let r: any;
+            if (path === "stream") { const s = await db.openStream("orders"); await s.write([part]); r = await s.end(); }
+            else if (path === "chunked") r = await db.autoSQLChunked("orders", (async function* () { yield [part]; })());
+            else r = await (path === "direct" ? await connect({ useStagingInsert: false }) : db).autoSQL("orders", [part], undefined, path.endsWith("key") ? ["order_id"] : undefined);
+            expect(r.success).toBe(false);
+            expect(r.error).toMatch(/account_id/);
+        }
+        expect((await stored("orders")).map(o => o.status)).toEqual(["open", "open", "open", "open"]);
     });
     test("nested rows without a parent key are reported", async () => {
         await drop("baskets", "baskets_items");
