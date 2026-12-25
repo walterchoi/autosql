@@ -732,13 +732,13 @@ export class AutoSQLHandler {
           const primaryKeys = Object.keys(metaData).filter(k => metaData[k].primary);
       
           for (const row of data) {
-            for (const [key, value] of Object.entries(row)) {
+            for (const [key, value] of Object.entries<unknown>(row)) {
                 const nestedTable = `${table}_${key}`;
                 if(!this.db.getConfig().nestedTables?.includes(nestedTable)) { continue; }
               if (value && typeof value === "object") {
 
                 const nestedObjects: DataRow[] = Array.isArray(value)
-                    ? value.filter(v => typeof v === "object" && !Array.isArray(v))
+                    ? value.filter((v: unknown): v is DataRow => typeof v === "object" && !Array.isArray(v))
                     : [value];
                 
                 for (const nested of nestedObjects) {
