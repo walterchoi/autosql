@@ -166,6 +166,12 @@ export class PostgresDatabase extends Database {
         return Promise.resolve(PGSQL_PERMANENT_ERRORS)
     }
 
+    protected isServerRefusal(error: unknown): boolean {
+        // Only server errors carry a severity. 08, 57P and 40003 end the session, possibly after the commit went through.
+        const { severity, code } = error as { severity?: unknown; code?: string };
+        return typeof severity === "string" && !/^(08|57P|40003)/.test(code ?? "");
+    }
+
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
     
@@ -274,11 +280,11 @@ export class PostgresDatabase extends Database {
             && queries.every(q => !q.params?.length && /^\s*(create|alter|drop|insert)\b/i.test(q.query));
     }
 
-    protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number }> {
+    protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number; committed: boolean }> {
         // "\n;" so a statement ending in a line comment, or lacking its own semicolon, still terminates.
         const script = `START TRANSACTION;\n${queries.map(q => q.query).join("\n;\n")}\n;`;
-        // A row-writing group is retried after a lost connection, so COMMIT waits for its rows to be acknowledged, or the
-        // retry could insert twice (A15). An all-DDL group runs once, so its COMMIT can travel with it.
+        // Sent with its rows, a lost COMMIT couldn't be told from a lost INSERT, which is safe to retry (A15).
+        // An all-DDL group runs once, so its COMMIT can travel with it.
         const writesRows = queries.some(q => /^\s*insert\b/i.test(q.query));
         const results = await client.query(writesRows ? script : `${script}\nCOMMIT;`) as unknown as PgResult<DataRow>[];
         let rows: DataRow[] = [];
@@ -287,8 +293,7 @@ export class PostgresDatabase extends Database {
             if (r.rows.length) rows = rows.concat(r.rows);
             affectedRows += r.rowCount ?? r.rows.length;
         }
-        if (writesRows) await this.commit(client);
-        return { rows, affectedRows };
+        return { rows, affectedRows, committed: !writesRows };
     }
 
     getCreateSchemaQuery(schemaName: string): QueryInput {

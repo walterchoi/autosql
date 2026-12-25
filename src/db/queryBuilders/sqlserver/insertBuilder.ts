@@ -4,7 +4,7 @@ import { escapeIdentifier } from "../../utils/escape";
 import type { HistoryHooks} from "../shared/insertBuilderShared";
 import {
     resolveStatementInput, resolveStagingInput, resolveHistoryInput,
-    insertColumns, primaryKeysOf, updatableColumns, flattenInsertParams,
+    insertColumns, isKeyedUpsert, primaryKeysOf, updatableColumns, flattenInsertParams,
     buildHistoryQuery
 } from "../shared/insertBuilderShared";
 
@@ -59,7 +59,7 @@ export const SqlServerInsertQueryBuilder = {
             return { query: `INSERT INTO ${target} (${quotedCols}) VALUES ${valueTuples};`, params };
         }
         const source = `USING (VALUES ${valueTuples}) AS source (${quotedCols})`;
-        return { query: buildMerge(target, source, columns, header, mergeKeys), params };
+        return { query: buildMerge(target, source, columns, header, mergeKeys), params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
@@ -81,13 +81,13 @@ export const SqlServerInsertQueryBuilder = {
             const params: unknown[] = [];
             const where = primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = @p${params.length - 1}`; }).join(" AND ");
             const scoped = `USING (SELECT ${selectCols} FROM ${source} WHERE ${where}) AS source (${escapedCols})`;
-            return { query: buildMerge(target, scoped, columns, header, mergeKeys.length > 0 ? mergeKeys : primaryKeys), params };
+            return { query: buildMerge(target, scoped, columns, header, mergeKeys.length > 0 ? mergeKeys : primaryKeys), params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
         }
 
         if (insertType !== "UPDATE" || mergeKeys.length === 0) {
             return { query: `INSERT INTO ${target} (${escapedCols}) SELECT ${selectCols} FROM ${source};`, params: [] };
         }
-        return { query: buildMerge(target, `USING ${source} AS source`, columns, header, mergeKeys), params: [] };
+        return { query: buildMerge(target, `USING ${source} AS source`, columns, header, mergeKeys), params: [], replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, pkFilter?: DataRow): QueryInput {

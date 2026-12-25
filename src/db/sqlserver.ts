@@ -237,6 +237,12 @@ export class SqlServerDatabase extends Database {
         return Promise.resolve(SQL_SERVER_PERMANENT_ERRORS);
     }
 
+    protected isServerRefusal(error: unknown): boolean {
+        // A commit error keeps the server's number on originalError. EABORT and ENOTBEGUN mean COMMIT was never sent.
+        const { number, code, originalError } = error as { number?: unknown; code?: unknown; originalError?: { number?: unknown } };
+        return typeof number === "number" || typeof originalError?.number === "number" || code === "EABORT" || code === "ENOTBEGUN";
+    }
+
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
         if (!isValidSingleQuery(query)) {

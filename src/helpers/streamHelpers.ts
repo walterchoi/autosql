@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
 import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
+import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
 import { createStagingStamp, fitTableName, isExpiredStagingStamp } from './stagingNames';
 
 export function generateRunId(): string {
@@ -303,6 +304,7 @@ export function buildMergeFromStreamQuery(
 ): QueryInput {
     const dialect = config.sqlDialect;
     const schemaPrefix = schemaPrefixFor(config);
+    const replaySafe = isKeyedUpsert(insertType, metaData, config);
 
     const columns = Object.keys(metaData);
     const primaryKeys = columns.filter(c => metaData[c].primary);
@@ -332,7 +334,7 @@ export function buildMergeFromStreamQuery(
                 q += ` ON DUPLICATE KEY UPDATE ${set}`;
             }
         }
-        return { query: q, params: [] };
+        return { query: q, params: [], replaySafe };
     } else if (dialect === 'sqlserver') {
         const castList = columns.map(c => castColumn('sqlserver', c, metaData[c])).join(', ');
         // A surrogate or missing PK leaves nothing to match on, so append (§3.7).
@@ -346,7 +348,7 @@ export function buildMergeFromStreamQuery(
                 q += `WHEN MATCHED THEN UPDATE SET ${updateCols.map(c => `target.${qi(c, dialect)} = source.${qi(c, dialect)}`).join(', ')} `;
             }
             q += `WHEN NOT MATCHED THEN INSERT (${colList}) VALUES (${columns.map(c => `source.${qi(c, dialect)}`).join(', ')});`;
-            return { query: q, params: [] };
+            return { query: q, params: [], replaySafe };
         }
         return { query: `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef};`, params: [] };
     } else {
@@ -363,7 +365,7 @@ export function buildMergeFromStreamQuery(
                 q += ` ${conflict} DO NOTHING`;
             }
         }
-        return { query: q, params: [] };
+        return { query: q, params: [], replaySafe };
     }
 }
 

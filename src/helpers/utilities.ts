@@ -3,6 +3,7 @@ import type { DatabaseConfig, MetadataHeader, DialectConfig, AlterTableChanges, 
 import { GROUPINGS } from "../config/groupings";
 import crypto from 'crypto';
 import { fitTableName } from './stagingNames';
+import { COMMIT_UNKNOWN } from '../errors';
 export function isObject(val: unknown): boolean {
     return val !== null && typeof val === "object";
 }
@@ -1065,7 +1066,7 @@ export function throwIfFailedResults(results: QueryResult[], action = "operation
 
       // Lets a top-level catch report the driver error code as QueryResult.errorCode.
       const err = new Error(message) as Error & { code?: string };
-      const withCode = failed.find(r => r.errorCode);
+      const withCode = failed.find(r => r.errorCode === COMMIT_UNKNOWN) ?? failed.find(r => r.errorCode);
       if (withCode?.errorCode) err.code = withCode.errorCode;
       throw err;
     }

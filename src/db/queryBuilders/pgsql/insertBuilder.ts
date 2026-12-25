@@ -4,7 +4,7 @@ import { escapeIdentifier } from "../../utils/escape";
 import type { HistoryHooks} from "../shared/insertBuilderShared";
 import {
     resolveStatementInput, resolveStagingInput, resolveHistoryInput,
-    insertColumns, primaryKeysOf, updatableColumns, flattenInsertParams,
+    insertColumns, isKeyedUpsert, primaryKeysOf, updatableColumns, flattenInsertParams,
     buildHistoryQuery
 } from "../shared/insertBuilderShared";
 
@@ -45,7 +45,7 @@ export const PostgresInsertQueryBuilder = {
                 ? ` ${conflictClause} DO UPDATE SET ${updateCols.map(col => `${q(col)} = EXCLUDED.${q(col)}`).join(", ")}`
                 : ` ${conflictClause} DO NOTHING`;
         }
-        return { query, params };
+        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
@@ -73,7 +73,7 @@ export const PostgresInsertQueryBuilder = {
                 query += ` ON CONFLICT DO NOTHING`;
             }
         }
-        return { query, params };
+        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, pkFilter?: DataRow): QueryInput {

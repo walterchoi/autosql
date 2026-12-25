@@ -196,6 +196,13 @@ export class MySQLDatabase extends Database {
         return Promise.resolve(MYSQL_PERMANENT_ERRORS);
     }
 
+    protected isServerRefusal(error: unknown): boolean {
+        // Only server errors carry a sqlState. These four end the session, possibly after the commit went through.
+        const { sqlState, code } = error as { sqlState?: unknown; code?: string };
+        return typeof sqlState === "string"
+            && !["ER_SERVER_SHUTDOWN", "ER_QUERY_INTERRUPTED", "ER_CONNECTION_KILLED", "ER_CLIENT_INTERACTION_TIMEOUT"].includes(code ?? "");
+    }
+
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
 
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;

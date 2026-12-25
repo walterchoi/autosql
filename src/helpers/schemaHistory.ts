@@ -149,7 +149,9 @@ FROM ${tableRef} WHERE table_name = ?`;
                         JSON.stringify(previousSchema),
                         JSON.stringify(changes),
                         table
-                    ]
+                    ],
+                    // A repeat only leaves an extra pending row, which sweepStalePending clears.
+                    replaySafe: true
                 },
                 { query: 'SELECT LAST_INSERT_ID() AS id', params: [] }
             ]);

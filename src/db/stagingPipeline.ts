@@ -3,6 +3,8 @@ import type { Database } from "./database";
 import type { InsertInput, QueryResult, QueryInput, AlterTableChanges } from "../config/types";
 import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
+import { COMMIT_UNKNOWN } from "../errors";
+import { driverErrorCode } from "./database";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
@@ -31,6 +33,16 @@ export class StagingPipeline {
     }
 
     async insertStagingTables(insertInput: InsertInput[]): Promise<QueryResult[]> {
+        try {
+            return await this.fillStagingTables(insertInput);
+        } catch (error) {
+            if (driverErrorCode(error) !== COMMIT_UNKNOWN) throw error;
+            // Only this load's own staging table is in doubt, so the caller needn't check for stored rows.
+            throw new Error("The connection was lost while filling the staging table. Nothing was written to the target table, so this load is safe to run again.");
+        }
+    }
+
+    private async fillStagingTables(insertInput: InsertInput[]): Promise<QueryResult[]> {
         // Staging clones the already-altered real table, so re-applying its changes would re-add existing columns.
         // updatedMetaData stays because per-column value resolution (e.g. dwh_* defaults) needs it.
         const emptyChanges: AlterTableChanges = {
@@ -48,7 +60,7 @@ export class StagingPipeline {
         }));
         await this.handler['configureTables'](stagingInputs)
         if (this.db.getConfig().bulkLoad) {
-            return this.bulkLoadStaging(stagingInputs)
+            return await this.bulkLoadStaging(insertInput, stagingInputs)
         }
         if (stagingInputs.length === 1) {
             const loaded = await this.arrayInsertStaging(stagingInputs[0]);
@@ -75,13 +87,12 @@ export class StagingPipeline {
         return results;
     }
 
-    /** Bulk copy is all-or-nothing, so staging is still empty when this falls back to INSERT. */
-    private async bulkLoadStaging(stagingInputs: InsertInput[]): Promise<QueryResult[]> {
+    private async bulkLoadStaging(insertInput: InsertInput[], stagingInputs: InsertInput[]): Promise<QueryResult[]> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
         const excludeAutoIncrement = config.surrogateKey === true;
         const results: QueryResult[] = [];
-        for (const input of stagingInputs) {
+        for (const [i, input] of stagingInputs.entries()) {
             const header = input.comparedMetaData?.updatedMetaData || input.metaData;
             // Must drop the same columns as createRowBinder, or columns and values misalign.
             const columns = Object.keys(header).filter(col => !(excludeAutoIncrement && header[col].autoIncrement === true));
@@ -90,6 +101,10 @@ export class StagingPipeline {
                 results.push(await this.db.bulkLoadRows(input.table, columns, valueRows, header));
             } catch (err) {
                 this.db.warn(`bulkLoad failed for '${input.table}', falling back to INSERT: ${(err as Error).message}`);
+                // The copy may have landed with only its reply lost, so start again from an empty table.
+                const recreated = await this.db.runTransactionsWithConcurrency([[this.db.getDropTableQuery(input.table)]]);
+                throwIfFailedResults(recreated, "staging table drop queries");
+                await this.prepareStagingTables([insertInput[i]]);
                 results.push(...await this.handler['insertData']([input]));
             }
         }
@@ -320,6 +335,7 @@ export class StagingPipeline {
         });
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
 
+        this.handler['degradation'].throwIfCommitUnknown(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
         if (!(options?.perRowFallback && this.db.getConfig().rejectedRowsTable)) {
             throwIfFailedResults(allResults, 'insert from staging table queries');

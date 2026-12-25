@@ -1,3 +1,6 @@
+/** The connection dropped during COMMIT, so the rows may or may not be stored. Only a keyed upsert is retried by itself. */
+export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
+
 /** Another writer holds the lock for this table. Retry, or raise `schemaLockTimeout`. */
 export class SchemaLockTimeoutError extends Error {
     constructor(message: string) {

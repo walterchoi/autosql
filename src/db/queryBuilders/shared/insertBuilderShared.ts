@@ -45,6 +45,12 @@ export function primaryKeysOf(header: MetadataHeader): string[] {
     return Object.keys(header).filter(col => header[col].primary === true);
 }
 
+/** Needs every key column written: the database generates a surrogate key afresh, so its rows would be stored twice. */
+export function isKeyedUpsert(insertType: "UPDATE" | "INSERT", header: MetadataHeader, cfg?: DatabaseConfig): boolean {
+    const keys = primaryKeysOf(header), written = insertColumns(header, cfg);
+    return insertType === "UPDATE" && keys.length > 0 && keys.every(key => written.includes(key));
+}
+
 export function updatableColumns(columns: string[], header: MetadataHeader, primaryKeys: string[]): string[] {
     return columns.filter(col => {
         const m = header[col];
@@ -100,5 +106,6 @@ FROM ${schemaPrefix}${q(table)} ${t1}
 INNER JOIN ${schemaPrefix}${q(tempTable)} ${t2}
   ON ${joinCondition}
 WHERE ${whereClause};`;
-    return { query, params };
+    // It shares a transaction with its merge. Once that has landed nothing differs, so running it again adds no rows.
+    return { query, params, replaySafe: true };
 }

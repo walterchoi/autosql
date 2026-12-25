@@ -23,6 +23,10 @@
   and streams are now dropped only once they are 24 hours old, so a load that runs longer than that can lose its staging
   table. Set `keepOrphanedStagingTables` to turn the cleanup off. Tables left by 3.x are never dropped automatically,
   because an older version may still be using them.
+- **A connection lost during COMMIT could store rows twice**, when the load had no key or used `insertType: 'INSERT'`.
+  autosql sent the rows again without knowing whether the first try had been saved. Such a load now fails with
+  `errorCode: 'AUTOSQL_COMMIT_UNKNOWN'`: check the table before you retry. The per-row fallback no longer re-sends these
+  rows or lists them as rejected. Loads that update on a key still retry by themselves.
 - **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
   host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
   NULL. **Data loaded this way may need reloading.** The server now converts the values itself.

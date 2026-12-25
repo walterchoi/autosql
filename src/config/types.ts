@@ -289,7 +289,12 @@ export interface SSHKeys {
 }
 
 export type QueryInput = string | QueryWithParams;
-export type QueryWithParams = { query: string; params?: unknown[] };
+export type QueryWithParams = {
+  query: string;
+  params?: unknown[];
+  /** Set only when running it twice stores the same rows as once, so it can run again after a lost COMMIT reply. */
+  replaySafe?: boolean;
+};
 
 export interface TranslateMap {
     serverToLocal: Record<string, string>;

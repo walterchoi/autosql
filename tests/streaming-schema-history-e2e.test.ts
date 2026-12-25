@@ -76,6 +76,7 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
             ...configOverrides,
         }),
         runQuery,
+        runWriteOnce: runQuery,
         runTransaction,
         getDialectConfig: jest.fn().mockReturnValue(MYSQL_CONFIG),
         getInsertStatementQuery: jest.fn().mockReturnValue({ query: "INSERT INTO `users` VALUES (?)", params: [1] }),

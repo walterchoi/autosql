@@ -5,6 +5,7 @@ import { validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
+import { COMMIT_UNKNOWN } from '../errors';
 
 // Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to.
 function caughtErrorMessage(e: unknown): string {
@@ -20,6 +21,17 @@ export function driverErrorCode(err: unknown): string | undefined {
     return undefined;
 }
 
+/** Anything unrecognised counts as a write: a wrong guess then fails a load instead of storing its rows twice. */
+function canReplay(query: QueryWithParams): boolean {
+    return query.replaySafe === true
+        || /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(query.query)
+        || !/\b(insert|merge|replace|update|delete|call|exec|execute)\b/i.test(query.query);
+}
+
+function commitUnknownMessage(error: unknown): string {
+    return `The connection was lost before the database confirmed the write (${caughtErrorMessage(error)}), so the rows may or may not be stored. They were not sent again, because that could store them twice. Check the table before retrying.`;
+}
+
 export type ArrayInsertBuilder = (rows: unknown[][]) => QueryInput | null;
 
 /** True when every cell is null or a string that survives JSON and array encoding unchanged. */
@@ -32,6 +44,8 @@ export abstract class Database {
     protected config: DatabaseConfig;
     public autoSQLHandler!: AutoSQLHandler;
     protected abstract getPermanentErrors(): Promise<string[]>;
+    /** Whether the server itself refused, which settles that nothing was committed. False when in doubt. */
+    protected abstract isServerRefusal(error: unknown): boolean;
     // Per operation, so concurrent calls with different schemas don't race on shared config.
     private schemaContext = new AsyncLocalStorage<string>();
     // Per operation, so one load's detected separators don't leak into another's.
@@ -350,7 +364,8 @@ export abstract class Database {
     /** Whether START to COMMIT can go to the server as one message. */
     protected canScriptTransaction(_queries: QueryWithParams[]): boolean { return false; }
 
-    protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
+    /** `committed: false` leaves the COMMIT to runTransaction. */
+    protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number; committed: boolean }> {
         return Promise.reject(new Error("executeTransactionScript is not supported by this dialect."));
     }
 
@@ -378,17 +393,25 @@ export abstract class Database {
         const maxAttempts = containsDDL ? 1 : MAX_QUERY_ATTEMPTS;
         const autocommit = this.canAutocommit(queries);
         const scripted = !autocommit && this.canScriptTransaction(queries);
+        const replayable = queries.every(canReplay);
+        let commitUnknown = false;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             let client: unknown;
             let rollbackFailed = false;
             let results: DataRow[] = [];
             let totalAffectedRows = 0;
+            let commitSent = false;
             try {
                 // Inside the try: pool exhaustion or an acquire timeout must also become a QueryResult, not a rejection (A16).
                 client = await this.acquireConnection();
                 if (scripted) {
-                    ({ rows: results, affectedRows: totalAffectedRows } = await this.executeTransactionScript(queries, client));
+                    let committed: boolean;
+                    ({ rows: results, affectedRows: totalAffectedRows, committed } = await this.executeTransactionScript(queries, client));
+                    if (!committed) {
+                        commitSent = true;
+                        await this.commit(client);
+                    }
                 } else {
                     if (!autocommit) await this.startTransaction(client);
 
@@ -401,7 +424,10 @@ export abstract class Database {
                         totalAffectedRows += affectedRows || 0;
                     }
 
-                    if (!autocommit) await this.commit(client);
+                    if (!autocommit) {
+                        commitSent = true;
+                        await this.commit(client);
+                    }
                 }
                 end = new Date();
                 return {
@@ -423,9 +449,13 @@ export abstract class Database {
                     }
                 }
 
+                const lostCommit = commitSent && !this.isServerRefusal(error);
+                // Sticky: a later attempt failing outright says nothing about whether the first one landed.
+                commitUnknown ||= lostCommit && !queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query));
                 const permanentErrors = await this.getPermanentErrors();
                 const code = driverErrorCode(error);
-                if ((code !== undefined && permanentErrors.includes(code)) || attempt >= maxAttempts) {
+                const permanent = !lostCommit && code !== undefined && permanentErrors.includes(code);
+                if (permanent || (lostCommit && !replayable) || attempt >= maxAttempts) {
                     _error = error;
                     break;
                 }
@@ -445,9 +475,38 @@ export abstract class Database {
             end,
             duration: end.getTime() - start.getTime(),
             success: false,
-            error: _error === undefined ? undefined : caughtErrorMessage(_error),
-            errorCode: driverErrorCode(_error)
+            error: commitUnknown ? commitUnknownMessage(_error) : _error === undefined ? undefined : caughtErrorMessage(_error),
+            errorCode: commitUnknown ? COMMIT_UNKNOWN : driverErrorCode(_error)
         };
+    }
+
+    /** For the per-row fallback: one attempt and no BEGIN/COMMIT, so a lost reply leaves the row's fate unknown. */
+    public async runWriteOnce(query: QueryWithParams): Promise<QueryResult> {
+        const start = new Date();
+        const failed = (error: string, errorCode?: string): QueryResult => {
+            const end = new Date();
+            return { start, end, duration: end.getTime() - start.getTime(), success: false, error, errorCode };
+        };
+        let client: unknown;
+        try {
+            client = await this.acquireConnection();
+        } catch (error) {
+            return failed(caughtErrorMessage(error), driverErrorCode(error));
+        }
+        let lost = false;
+        try {
+            const { rows, affectedRows } = await this.executeAutocommit(query, client);
+            const end = new Date();
+            return { start, end, duration: end.getTime() - start.getTime(), affectedRows, success: true, results: rows };
+        } catch (error) {
+            lost = !this.isServerRefusal(error);
+            return lost && !canReplay(query)
+                ? failed(commitUnknownMessage(error), COMMIT_UNKNOWN)
+                : failed(caughtErrorMessage(error), driverErrorCode(error));
+        } finally {
+            if (lost) this.destroyConnection(client);
+            else this.releaseConnection(client);
+        }
     }
 
     public async runTransactionsWithConcurrency(queryGroups: QueryInput[][]): Promise<QueryResult[]> {

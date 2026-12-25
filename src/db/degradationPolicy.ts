@@ -5,6 +5,7 @@ import { getInsertValues, tableChangesExist, throwIfFailedResults, sqlize } from
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
+import { COMMIT_UNKNOWN } from "../errors";
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -18,6 +19,7 @@ export class DegradationPolicy {
 
     /** Re-inserting every row cannot double-insert: the failed batch ran as a transaction and rolled back. */
     async applyPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
+        this.throwIfCommitUnknown(allInsertResults);
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
@@ -39,6 +41,11 @@ export class DegradationPolicy {
             allInsertResults[i] = { ...allInsertResults[i], success: true, affectedRows: inserted, error: undefined };
         }
         return allInsertResults;
+    }
+
+    /** Such rows may already be stored, so a fallback could store them twice or list them as rejected too. */
+    throwIfCommitUnknown(results: QueryResult[]): void {
+        throwIfFailedResults(results.filter(r => r.errorCode === COMMIT_UNKNOWN), "write queries");
     }
 
     /** Rows still failing after `maxRetries` rounds go to `rejectedRowsTable`; without one, this throws. */
@@ -65,8 +72,8 @@ export class DegradationPolicy {
                 // Sqlize as the bulk path does: bound raw, a locale-formatted number could never land.
                 const normalisedRow = getInsertValues(workingMeta, row, this.db.getDialectConfig(), this.db.getConfig(), true);
                 const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], workingMeta, insertType);
-                // Single attempt: an internal retry of an INSERT could duplicate a row whose ambiguous failure had applied (A15).
-                const result = await this.db.runQuery(insertQ, 1);
+                const result = await this.db.runWriteOnce(typeof insertQ === "string" ? { query: insertQ } : insertQ);
+                this.throwIfCommitUnknown([{ ...result, table }]);
                 if (result.success) {
                     totalInserted += result.affectedRows ?? 1;
                 } else {
@@ -122,6 +129,7 @@ export class DegradationPolicy {
 
     /** The atomic merge rolled back, so nothing landed; rows re-run as upserts to match merge semantics. */
     async applyStagingPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
+        this.throwIfCommitUnknown(allInsertResults);
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
         for (let i = 0; i < allInsertResults.length; i++) {
@@ -164,6 +172,7 @@ export class DegradationPolicy {
             if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
             group.push(this.db.getInsertFromStagingQuery(stagingInput, undefined, undefined, pkFilter));
             const result = await this.db.runTransaction(group);
+            this.throwIfCommitUnknown([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted
             else rejected.push(row);
         }

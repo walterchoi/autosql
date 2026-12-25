@@ -4,7 +4,7 @@ import { escapeIdentifier } from "../../utils/escape";
 import type { HistoryHooks} from "../shared/insertBuilderShared";
 import {
     resolveStatementInput, resolveStagingInput, resolveHistoryInput,
-    insertColumns, primaryKeysOf, updatableColumns, flattenInsertParams,
+    insertColumns, isKeyedUpsert, primaryKeysOf, updatableColumns, flattenInsertParams,
     buildHistoryQuery
 } from "../shared/insertBuilderShared";
 
@@ -47,7 +47,7 @@ export const MySQLInsertQueryBuilder = {
 
         let query = `INSERT INTO ${schemaPrefix}${q(table)} (${escapedCols}) VALUES ${valuePlaceholders}`;
         if (insertType === "UPDATE") query += upsertTail(columns, header);
-        return { query, params };
+        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
@@ -67,7 +67,7 @@ export const MySQLInsertQueryBuilder = {
             query += " WHERE " + pkCols.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = ?`; }).join(" AND ");
         }
         if (insertType === "UPDATE") query += upsertTail(columns, header);
-        return { query, params };
+        return { query, params, replaySafe: isKeyedUpsert(insertType, header, databaseConfig) };
     },
 
     getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, pkFilter?: DataRow): QueryInput {

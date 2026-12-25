@@ -174,7 +174,9 @@ export class AutoSQLStreamHandle {
             for (let i = 0; i < chunk.length; i += perStatement) {
                 const sub = chunk.slice(i, i + perStatement);
                 const insertQ = buildInsertIntoStreamStagingQuery(this.stagingTable, this.requireColumns(), sub, config, cursor);
-                const insertResult = await this.db.runTransaction([insertQ]);
+                // Repeats are harmless here because end() keeps only the last staged row for each key.
+                const replaySafe = this.resumable && !!this.primaryKey?.length && config.insertType !== 'INSERT';
+                const insertResult = await this.db.runTransaction([typeof insertQ === 'string' ? insertQ : { ...insertQ, replaySafe }]);
                 if (!insertResult.success) {
                     this.failWithCode(`autoSQLStream: failed to write chunk to staging table '${this.stagingTable}': ${insertResult.error ?? "unknown error"}`, insertResult.errorCode);
                 }
@@ -277,6 +279,7 @@ export class AutoSQLStreamHandle {
             let affectedRows = mergeResult.affectedRows ?? 0;
 
             if (!mergeResult.success) {
+                this.handler['degradation'].throwIfCommitUnknown([{ ...mergeResult, table: this.table }]);
                 // The separators let sqlize normalise values that the DB cast rejected.
                 affectedRows = await this.db.runWithSeparators(separators, () =>
                     this._perRowMerge(stagingRows, updatedMetaData, insertType, maxRetries));
