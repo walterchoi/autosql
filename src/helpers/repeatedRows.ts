@@ -18,8 +18,7 @@ function hasTimeOfDay(value: unknown): boolean {
  * It must be indexed, because every stored row with the same value is read. */
 export function findRepeatColumn(input: InsertInput, config: DatabaseConfig): string | null {
     const header = headerOf(input);
-    const isNew = !input.comparedMetaData || Object.keys(input.comparedMetaData.changes.addColumns).length === Object.keys(header).length;
-    if ((input.insertType ?? config.insertType ?? "UPDATE") !== "UPDATE" || keysOf(header).length > 0 || isNew) return null;
+    if ((input.insertType ?? config.insertType ?? "UPDATE") !== "UPDATE" || keysOf(header).length > 0 || input.previousMetaData === null) return null;
     const usable = Object.keys(header).filter(column => !MANAGED_COLUMNS.includes(column) && (header[column].index || header[column].unique)).sort();
     const ids = usable.filter(column => strongKeyRank(column, input.table) > 0).sort((a, b) => strongKeyRank(a, input.table) - strongKeyRank(b, input.table));
     return ids.at(0) ?? usable.find(column => TIMED.includes(header[column].type ?? "") && input.data.some((row: DataRow) => hasTimeOfDay(row[column]))) ?? null;
@@ -41,7 +40,7 @@ export function buildInsertNewRowsQuery(input: InsertInput, column: string, conf
         if (dialect === "mysql") return `SHA2(CAST(JSON_ARRAY(${cells.map(c => c.cell).join(", ")}) AS CHAR), 256)`;
         if (dialect === "pgsql") return `sha256(convert_to(ROW(${cells.map(c => `${c.cell}::text`).join(", ")})::text, 'UTF8'))`;
         // Each value carries its size, so that no two rows can read alike. The styles keep every digit.
-        const text = (c: { cell: string; type: string }) => `CONVERT(NVARCHAR(MAX), ${c.cell}${c.type === "double" || c.type === "exponent" ? ", 3" : c.type === "date" || TIMED.includes(c.type) ? ", 121" : ""})`;
+        const text = (c: { cell: string; type: string }) => `CONVERT(NVARCHAR(MAX), ${c.cell}${c.type === "double" || c.type === "exponent" ? ", 3" : c.type === "decimal" ? ", 2" : c.type === "date" || TIMED.includes(c.type) ? ", 121" : ""})`;
         return `HASHBYTES('SHA2_256', ${cells.map(c => `CASE WHEN ${c.cell} IS NULL THEN CAST(N'-' AS NVARCHAR(MAX)) ELSE CONCAT(DATALENGTH(${text(c)}), N':', ${text(c)}) END`).join(" + ")})`;
     };
     const own = `s.${q(column)}`;

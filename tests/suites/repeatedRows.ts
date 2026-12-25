@@ -90,6 +90,12 @@ export const repeatedRowsSuite = (config: DatabaseConfig) => describe(`rows sent
         await load(events(), s);
         expect(await load(events(), s)).toMatchObject({ stored: 60, repeated: 0 });
     });
+    if (config.sqlDialect === "sqlserver") test("every digit of a money column counts", async () => {
+        await db.runQuery(`CREATE TABLE ${SCHEMA}.${TABLE} (seen_at DATETIME2 NULL, price MONEY NULL, INDEX by_time (seen_at))`);
+        await db.runQuery(`INSERT INTO ${SCHEMA}.${TABLE} (seen_at, price) VALUES ('2026-01-02 10:00:01', 1.2345)`);
+        expect(await load([{ seen_at: at(1), price: 1.2349 }])).toMatchObject({ stored: 2, repeated: 0 });
+        expect(await load([{ seen_at: at(1), price: 1.2349 }])).toMatchObject({ stored: 2, repeated: 1 });
+    });
     test("history and rejected rows don't get in the way", async () => {
         const h = await connect({ addHistory: true, historyTables: [TABLE], rejectedRowsTable: "rejects" });
         await load(events(), h);
