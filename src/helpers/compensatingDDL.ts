@@ -27,8 +27,8 @@ export function buildCompensatingDDL(
         );
     }
 
-    // Postgres already rolled back; reversing again could error, e.g. ALTER COLUMN TYPE to the type it already has.
-    if (dialectConfig.dialect === 'pgsql') {
+    // Postgres and SQL Server already rolled back; reversing again could error, e.g. ALTER COLUMN TYPE to the type it already has.
+    if (dialectConfig.dialect !== 'mysql') {
         return { queries: [], warnings };
     }
 
@@ -82,13 +82,10 @@ export function buildCompensatingDDL(
         });
     }
 
-    // IF EXISTS: the failed ALTER may never have added them.
+    // Never dropped: if another writer added the same column first, dropping it would delete that writer's data.
     const addedCols = Object.keys(changes.addColumns);
     if (addedCols.length > 0) {
-        const dropClauses = addedCols
-            .map(col => `DROP COLUMN IF EXISTS ${qi(col)}`)
-            .join(', ');
-        queries.push({ query: `ALTER TABLE ${tbl} ${dropClauses};`, params: [] });
+        warnings.push(`DDL rollback (${table}): added column(s) [${addedCols.join(', ')}] were left in place if they were created.`);
     }
 
     return { queries, warnings };

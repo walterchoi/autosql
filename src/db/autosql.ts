@@ -103,7 +103,7 @@ export class AutoSQLHandler {
                 // runQuery: false builds the DDL without executing it.
                 let ddl: string[] = [];
                 try {
-                    const ddlResult = await this.autoConfigureTable({ ...input, runQuery: false }) as QueryInput[];
+                    const ddlResult = await this.autoConfigureTable({ ...input, runQuery: false, dryRun: true }) as QueryInput[];
                     if (Array.isArray(ddlResult)) ddl = ddlResult.map(q => typeof q === "string" ? q : q.query);
                 } catch { /* a noop table may produce no DDL; leave ddl empty */ }
 
@@ -201,6 +201,8 @@ export class AutoSQLHandler {
             let currentMetaDataOrTableChanges: MetadataHeader | AlterTableChanges | null = null;
             let newMetaData: MetadataHeader | null = null;
             let runQuery: boolean = true
+            const dryRun = typeof inputOrTable === "object" && inputOrTable.dryRun === true;
+            const dryRunQueries: QueryInput[] = [];
 
             if (typeof inputOrTable === "object") {
                 table = inputOrTable.table;
@@ -279,8 +281,11 @@ export class AutoSQLHandler {
             if (this.db.getConfig().upgradeCharset && !table.startsWith(stagingPrefix)) {
                 try {
                     const charsetQueries = await this.db.getCharsetUpgradeQueries(table);
-                    if (charsetQueries.length > 0) {
-                        await this.db.runTransaction(charsetQueries);
+                    if (dryRun) {
+                        dryRunQueries.push(...charsetQueries);
+                    } else if (charsetQueries.length > 0) {
+                        const upgraded = await this.db.runTransaction(charsetQueries);
+                        if (!upgraded.success) throw new Error(upgraded.error ?? "unknown error");
                         this.db.log(`[autoConfigureTable] Upgraded existing charset for '${table}'.`);
                     }
                 } catch (charsetErr) {
@@ -288,6 +293,7 @@ export class AutoSQLHandler {
                 }
             }
 
+            if (dryRunQueries.length > 0 && (!tableChanges || !tableChangesExist(tableChanges))) return dryRunQueries;
             if (!tableChanges || !tableChangesExist(tableChanges)) {
                 this.db.log(`Table exists, no changes detected. Skipping ALTER TABLE.`);
                 const end = new Date();
@@ -304,7 +310,8 @@ export class AutoSQLHandler {
             }
     
             this.db.log(`Altering table: ${table} with changes: ${JSON.stringify(tableChanges)}`);
-            return await this.autoAlterTable(table, tableChanges, true, runQuery);
+            const altered = await this.autoAlterTable(table, tableChanges, true, runQuery);
+            return Array.isArray(altered) ? [...dryRunQueries, ...altered] : altered;
         } catch (error) {
             const end = new Date();
             const affectedRows = 0;

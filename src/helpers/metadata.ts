@@ -157,7 +157,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         let sampleSize = Math.round(data.length * sampling);
         sampleSize = Math.max(sampleSize, samplingMinimum);
 
-        const shuffledData = shuffleArray(data);
+        const shuffledData = shuffleArray([...data]);
         sampleData = shuffledData.slice(0, sampleSize);
         remainingData = shuffledData.slice(sampleSize);
     }
@@ -271,20 +271,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         metaData[column].length = metaDataInterim[column].length || 0;
         metaData[column].decimal = metaDataInterim[column].decimal || 0;
 
-        // D-G: past the cap a number cannot keep full precision, so store exact text (opt-in) or round with a warning.
-        if (type === "decimal" && metaDataInterim[column].trueMaxDecimal > decimalScaleCap) {
-            const trueScale = metaDataInterim[column].trueMaxDecimal;
-            const intLen = metaDataInterim[column].intLen ?? 0;
-            if (databaseConfig.decimalToVarchar) {
-                metaData[column].type = "varchar";
-                metaData[column].length = intLen + trueScale + 2;
-                metaData[column].decimal = 0;
-                databaseConfig.logger?.warn?.(`Column "${column}": decimal values carry up to ${trueScale} fractional digit(s), beyond the ${decimalScaleCap}-digit scale ceiling — storing as text (varchar) to preserve exact precision (decimalToVarchar).`);
-            } else {
-                databaseConfig.logger?.warn?.(`Column "${column}": decimal values carry up to ${trueScale} fractional digit(s) but the column scale is capped at ${metaData[column].decimal} — stored values will be ROUNDED. Raise decimalMaxLength, or set decimalToVarchar to store the exact value as text.`);
-            }
-        }
-
         const uniqueSize = metaDataInterim[column].uniqueSet.size;
         const valueCount = metaDataInterim[column].valueCount;
         const saturated = metaDataInterim[column].uniqueSaturated;
@@ -350,19 +336,29 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     }
 
     for (const row of remainingData) {
-        for (const column of allColumns) {
+        // A column can appear only outside the sample; missing it would drop its data.
+        trackColumns(Object.keys(row));
+        for (const { column, meta, interim } of columnStates) {
             const value: unknown = row[column]
-            if (value === null || value === undefined) continue;
+            if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
+                meta.allowNull = true;
+                interim.nullCount++;
+                continue;
+            }
             assertBooleanColumn(column, value);
+            interim.valueCount++;
             // A wider value outside the sample must widen the type, or it overflows or truncates on insert.
             const valueType = predictType(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
             if(!valueType) continue;
-            metaDataInterim[column].types.add(valueType);
-            trackLengths(metaDataInterim[column], value, valueType, databaseConfig, decimalScaleCap);
+            interim.types.add(valueType);
+            trackLengths(interim, value, valueType, databaseConfig, decimalScaleCap);
         }
     }
 
+    const totalRows = data.length;
     for (const column in metaDataInterim) {
+        // A17 again, for a column first seen outside the sample: the sampled rows had no value for it.
+        if (metaDataInterim[column].valueCount + metaDataInterim[column].nullCount < totalRows) metaData[column].allowNull = true;
         if (remainingData.length > 0) {
             const recollated = forceStringSet.has(column)
                 ? "varchar"
@@ -380,6 +376,20 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         }
         metaData[column].length = metaDataInterim[column].length || 0;
         metaData[column].decimal = metaDataInterim[column].decimal || 0;
+
+        // D-G: past the cap a number cannot keep full precision, so store exact text (opt-in) or round with a warning.
+        if (metaData[column].type === "decimal" && metaDataInterim[column].trueMaxDecimal > decimalScaleCap) {
+            const trueScale = metaDataInterim[column].trueMaxDecimal;
+            const intLen = metaDataInterim[column].intLen ?? 0;
+            if (databaseConfig.decimalToVarchar) {
+                metaData[column].type = "varchar";
+                metaData[column].length = intLen + trueScale + 2;
+                metaData[column].decimal = 0;
+                databaseConfig.logger?.warn?.(`Column "${column}": decimal values carry up to ${trueScale} fractional digit(s), beyond the ${decimalScaleCap}-digit scale ceiling — storing as text (varchar) to preserve exact precision (decimalToVarchar).`);
+            } else {
+                databaseConfig.logger?.warn?.(`Column "${column}": decimal values carry up to ${trueScale} fractional digit(s) but the column scale is capped at ${metaData[column].decimal} — stored values will be ROUNDED. Raise decimalMaxLength, or set decimalToVarchar to store the exact value as text.`);
+            }
+        }
 
         // Rows outside the sample may be longer, so text promotion is checked again on the final length.
         const finalLen = metaData[column].length || 0;

@@ -1,9 +1,9 @@
 import crypto from "crypto";
 import { Database, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
-import type { MssqlModule, MssqlPool, MssqlTransaction, MssqlType } from "./mssqlTypes";
+import type { MssqlModule, MssqlPool, MssqlTransaction } from "./mssqlTypes";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
-import type { QueryInput, QueryWithParams, ColumnDefinition, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { SQL_SERVER_CONFIG } from "./config/sqlServerConfig";
 import { isValidSingleQuery } from "./utils/validateQuery";
 import { escapeIdentifier, escapeLiteral } from "./utils/escape";
@@ -17,55 +17,18 @@ import { SchemaLockTimeoutError } from "../errors";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 
-// Unrecognised types fall back to NVARCHAR(MAX).
-function sqlServerBulkType(sql: MssqlModule, meta: ColumnDefinition): MssqlType {
-    const t = (meta.type || "").toLowerCase();
-    const len = typeof meta.length === "number" ? meta.length : undefined;
-    const dec = typeof meta.decimal === "number" ? meta.decimal : undefined;
-    switch (t) {
-        case "int": case "integer": case "mediumint": return sql.Int;
-        case "bigint": return sql.BigInt;
-        case "smallint": case "tinyint": return sql.SmallInt;
-        case "float": case "double": return sql.Float;
-        case "decimal": return sql.Decimal(len ?? 18, dec ?? 2);
-        case "boolean": return sql.Bit;
-        case "date": return sql.Date;
-        case "time": return sql.Time;
-        case "datetime": case "timestamp": case "datetimetz": case "datetimeoffset": return sql.DateTime2;
-        case "varchar": return (len && len <= 4000) ? sql.NVarChar(len) : sql.NVarChar(sql.MAX);
-        default: return sql.NVarChar(sql.MAX);
-    }
-}
-
 // The parameter type keeps objects out, which String() would turn into "[object Object]".
-function stringifyScalar(v: string | number | boolean | bigint | Date): string {
+function stringifyScalar(v: string | number | boolean | bigint): string {
     return String(v);
 }
 
-// Unparseable numbers and dates become null.
-function sqlServerBulkCoerce(v: unknown, meta: ColumnDefinition): number | boolean | Date | string | null {
+// Text, so the server converts each cell exactly as it does an nvarchar parameter. Converting here shifted
+// datetimes by the host's zone, rounded large numbers and turned times and bad values into NULL.
+function sqlServerBulkCoerce(v: unknown): string | null {
     if (v === null || v === undefined) return null;
-    if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean" && !(v instanceof Date)) {
-        throw new Error(`sqlServerBulkCoerce: unsupported value type "${typeof v}" — values must already be sqlized to a string/number/boolean/Date.`);
-    }
-    const t = (meta.type || "").toLowerCase();
-    if (["int", "integer", "mediumint", "bigint", "smallint", "tinyint", "float", "double", "decimal"].includes(t)) {
-        if (v === "") return null;
-        const n = Number(v);
-        return Number.isNaN(n) ? null : n;
-    }
-    if (t === "boolean") {
-        if (v === "") return null;
-        return v === true || v === 1 || v === "1" || stringifyScalar(v).toLowerCase() === "true";
-    }
-    if (["date", "time", "datetime", "timestamp", "datetimetz", "datetimeoffset"].includes(t)) {
-        if (v === "") return null;
-        if (v instanceof Date) return v;
-        // The cast hides booleans, which Date accepts too: true becomes 1ms past the epoch.
-        const d = new Date(v as string | number);
-        return isNaN(d.getTime()) ? null : d;
-    }
-    return stringifyScalar(v);
+    if (typeof v === "string") return v;
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return stringifyScalar(v);
+    throw new Error(`sqlServerBulkCoerce: unsupported value type "${typeof v}"; values must already be sqlized.`);
 }
 
 /** Below this a VALUES statement is as quick (its cost grows with the parameter count). */
@@ -191,15 +154,13 @@ export class SqlServerDatabase extends Database {
         const qualified = `${schema ? `${escapeIdentifier(schema, "sqlserver")}.` : ""}${escapeIdentifier(table, "sqlserver")}`;
         const tvp = new sql.Table(qualified);
         tvp.create = false;
-        for (const col of columns) {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a caller's column may not be in the header
-            const meta = header[col] || { type: "varchar" };
-            tvp.columns.add(col, sqlServerBulkType(sql, meta), { nullable: meta.allowNull !== false });
-        }
-        for (const row of rows) {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same unmapped-column case
-            tvp.rows.add(...row.map((v, i) => sqlServerBulkCoerce(v, header[columns[i]] || { type: "varchar" })));
-        }
+        const cells = rows.map(row => row.map(sqlServerBulkCoerce));
+        columns.forEach((col, i) => {
+            const width = cells.some(row => (row[i]?.length ?? 0) > 4000) ? sql.MAX : 4000;
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- col may not be a header key
+            tvp.columns.add(col, sql.NVarChar(width), { nullable: header[col]?.allowNull !== false });
+        });
+        for (const row of cells) tvp.rows.add(...row);
         await new sql.Request(pool).bulk(tvp);
         const end = new Date();
         return { start, end, duration: end.getTime() - start.getTime(), success: true, affectedRows: rows.length };

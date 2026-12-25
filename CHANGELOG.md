@@ -1,13 +1,7 @@
-## [Unreleased]
-
-### 🔧 Development
-- The `mssql` driver surface and other untyped values now have real types; lint warnings go from 195 to 0.
-  `DataRow` is unchanged.
-- Code comments now only say why, in at most two lines. No behaviour change.
-
 ## [3.3.0] - 2026-12-25
 
-> **Performance and security.** One new option, no default changes in autosql itself. Figures and method: `docs/performance.md`.
+> **Performance, security and data-safety fixes.** One new option, no default changes in autosql itself. If you use
+> `bulkLoad` on MySQL or SQL Server, read the first two bug fixes. Figures and method: `docs/performance.md`.
 
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
@@ -20,6 +14,18 @@
 - **Cheaper introspection, type inference, value conversion and composite-key search.**
 
 ### 🐛 Bug Fixes
+- **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
+  host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
+  NULL. **Data loaded this way may need reloading.** The server now converts the values itself.
+- **`bulkLoad` on MySQL stored a changed value where the default path fails** (`'12abc'` as 12, out-of-range numbers
+  clamped, long text cut). Such a batch is now rolled back and goes through `INSERT`.
+- **`sampling` missed rows outside the sample.** A blank there left the column NOT NULL or turned it into text, and a
+  column that appeared only there was left out. It also shuffled the caller's array.
+- **`decimalToVarchar` with `decimalMaxLength`** created a column too short for the value.
+- **`preview()` with `upgradeCharset`** ran the conversion on MySQL. It now only reports it. A failed conversion is no
+  longer logged as done.
+- **A failed `ALTER` on MySQL or SQL Server** sent rollback DDL those servers reject. Columns already added are now left
+  in place, with a warning: dropping them could delete another writer's data.
 - **SQL Server: a staged load of 100 rows failed above ~40 columns** ("exceeds the maximum allowed number of
   4096 elements"). It now loads. `useStagingInsert: false` still has the limit.
 
@@ -34,6 +40,9 @@
   the client). It comes with `mssql`; refresh your lockfile. The `mssql` peer range is unchanged.
 
 ### 🔧 Development
+- The `mssql` driver surface and other untyped values now have real types; lint warnings go from 195 to 0.
+  `DataRow` is unchanged.
+- Code comments now only say why, in at most two lines. No behaviour change.
 - Dev dependencies updated; `glob`, `minimatch` and `test-exclude` are overridden to their next majors to clear
   advisories in Jest's tooling. `npm audit` reports 0. TypeScript stays on 6 until `ts-jest` and
   `typescript-eslint` support 7.

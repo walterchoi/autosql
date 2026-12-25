@@ -112,7 +112,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 - `safeMode?: boolean` — prevent any table alteration at runtime. Defaults to `false`.
 - `deleteColumns?: boolean` — allow dropping existing columns when altering. Defaults to `false`.
 - `dropUniqueConstraints?: boolean` — allow autosql to drop a `UNIQUE` constraint that incoming data would violate. Default `false` keeps the constraint and fails the load loud, rather than permanently removing a uniqueness guarantee on the strength of one batch. Mirrors `deleteColumns`.
-- `bulkLoad?: boolean` — populate staging with the dialect's native bulk-copy (Postgres `COPY FROM STDIN` via the optional `pg-copy-streams`, MySQL `LOAD DATA LOCAL INFILE`, SQL Server's `mssql` bulk API) instead of parameterised `INSERT`. Much faster for large loads; merge/upsert semantics are unchanged. Falls back to `INSERT` with a warning on failure. Defaults to `false`.
+- `bulkLoad?: boolean` — populate staging with the dialect's native bulk-copy (Postgres `COPY FROM STDIN` via the optional `pg-copy-streams`, MySQL `LOAD DATA LOCAL INFILE`, SQL Server's `mssql` bulk API) instead of parameterised `INSERT`. Much faster for large loads; merge/upsert semantics are unchanged. A batch whose values the database would change or reject goes through `INSERT` instead, so results match the default path. Falls back to `INSERT` with a warning on failure. Defaults to `false`.
 - `autoSplit?: boolean` — automatically split a dataset across multiple tables when row size or column count exceeds dialect limits. Defaults to `false`.
 - `addNested?: boolean` / `nestedTables?: string[]` — extract nested JSON objects/arrays into separate tables with composite primary keys. Defaults to `false`.
 

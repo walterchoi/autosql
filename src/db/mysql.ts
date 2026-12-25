@@ -125,7 +125,24 @@ export class MySQLDatabase extends Database {
                 sql,
                 infileStreamFactory: () => Readable.from([Buffer.from(body, "utf8")])
             };
-            await client.query(queryWithInfileStream);
+            // LOCAL turns conversion errors into warnings and stores a changed value, so undo and let the caller
+            // fall back to INSERT, which accepts or rejects the rows properly.
+            await client.query("START TRANSACTION");
+            try {
+                const [result] = await client.query<ResultSetHeader>(queryWithInfileStream);
+                if (result.warningStatus > 0) {
+                    const [warnings] = await client.query<RowDataPacket[]>("SHOW WARNINGS");
+                    const changed = warnings.find(w => w.Level !== "Note");
+                    // The server lists at most max_error_count warnings; an unlisted one may be a changed value.
+                    if (changed || warnings.length < result.warningStatus) {
+                        throw new Error(`LOAD DATA would change values: ${String(changed?.Message ?? "too many warnings to list")}`);
+                    }
+                }
+                await client.query("COMMIT");
+            } catch (error) {
+                await client.query("ROLLBACK");
+                throw error;
+            }
             const end = new Date();
             return { start, end, duration: end.getTime() - start.getTime(), success: true, affectedRows: rows.length };
         } finally {
