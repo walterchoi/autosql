@@ -864,7 +864,7 @@ export class AutoSQLHandler {
             }
 
             const tLoad = perf();
-            const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL' });
+            const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL', leaveOutRepeats: true });
             phases.load = perf() - tLoad;
 
             const affectedRows = insertResults.reduce((sum, res) => sum + (res.affectedRows || 0), 0);

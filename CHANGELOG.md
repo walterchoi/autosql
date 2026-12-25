@@ -33,8 +33,9 @@
 - **A new table gets a guessed key only if a column surely identifies a row:** `id`, the table's own id (`order_id` or
   `orderId` in `orders`), or `uuid`/`guid`. An owner's id (`account_id`, `tenant_id`) joins it, and so does an id with one
   value throughout the first load. Other guesses, such as `customer_id` in `orders` or `date` + `campaign`, overwrote
-  rows. **Such a table now has no key: a corrected or re-sent row is added beside the old one**, and `warnings` suggests
-  the key to pass. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
+  rows. **Such a table now has no key: a corrected row is added beside the old one**, and `warnings` suggests the key to
+  pass. `autoSQL` leaves out exact repeats of stored rows that have their own id or a time of day (`repeatedRows`); chunks
+  and streams don't. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
 - **`autoSplit` refuses a table without a key**, because its parts couldn't be joined again. History is skipped for one, with
   a warning, where it used to fail the load.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to

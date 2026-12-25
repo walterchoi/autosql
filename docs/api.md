@@ -71,6 +71,7 @@ Each method works with the same `Database` instance.
 
 - **`warnings`** — everything a `logger.warn` would have been told, such as an ambiguous number format. `preview` returns them too. Always an array.
 - **`rejectedRows`** — how many rows went to `rejectedRowsTable` instead of the target. `success` is still `true`.
+- **`repeatedRows`** — rows left out because a table without a primary key already had them. See [how a key is guessed](configuration.md#type-inference).
 - **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
 - **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.
 

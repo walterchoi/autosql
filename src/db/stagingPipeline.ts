@@ -308,9 +308,28 @@ export class StagingPipeline {
         return { uniques, primary };
     }
 
+    private async runMerges(insertInput: InsertInput[], groups: QueryInput[][]): Promise<QueryResult[]> {
+        const results = await this.db.runTransactionsWithConcurrency(groups);
+        this.handler['degradation'].throwIfFinal(results);
+        for (const [i, input] of insertInput.entries()) {
+            if (input.repeatColumn === undefined) continue;
+            if (!results[i].success) {
+                // Nothing was stored. An old server may lack the functions, and any real problem comes up again.
+                this.db.warn(`Could not look for rows that '${input.table}' already has, so all rows are added: ${results[i].error ?? "unknown error"}`);
+                results[i] = await this.db.runTransaction(buildMergeGroup(this.db, { ...input, repeatColumn: undefined }));
+                continue;
+            }
+            const repeated = input.data.length - (results[i].affectedRows ?? input.data.length);
+            const report = this.db.getReport();
+            if (repeated <= 0 || !report) continue;
+            report.repeatedRows += repeated;
+            this.db.warn(`${repeated} rows were already stored in '${input.table}' with the same "${input.repeatColumn}" and the same values, so they were not added again.`);
+        }
+        return results;
+    }
+
     async insertFromStagingTables(insertInput: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
-        const stagingInsertQueries = insertInput.map(input => buildMergeGroup(this.db, input));
-        const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
+        const allInsertResults = await this.runMerges(insertInput, insertInput.map(input => buildMergeGroup(this.db, input)));
 
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
         const config = this.db.getConfig();
@@ -330,7 +349,7 @@ export class StagingPipeline {
             historyByTable.set(getTrueTableName(h.table, h.stagingPrefix, h.historyTableSuffix), h);
         }
         const groups = insertInput.map(input => buildMergeGroup(this.db, input, historyByTable.get(input.table)));
-        const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
+        const allResults = await this.runMerges(insertInput, groups);
 
         this.handler['degradation'].throwIfFinal(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
