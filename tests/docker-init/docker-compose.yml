@@ -27,10 +27,8 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    # Enable TLS with a throwaway self-signed cert (regenerated each start) so the `ssl` passthrough
-    # can be live-tested. `ssl=on` makes SSL AVAILABLE, not required, so existing plaintext test
-    # connections are unaffected. The entrypoint is overridden to generate the cert as root with the
-    # perms Postgres requires (key 0600, owned by postgres), then hand off to the normal entrypoint.
+    # `ssl=on` makes TLS available, not required, so plaintext tests still connect.
+    # Postgres refuses a key not owned by postgres with mode 0600, hence creating the cert as root first.
     entrypoint:
       - /bin/bash
       - -c
@@ -50,10 +48,7 @@ services:
       retries: 20
       start_period: 20s
 
-  # SQL Server / Azure SQL (Class A row-store — the first warehouse-adjacent destination).
-  # azure-sql-edge is the lightweight, cross-arch (amd64/arm64) Azure-branded image; it speaks
-  # the same T-SQL/TDS as Azure SQL Database. Schema bootstrap (the "test_schema" schema) is done
-  # by the sqlserver adapter/test harness — SQL Server has no /docker-entrypoint-initdb.d hook.
+  # This image has no init-script hook, so the test harness creates test_schema.
   sqlserver:
     image: mcr.microsoft.com/azure-sql-edge:latest
     environment:
@@ -63,8 +58,7 @@ services:
       - "1433:1433"
     volumes:
       - sqlserver_data:/var/opt/mssql
-    # azure-sql-edge ships no sqlcmd, so probe the TDS port instead (bash is available on the image).
-    # Combined with start_period this reports healthy once the engine is accepting connections.
+    # The image ships no sqlcmd, so probe the TDS port instead.
     healthcheck:
       test: ["CMD-SHELL", "timeout 1 bash -c '</dev/tcp/localhost/1433' || exit 1"]
       interval: 5s

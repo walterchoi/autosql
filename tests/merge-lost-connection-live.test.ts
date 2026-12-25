@@ -1,8 +1,7 @@
 import { Database, DB_CONFIG } from "./utils/testConfig";
 
-// runTransaction retries a lost connection. That is only safe if the server cannot commit on its own, so
-// the COMMIT must not be sent until the INSERT has returned. A keyless table has nothing else to stop the
-// retry from storing every row twice (the A15 hazard).
+// Retrying a lost connection is only safe if COMMIT isn't sent until the INSERT has returned.
+// On a keyless table nothing else stops the retry from storing every row twice (A15).
 describe("a connection lost mid-merge does not duplicate rows (Postgres, live)", () => {
     const REF = "test_schema.merge_lost_connection";
     test("INSERT…SELECT into a keyless table is stored once", async () => {
@@ -22,7 +21,7 @@ describe("a connection lost mid-merge does not duplicate rows (Postgres, live)",
             };
             const r = await db.runTransaction([{ query: `INSERT INTO ${REF} SELECT 1 FROM pg_sleep(1.5)`, params: [] }]);
             expect(r.success).toBe(true);
-            expect(acquired).toBe(2); // it really was retried
+            expect(acquired).toBe(2);
             await new Promise(res => setTimeout(res, 1500)); // let the orphaned backend finish
             const count = await db.runQuery(`SELECT COUNT(*)::int AS c FROM ${REF}`);
             expect(count.results[0].c).toBe(1);

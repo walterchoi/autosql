@@ -11,10 +11,6 @@ const BASE_CONFIG: DatabaseConfig = {
     database: "testdb"
 };
 
-// ---------------------------------------------------------------------------
-// SchemaLockTimeoutError
-// ---------------------------------------------------------------------------
-
 describe("SchemaLockTimeoutError", () => {
     test("is an instance of Error", () => {
         const err = new SchemaLockTimeoutError("test");
@@ -42,10 +38,6 @@ describe("SchemaLockTimeoutError", () => {
         expect(fn).toThrow(Error);
     });
 });
-
-// ---------------------------------------------------------------------------
-// validateConfig — useSchemaLock and schemaLockTimeout
-// ---------------------------------------------------------------------------
 
 describe("validateConfig — advisory lock options", () => {
     test("defaults useSchemaLock to false", () => {
@@ -87,13 +79,8 @@ describe("validateConfig — advisory lock options", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// PostgresDatabase lock key determinism (white-box test of hash function)
-// ---------------------------------------------------------------------------
-
 describe("advisory lock key determinism", () => {
-    // White-box test of PostgresDatabase.getLockKey — a pair of int4 keys derived from sha256
-    // (used with the pg_advisory_lock(int4, int4) 64-bit form). No connection is needed.
+    // The key is a pair of int4s from sha256, for the pg_advisory_lock(int4, int4) form.
     const pgDb: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
     const key = (t: string): [number, number] => pgDb.getLockKey(t);
 
@@ -120,15 +107,11 @@ describe("advisory lock key determinism", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// releaseSchemaLock — connection disposal on unlock failure (F7)
-// ---------------------------------------------------------------------------
-// White-box: inject a fake pooled client into schemaLockConnections and drive
-// releaseSchemaLock directly. No live DB needed — createPool is lazy.
+// createPool is lazy, so a fake pooled client is enough and no live DB is needed (F7).
 
 describe("releaseSchemaLock — connection disposal (F7)", () => {
     test("mysql: returns the connection to the pool on successful RELEASE_LOCK", async () => {
-        const db: any = Database.create(BASE_CONFIG); // mysql
+        const db: any = Database.create(BASE_CONFIG);
         const client = { query: jest.fn().mockResolvedValue([[], []]), release: jest.fn(), destroy: jest.fn() };
         db.schemaLockConnections.set("t", client);
         await db.releaseSchemaLock("t");
@@ -172,13 +155,7 @@ describe("releaseSchemaLock — connection disposal (F7)", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// acquireSchemaLock — stale-connection handling (lint-and-dedup audit, Tier 2)
-// ---------------------------------------------------------------------------
-// White-box, written BEFORE collapsing the identical "release any stale connection registered
-// for this table" + "release the new client if the map wasn't updated to it" blocks (mysql.ts/
-// pgsql.ts) into shared Database helpers. `db.connection` is pre-set to a fake pool so
-// acquireSchemaLock skips establishConnection() entirely — no live DB needed.
+// `db.connection` is pre-set to a fake pool so acquireSchemaLock skips establishConnection() and needs no live DB.
 
 describe("acquireSchemaLock — stale-connection handling (Tier 2 characterization)", () => {
     test("mysql: releases a stale connection already registered for the table before overwriting it", async () => {
@@ -224,7 +201,7 @@ describe("acquireSchemaLock — stale-connection handling (Tier 2 characterizati
         const client = { release: jest.fn(), query: jest.fn().mockResolvedValue({ rows: [{ acquired: false }] }) };
         db.connection = { connect: jest.fn().mockResolvedValue(client) };
 
-        // timeoutSeconds: 0 → deadline is now, so the poll loop never iterates and it fails fast.
+        // A zero timeout puts the deadline at now, so the poll loop never runs.
         await expect(db.acquireSchemaLock("t", 0)).rejects.toThrow(SchemaLockTimeoutError);
         expect(client.release).toHaveBeenCalledTimes(1);
         expect(db.schemaLockConnections.has("t")).toBe(false);

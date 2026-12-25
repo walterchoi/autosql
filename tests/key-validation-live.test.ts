@@ -3,10 +3,8 @@ import { DuplicateKeyError, NullKeyError } from "../src/errors";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { ALL_DIALECT_CONFIGS } from "./utils/allDialects";
 
-// `onDuplicateKey: 'error'` and `onNullKey: 'error'`, end to end on every dialect. The contract:
-// a rejected load fails with a typed error naming key columns and row indexes (never a value) BEFORE
-// any DDL or write, on the one-shot path (`autoSQL` reports it as errorCode + keyError, since it
-// never throws) and per `write()` chunk on a stream (which throws).
+// A rejected load must fail before any DDL or write, and name columns and row indexes but never a value.
+// `autoSQL` reports it on the result since it never throws, while a stream's `write()` throws.
 
 const SECRET_A = "pii-key-7731@example.com";
 const SECRET_B = "pii-key-9042@example.com";
@@ -45,9 +43,8 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 expect(r.keyError).toBeInstanceOf(DuplicateKeyError);
                 expect(r.keyError?.keyColumns).toEqual(["email"]);
                 expect(r.keyError?.rowIndexes).toEqual([0, 2]);
-                // No cell value anywhere a caller or a log can see it.
+                // Key values can be personal data, so none may reach a caller or a log.
                 expect(leaks(r.error ?? "", JSON.stringify(r.keyError), JSON.stringify({ ...r, keyError: undefined }))).toBe(false);
-                // Nothing was written: not the table, not its staging twin.
                 expect(await tableExists()).toBe(false);
             });
 
@@ -59,7 +56,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 expect(r.errorCode).toBe("AUTOSQL_DUPLICATE_KEY");
                 expect(r.keyError?.keyColumns).toEqual(["id"]);
                 expect(r.keyError?.rowIndexes).toEqual([0, 1]);
-                expect(await count()).toBe(2); // the failed load changed nothing
+                expect(await count()).toBe(2);
             });
 
             test("a composite key is compared as a tuple", async () => {
@@ -89,8 +86,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 const implicit = await db.autoSQL(T, dup, undefined, ["id"]);
                 await dropAll();
                 const explicit = await db.autoSQL(T, dup, undefined, ["id"], { onDuplicateKey: "last_wins" });
-                // Whatever the dialect does with it (MySQL keeps the last row, Postgres and SQL Server
-                // fail on the statement), naming the default changes nothing and no typed error appears.
+                // MySQL keeps the last row while Postgres and SQL Server fail, so only equality with the default is checked.
                 expect(explicit.success).toBe(implicit.success);
                 expect(explicit.errorCode).not.toBe("AUTOSQL_DUPLICATE_KEY");
                 expect(explicit.keyError).toBeUndefined();
@@ -176,7 +172,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 expect(err.keyColumns).toEqual(["email"]);
                 expect(err.rowIndexes).toEqual([0, 2]);
                 expect(leaks(err.message, JSON.stringify(err))).toBe(false);
-                expect((await h.stagingState()).stagedRows).toBe(0); // no staging table was even created
+                expect((await h.stagingState()).stagedRows).toBe(0);
 
                 await h.write([{ email: SECRET_A }, { email: SECRET_B }]);
                 expect((await h.end()).success).toBe(true);
@@ -187,7 +183,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 const h = await db.openStream(T, undefined, ["id"], { sessionKey: "kv-cursor", onDuplicateKey: "error" });
                 try {
                     await expect(h.write([{ id: 1 }, { id: 1 }], { cursor: "page-1" })).rejects.toBeInstanceOf(DuplicateKeyError);
-                    await h.write([{ id: 1 }, { id: 2 }], { cursor: "page-1" }); // the corrected page, same cursor
+                    await h.write([{ id: 1 }, { id: 2 }], { cursor: "page-1" });
                     expect((await h.stagingState()).cursors).toEqual(["page-1"]);
                 } finally {
                     await h.abort();

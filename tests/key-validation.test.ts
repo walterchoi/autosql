@@ -2,9 +2,6 @@ import { DuplicateKeyError, NullKeyError } from "../src/errors";
 import { assertKeyIntegrity, findDuplicateKeyRows, findNullKeyRows, isNullishKeyCell } from "../src/helpers/keyValidation";
 import * as autosql from "../src";
 
-// Unit coverage for the opt-in key checks (`onDuplicateKey` / `onNullKey`). The live files exercise the
-// same rules end to end on each dialect; this pins the pure decision logic and the error shape.
-
 const SECRET = "pii-key-7731@example.com";
 
 describe("isNullishKeyCell", () => {
@@ -80,7 +77,7 @@ describe("assertKeyIntegrity", () => {
     test("reports the null rows first, and never counts them as duplicates", () => {
         const rows = [{ id: 1 }, { id: null }, { id: null }, { id: 1 }];
         expect(() => assertKeyIntegrity(rows, ["id"], { onDuplicateKey: "error", onNullKey: "error" })).toThrow(NullKeyError);
-        // With only the duplicate check on, the blanks are skipped and the real duplicate is found.
+        // With only the duplicate check on, blank keys are skipped rather than reported.
         try {
             assertKeyIntegrity(rows, ["id"], { onDuplicateKey: "error" });
             throw new Error("expected DuplicateKeyError");

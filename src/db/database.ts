@@ -6,20 +6,12 @@ import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
 
-// Kept as its own function, taking a bare `unknown` with no other narrowing in scope.
-// no-base-to-string is correct, not a false positive, about the callers of this: excluding
-// `undefined` from `unknown` (e.g. `_error === undefined ? ... : ...`) narrows to a type that
-// could still be a plain object, so stringifying IT directly would risk `[object Object]`. Calling
-// this function instead hands the *original*, un-narrowed `unknown` to the instanceof/String()
-// check below, which is exactly what the rule allows.
+// Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to.
 function caughtErrorMessage(e: unknown): string {
     return e instanceof Error ? e.message : String(e);
 }
 
-/**
- * Normalise a driver error's structured code for QueryResult.errorCode: non-empty string (mysql2
- * `code` / pg SQLSTATE) or number (SQL Server). Empty-string `code` → undefined; numeric `0` → "0".
- */
+/** mysql2 `code`, Postgres SQLSTATE, or SQL Server error number. */
 export function driverErrorCode(err: unknown): string | undefined {
     if (typeof err !== "object" || err === null || !("code" in err)) return undefined;
     const code = err.code;
@@ -40,11 +32,9 @@ export abstract class Database {
     protected config: DatabaseConfig;
     public autoSQLHandler!: AutoSQLHandler;
     protected abstract getPermanentErrors(): Promise<string[]>;
-    // Per-operation schema override, so concurrent calls with different schemas don't race on a
-    // shared, mutated this.config.schema.
+    // Per operation, so concurrent calls with different schemas don't race on shared config.
     private schemaContext = new AsyncLocalStorage<string>();
-    // Per-operation number-format override, so a resolved {thousands, decimal} pair reaches
-    // inference/sqlize/worker dispatch for one load without mutating shared config.
+    // Per operation, so one load's detected separators don't leak into another's.
     private separatorContext = new AsyncLocalStorage<{ thousands: string; decimal: string }>();
 
     constructor(config: DatabaseConfig) {
@@ -64,13 +54,11 @@ export abstract class Database {
         return cfg;
     }
 
-    /** Run `fn` with `schema` as the effective config schema, without mutating shared config. A falsy schema runs `fn` unchanged. */
     public runWithSchema<T>(schema: string | undefined, fn: () => T): T {
         if (!schema) return fn();
         return this.schemaContext.run(schema, fn);
     }
 
-    /** Run `fn` with resolved number-format separators as the effective config, without mutating shared config. A falsy pair runs `fn` unchanged. */
     public runWithSeparators<T>(separators: { thousands: string; decimal: string } | undefined, fn: () => T): T {
         if (!separators) return fn();
         return this.separatorContext.run(separators, fn);
@@ -95,12 +83,7 @@ export abstract class Database {
     public warn(msg: string): void { this.config.logger?.warn?.(msg); }
     public error(msg: string): void { this.config.logger?.error?.(msg); }
 
-    /**
-     * Warn once when a computed schema change (drop/PK change/unique-drop) is blocked by its
-     * opt-in flag defaulting to false (R9), naming the columns and the flag to flip. Doesn't fire
-     * on an unchanged re-ingest: `primaryKeyChanges` only populates on a genuine delta, and
-     * `dropColumns` is rename-folded.
-     */
+    /** Otherwise a change held back by an opt-in flag that defaults to false would go unnoticed (R9). */
     protected warnBlockedSchemaChanges(table: string, changes: AlterTableChanges): void {
         if (changes.dropColumns.length && !this.config.deleteColumns) {
             this.warn(`Schema change not applied to '${table}': ${changes.dropColumns.length} column(s) would be dropped (${changes.dropColumns.join(", ")}) but 'deleteColumns' is off. Set deleteColumns: true to apply the drop, or leave it off to keep the columns.`);
@@ -113,11 +96,7 @@ export abstract class Database {
         }
     }
 
-    /**
-     * Opt-in charset upgrade (R8): return DDL converting text columns whose charset differs from the
-     * target. No-op in the base impl, because only MySQL has the 3-byte `utf8` vs 4-byte `utf8mb4`
-     * split; Postgres `UTF8` already stores 4-byte chars.
-     */
+    /** Only MySQL splits 3-byte `utf8` from 4-byte `utf8mb4`, so the base does nothing (R8). */
     public getCharsetUpgradeQueries(_table: string): Promise<QueryInput[]> {
         return Promise.resolve([]);
     }
@@ -129,9 +108,9 @@ export abstract class Database {
             sqlserver: SqlServerDatabase
         };
 
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- `Database.create` is a public entry point; a plain-JS caller can pass a config missing sqlDialect despite the TS type.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a plain-JS caller can omit sqlDialect
         const dialect = config.sqlDialect?.toLowerCase();
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- this IS the validation for an unsupported/missing dialect; dialects is a bracket-indexed lookup (noUncheckedIndexedAccess isn't set).
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- this is the runtime check for an unsupported dialect
         if (!dialects[dialect]) {
             throw new Error(`Unsupported SQL dialect: ${dialect}`);
         }
@@ -147,16 +126,12 @@ export abstract class Database {
 
     public abstract establishDatabaseConnection(): Promise<void>;
     public abstract testQuery(queryOrParams: QueryInput): Promise<{ success: true }>;
-    // When `client` is provided the query runs on that pinned connection and the connection is
-    // NOT released here (the transaction owner manages its lifecycle). Without a client, a
-    // throwaway pool connection is acquired and released per call (standalone queries).
+    // With `client`, the query runs on that connection and does not release it: the transaction owner does.
     protected abstract executeQuery(queryOrParams: QueryInput, client?: unknown): Promise<{ rows: DataRow[]; affectedRows: number }>;
-    // Acquire/release a single pooled connection so a transaction can run all of its
-    // statements (START/…/COMMIT/ROLLBACK) on the same connection.
+    // One pinned connection, because a transaction's statements must all run on it.
     protected abstract acquireConnection(): Promise<unknown>;
     protected abstract releaseConnection(client: unknown): void;
-    // Discard a connection instead of returning it to the pool — used when a ROLLBACK failed, so the
-    // next borrower isn't handed a connection stuck in an aborted-transaction state (A24).
+    // For a failed ROLLBACK: the next borrower must not get a connection in an aborted transaction (A24).
     protected abstract destroyConnection(client: unknown): void;
 
     public async establishConnection(): Promise<void> {
@@ -175,8 +150,7 @@ export abstract class Database {
             } catch (error) {
                 this.error(`Database connection attempt ${attempts + 1} failed: ${error instanceof Error ? error.message : String(error)}`);
 
-                // Close any SSH tunnel opened on this attempt so a retry/final-throw doesn't leak an
-                // SSH connection per failed attempt.
+                // Otherwise each failed attempt leaks an SSH connection.
                 if (this.config.sshClient) {
                     try { this.config.sshClient.end(); } catch { /* already closed / never connected */ }
                     this.config.sshClient = undefined;
@@ -213,9 +187,7 @@ export abstract class Database {
         const query = this.getCheckSchemaQuery(schemaName);
         const result = await this.runQuery(query);
 
-        // A failed query means we could NOT determine existence (connectivity/auth/permissions), not
-        // that the schema is absent. Masking as `false` would mislead a caller into re-creating an
-        // existing schema or skipping one that exists — surface the failure instead of guessing.
+        // A failed query can't tell whether the schema exists, and `false` could make a caller re-create it.
         if (!result.success) {
             throw new Error(`checkSchemaExists: could not determine schema existence — ${result.error ?? "unknown error"}`);
         }
@@ -232,11 +204,7 @@ export abstract class Database {
         return { [schemaName]: resultsArray[0]?.[schemaName] === 1 };
     }
 
-    /**
-     * Create the schema if it doesn't exist. Resolves `{ [schemaName]: true }`, plus a deprecated
-     * `success: true`. THROWS when the CREATE fails, with the driver code on `error.code`, so a
-     * login without create rights surfaces the real cause rather than a later "schema not found".
-     */
+    /** Throws with the driver code on `error.code`, so missing rights don't surface later as "schema not found". */
     public async createSchema(schemaName: string): Promise<Record<string, boolean>> {
         let result: QueryResult;
         try {
@@ -244,18 +212,18 @@ export abstract class Database {
         } catch (error) {
             throw new Error(`Failed to create schema "${schemaName}": ${error instanceof Error ? error.message : String(error)}`);
         }
-        // runQuery reports a SQL error as success:false rather than throwing.
+        // runQuery reports a SQL error as success:false instead of throwing.
         if (!result.success) {
             const err: Error & { code?: string } = new Error(`Failed to create schema "${schemaName}": ${result.error ?? "unknown error"}${result.errorCode ? ` [${result.errorCode}]` : ""}`);
             if (result.errorCode) err.code = result.errorCode;
             throw err;
         }
-        // `success` is kept for callers written against the old `{ success: true }` return (deprecated).
+        // Deprecated: `success` is kept for callers of the old `{ success: true }` return.
         return { [schemaName]: true, success: true };
     }
 
     public createTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- public method; a plain-JS caller can pass null/undefined for headers despite the TS type, and this gives a clear error instead of a raw Object.keys(null) crash.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a plain-JS caller can pass null headers
         if (!table || !headers || Object.keys(headers).length === 0) {
             throw new Error("Invalid table configuration: table name and headers are required.");
         }
@@ -264,7 +232,7 @@ export abstract class Database {
     }
 
     public async alterTableQuery(table: string, oldHeaders: MetadataHeader, newHeaders: MetadataHeader): Promise<QueryInput[]> {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- public method; same JS-caller boundary reasoning as createTableQuery above.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a plain-JS caller can pass null headers
         if (!table || !oldHeaders || !newHeaders) {
             throw new Error("Invalid table configuration: table name and headers are required.");
         }
@@ -279,10 +247,8 @@ export abstract class Database {
     
         return this.getDropTableQuery(table);
     }
-    
 
-    // Require a pinned connection — a transaction spread across throwaway pool connections isn't
-    // atomic. Call runTransaction for atomic multi-statement work rather than these directly.
+    // Without a pinned connection the statements could land on different ones and not be atomic.
     public async startTransaction(client: unknown): Promise<void> {
         if (!client) throw new Error("startTransaction requires a pinned connection; use runTransaction() for atomic transactions.");
         await this.executeQuery("START TRANSACTION;", client);
@@ -320,10 +286,7 @@ export abstract class Database {
     }
     
     public async runQuery(queryOrParams: QueryInput, maxAttemptsOverride?: number): Promise<QueryResult> {
-        // `maxAttemptsOverride` lets a caller opt out of the internal retry — matters for a
-        // non-idempotent statement (single-row INSERT), where retrying after an ambiguous failure
-        // (conn dropped after the server applied the row) would duplicate it. `perRowInsertWithRetry`
-        // passes 1 for exactly this (A15).
+        // Non-idempotent callers pass 1: a retry after a dropped connection could insert the row twice (A15).
         const maxAttempts = maxAttemptsOverride ?? MAX_QUERY_ATTEMPTS;
         let attempts = 0;
         let _error: unknown;
@@ -371,25 +334,20 @@ export abstract class Database {
         return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : caughtErrorMessage(_error), errorCode: driverErrorCode(_error) };
     }
 
-    /**
-     * True when START/COMMIT would add round trips but no guarantee: a lone SELECT or DDL statement is
-     * already atomic. A lone INSERT/UPDATE must NOT qualify — runTransaction retries, and without an
-     * explicit COMMIT an ambiguous connection loss could apply the rows twice (A15).
-     */
+    /** A lone INSERT/UPDATE must not qualify: runTransaction retries, so without COMMIT it could apply twice (A15). */
     protected canAutocommit(queries: QueryWithParams[]): boolean {
-        // Nothing to run (e.g. every pending change is blocked by its opt-in flag), so nothing to commit.
+        // Every pending change can be blocked by its opt-in flag, which leaves nothing to commit.
         if (queries.every(q => !q.query.trim())) return true;
         return queries.length === 1
             && /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(queries[0].query)
             && isValidSingleQuery(queries[0].query);
     }
 
-    /** Run one statement outside an explicit transaction, on the connection `acquireConnection` returned. */
     protected executeAutocommit(query: QueryInput, client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
         return this.executeQuery(query, client);
     }
 
-    /** True when the dialect can send the whole transaction (START…COMMIT) as one message. */
+    /** Whether START to COMMIT can go to the server as one message. */
     protected canScriptTransaction(_queries: QueryWithParams[]): boolean { return false; }
 
     protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
@@ -398,9 +356,7 @@ export abstract class Database {
 
     public async runTransaction(queriesOrStrings: QueryInput[]): Promise<QueryResult> {
         const start = new Date();
-        // Establishing the connection can fail (bad creds, host down, SSH tunnel failure). Keep it
-        // inside the failure envelope so runTransaction always resolves to a QueryResult and never
-        // rejects (matches runQuery's contract) — a caller's process can't crash on a connect error.
+        // Connect errors must come back as a QueryResult: callers rely on this never rejecting.
         try {
             if (!this.connection) {
                 await this.establishConnection();
@@ -416,10 +372,8 @@ export abstract class Database {
             typeof query === "string" ? { query, params: [] } : query
         );
 
-        // Retry the whole transaction, not individual statements: a deadlock or serialization failure
-        // aborts the entire transaction, so a per-statement retry on the same connection cannot
-        // succeed. A DDL-containing transaction runs exactly once, because MySQL implicitly commits
-        // before each DDL and re-running would re-apply the already-committed DML.
+        // A deadlock aborts the whole transaction, so retry all of it.
+        // Except with DDL: MySQL commits before each DDL, so a retry would re-apply DML that already landed.
         const containsDDL = queries.some(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query || ""));
         const maxAttempts = containsDDL ? 1 : MAX_QUERY_ATTEMPTS;
         const autocommit = this.canAutocommit(queries);
@@ -431,9 +385,7 @@ export abstract class Database {
             let results: DataRow[] = [];
             let totalAffectedRows = 0;
             try {
-                // Acquire INSIDE the try: pool exhaustion, an acquire timeout, or a connection
-                // dropped between establish and acquire must become a {success:false} QueryResult
-                // rather than an unhandled rejection, since callers rely on never-rejects (A16).
+                // Inside the try: pool exhaustion or an acquire timeout must also become a QueryResult, not a rejection (A16).
                 client = await this.acquireConnection();
                 if (scripted) {
                     ({ rows: results, affectedRows: totalAffectedRows } = await this.executeTransactionScript(queries, client));
@@ -480,8 +432,7 @@ export abstract class Database {
                 await new Promise(res => setTimeout(res, 1000));
             } finally {
                 if (client) {
-                    // A failed rollback leaves the connection dirty (esp. Postgres: aborted txn);
-                    // destroy it rather than return a poisoned connection to the pool (A24).
+                    // After a failed rollback the connection is still dirty, so don't return it to the pool (A24).
                     if (rollbackFailed) this.destroyConnection(client);
                     else this.releaseConnection(client);
                 }
@@ -500,8 +451,7 @@ export abstract class Database {
     }
 
     public async runTransactionsWithConcurrency(queryGroups: QueryInput[][]): Promise<QueryResult[]> {
-        // A connect failure must not reject the whole batch — return one failure result per group so
-        // callers still get a well-formed array (matching the per-group failure path in runNext below).
+        // Callers expect one result per group, so a connect failure must not reject.
         try {
             if (!this.connection) {
                 await this.establishConnection();
@@ -513,8 +463,7 @@ export abstract class Database {
         }
         const results: QueryResult[] = [];
         const running: Promise<void>[] = [];
-        // Cap concurrency at the connections actually AVAILABLE — the pool size minus any connections
-        // this instance has pinned for held schema locks (A25b). At least 1 so a batch always progresses.
+        // Held schema locks pin connections, so using the full pool size would over-subscribe it (A25b).
         const poolSize = Math.max(1, this.getMaxConnections() - this.getHeldSchemaLockCount())
 
         let index = 0;
@@ -555,9 +504,8 @@ export abstract class Database {
     
             const existsQueryInput = this.getTableExistsQuery(schema, table);
             const exists = await this.runQuery(existsQueryInput);
-            // `exists` is always a (truthy) QueryResult, so the old `if (!exists)` never fired (A19).
-            // Surface a failed existence probe, then read the COUNT(*) to short-circuit an absent table
-            // (key casing varies by dialect, so read the first column value).
+            // runQuery doesn't throw, so a failed probe would otherwise pass silently as an absent table (A19).
+            // The COUNT(*) key's casing varies by dialect, hence the first value below.
             if (!exists.success) {
                 throw new Error(`Failed to check whether ${schema}.${table} exists: ${exists.error ?? "unknown error"}`);
             }
@@ -575,7 +523,7 @@ export abstract class Database {
     
             if (!parsedMetadata) return null;
             if (typeof parsedMetadata === "object" && !Array.isArray(parsedMetadata)) {
-                return parsedMetadata as MetadataHeader; // Single table case
+                return parsedMetadata as MetadataHeader;
             }
     
             throw new Error("Unexpected metadata format: Multiple tables returned for a single-table query.");
@@ -601,41 +549,26 @@ export abstract class Database {
     public abstract getTableMetaDataQuery(schema: string, table: string): QueryInput;
     public abstract getSplitTablesQuery(table: string): QueryInput;
     public abstract getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT"): QueryInput; 
-    // `pkFilter` (optional) scopes the merge to a single primary key — used by the atomic staging
-    // degradation path, which runs a per-PK merge in the same transaction as that PK's before-image.
+    // `pkFilter` scopes the merge to one key, so it can share a transaction with that key's before-image.
     public abstract getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput;
-    // `pkFilter` (optional) scopes the before-image capture to a single primary key (same atomic path).
     public abstract getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput;
     public abstract getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput;
     public abstract getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput;
 
     public abstract getMaxConnections(): number;
 
-    /**
-     * A builder that sends one batch of sqlized rows as arrays instead of one placeholder per cell, or null
-     * when the dialect or table can't do that with results identical to the VALUES form. The builder itself
-     * returns null for a batch it can't represent exactly. Only for plain INSERTs into staging.
-     */
+    /** Null when arrays can't give exactly the same result as the VALUES form. Only for plain INSERTs into staging. */
     public getArrayInsertBuilder(_table: string, _columns: string[], _rowCount: number): Promise<ArrayInsertBuilder | null> {
         return Promise.resolve(null);
     }
 
-    /** Rows one plain INSERT should carry at most, whatever `insertStack` says (driver parameter limits). */
+    /** Driver parameter limits, which override `insertStack`. */
     public getMaxRowsPerInsert(_columnCount: number): number { return Infinity; }
 
-    /**
-     * How many schema locks this instance holds (each pins a pool connection or transaction).
-     * `runTransactionsWithConcurrency` subtracts this from the pool size to avoid
-     * over-subscribing while locks are held (A25b).
-     */
+    /** Each held lock pins a connection that `runTransactionsWithConcurrency` must not count as free (A25b). */
     protected getHeldSchemaLockCount(): number { return 0; }
 
-    /**
-     * Shared `rejectUnauthorized:false` + `ssl`/`sshConfig` conflict warnings for all 3 dialects —
-     * previously copy-pasted, which once let SQL Server's copy drift out of sync (PR #79). The
-     * `sshConfig` conflict branch is a no-op on SQL Server (validateConfig already refuses that
-     * combination there), but still routes through one copy of the message.
-     */
+    /** Shared so the dialects' warnings can't drift apart. validateConfig already refuses `sshConfig` on SQL Server. */
     protected warnInsecureTlsAndTunnelConflict(ssl: unknown): void {
         if (ssl && typeof ssl === "object" && (ssl as { rejectUnauthorized?: boolean }).rejectUnauthorized === false) {
             this.config.logger?.warn?.("autosql: ssl.rejectUnauthorized is false — TLS certificate verification is DISABLED (use only for dev/self-signed).");
@@ -645,48 +578,31 @@ export abstract class Database {
         }
     }
 
-    /**
-     * acquireSchemaLock's connection-registration step (shared by mysql.ts/pgsql.ts): release any
-     * stale connection already registered for this table before pointing the map at the new one,
-     * so a leftover entry can't leak a pooled connection.
-     */
+    /** Releases a stale entry first, or its pooled connection would leak. */
     protected registerSchemaLockConnection<T extends { release(): void }>(connections: Map<string, T>, table: string, client: T): void {
         const stale = connections.get(table);
         if (stale && stale !== client) stale.release();
         connections.set(table, client);
     }
 
-    /**
-     * acquireSchemaLock's catch-path cleanup (shared by mysql.ts/pgsql.ts): release `client` if
-     * the map was never updated to point at it (lock not acquired, or acquiring threw first).
-     */
+    /** Releases `client` only if the map doesn't hold it, meaning the lock was never registered. */
     protected releaseSchemaLockConnectionOnError<T extends { release(): void }>(connections: Map<string, T>, table: string, client: T | undefined): void {
         if (client && connections.get(table) !== client) client.release();
     }
 
-    /**
-     * Bulk-load already-sqlized value rows using the dialect's native mechanism. `columns` is the
-     * ordered list each row's values align to. Throws on failure so the caller can fall back to
-     * parameterised INSERT.
-     */
+    /** Throws on failure so the caller can fall back to INSERT. Each row's values follow the order of `columns`. */
     public abstract bulkLoadRows(table: string, columns: string[], rows: unknown[][], header?: MetadataHeader): Promise<QueryResult>;
 
-    /**
-     * Acquire a database-native advisory lock scoped to the given table (MySQL `GET_LOCK` on a
-     * dedicated pool connection, Postgres `pg_try_advisory_lock` on a dedicated client). Held until
-     * `releaseSchemaLock`.
-     */
+    /** Held until `releaseSchemaLock`, pinning a pool connection the whole time. */
     public abstract acquireSchemaLock(table: string, timeoutSeconds: number): Promise<void>;
 
-    /** Release the lock from `acquireSchemaLock`. Safe to call when none is held. */
+    /** Safe to call when none is held. */
     public abstract releaseSchemaLock(table: string): Promise<void>;
 
     get autoSQL() {
         return this.autoSQLHandler.autoSQL.bind(this.autoSQLHandler);
     }
 
-    // Dry run: what an autoSQL(table, data, …) call WOULD do (schema diff + DDL), computed without
-    // writing. See AutoSQLHandler.preview.
     get preview() {
         return this.autoSQLHandler.preview.bind(this.autoSQLHandler);
     }

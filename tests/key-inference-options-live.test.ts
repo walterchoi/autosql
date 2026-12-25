@@ -3,8 +3,6 @@ import type { DatabaseConfig, DataRow } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { ALL_DIALECT_CONFIGS } from "./utils/allDialects";
 
-// The key-inference options end to end: the key the TABLE actually gets, per dialect.
-
 ALL_DIALECT_CONFIGS.forEach((config) => {
     describe(`key inference options (live) for ${config.sqlDialect.toUpperCase()}`, () => {
         const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -26,7 +24,6 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
             const { currentMetaData } = await db.autoSQLHandler.fetchTableMetadata(T);
             return Object.entries(currentMetaData ?? {}).filter(([, c]) => c.primary).map(([n]) => n).sort();
         };
-        // 12 rows, one tenant, a unique id, a unique ciphertext-like token.
         const rows: DataRow[] = Array.from({ length: 12 }, (_, i) => ({
             tenant: "t1", id: i + 1, token: `Zk9${String(i).padStart(2, "0")}aQ==`, qty: 3,
         }));
@@ -41,8 +38,8 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
         test("extendHintWithUniqueId: the table is keyed on the hint plus the id, where the default keys on the hint alone", async () => {
             const plain = await open();
             await drop(plain);
-            // One row: the tenant-only key is exactly what merges a real batch into a single row (and
-            // makes Postgres/SQL Server reject the statement), so the default can only be shown on one.
+            // A tenant-only key merges a whole batch into one row on MySQL and is rejected by Postgres and SQL Server,
+            // so the default can only be shown with a single row.
             expect((await plain.autoSQL(T, rows.slice(0, 1), undefined, ["tenant"])).success).toBe(true);
             expect(await liveKey(plain)).toEqual(["tenant"]);
             await drop(plain);

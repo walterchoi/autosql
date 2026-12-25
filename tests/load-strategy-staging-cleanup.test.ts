@@ -1,10 +1,7 @@
 import { RowStoreLoadStrategy } from "../src/db/loadStrategy";
 import type { LoadContext } from "../src/db/loadStrategy";
 
-// RowStoreLoadStrategy.load's `finally` drops staging even when a step above throws, "so a failed
-// load leaves no orphaned temp table" (mirrors the streaming end() path). White-box unit test —
-// no existing test ever forces a mid-load step to throw and then checks cleanup actually ran, or
-// that a SECOND failure (the cleanup itself) doesn't swallow the original error.
+// A failed load must not leave an orphaned staging table, and a failed cleanup must not hide the original error.
 
 function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStagingTablesThrows?: Error } = {}) {
     const dbError = jest.fn();
@@ -48,7 +45,7 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
             removeStagingTablesThrows: cleanupError,
         });
 
-        await expect(strategy.load(ctx)).rejects.toThrow("resolveConflicts boom"); // not "DROP TABLE denied"
+        await expect(strategy.load(ctx)).rejects.toThrow("resolveConflicts boom");
         expect(dbError).toHaveBeenCalledWith(expect.stringContaining("failed to drop staging table(s) for 't'"));
         expect(dbError).toHaveBeenCalledWith(expect.stringContaining("DROP TABLE denied"));
     });

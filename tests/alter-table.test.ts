@@ -10,8 +10,8 @@ const OLD_COLUMNS: MetadataHeader = {
 
 const NEW_COLUMNS: MetadataHeader = {
     id: { type: "int", length: 11, primary: true, allowNull: false, autoIncrement: true },
-    name: { type: "varchar", length: 100, allowNull: false, unique: true }, // Increased length
-    email: { type: "varchar", length: 255, allowNull: false } // New column added
+    name: { type: "varchar", length: 100, allowNull: false, unique: true },
+    email: { type: "varchar", length: 255, allowNull: false }
 };
 
 Object.values(DB_CONFIG).forEach((config) => {
@@ -30,7 +30,6 @@ Object.values(DB_CONFIG).forEach((config) => {
 
             const firstQuery = queries[0];
 
-            // Ensure the first query is a string or an object with .query
             expect(typeof firstQuery === "string" || typeof firstQuery === "object").toBe(true);
 
             const queryStr = typeof firstQuery === "string" ? firstQuery : firstQuery.query;

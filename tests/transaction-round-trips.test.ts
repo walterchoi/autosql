@@ -3,8 +3,7 @@ import type { DatabaseConfig, QueryInput } from "../src/config/types";
 import { SqlServerTableQueryBuilder } from "../src/db/queryBuilders/sqlserver/tableBuilder";
 import { SqlServerIndexQueryBuilder } from "../src/db/queryBuilders/sqlserver/indexBuilder";
 
-// Which statement groups may skip START/COMMIT, and which never may. A wrong "yes" loses atomicity or
-// lets a retry duplicate rows (A15); a wrong "no" only costs round trips.
+// A wrong "yes" loses atomicity or lets a retry duplicate rows (A15); a wrong "no" only costs round trips.
 
 const make = (sqlDialect: DatabaseConfig["sqlDialect"], respond?: (sql: string) => void) => {
     const db: any = Database.create({ sqlDialect, host: "x", user: "x", password: "x", database: "x" });
@@ -94,8 +93,8 @@ describe("transaction wrapping — dialect specifics", () => {
         expect(isTransactional(sent)).toBe(true);
     });
 
-    // The patterns match builder output verbatim, so a wording change there must fail here, not silently
-    // bring the round trips back.
+    // The patterns match builder output word for word, so a wording change must fail here instead of silently
+    // bringing the round trips back.
     test("SQL Server: the staging builders' own statements skip the transaction", async () => {
         const name = "o]d'd";
         const groups = [
@@ -144,7 +143,7 @@ describe("conflict check scope", () => {
         await db.autoSQLHandler.staging.resolveConflicts([{ table: "t", data: [{ a: 1, b: 1, c: 1 }], previousMetaData: null, metaData: meta, comparedMetaData: { changes, updatedMetaData: meta } }]);
         return spy.mock.calls.length > 0;
     };
-    // PRIMARY KEY (a, b): equal index columns only imply an equal key when the index covers all of it.
+    // The key is (a, b): equal index columns only imply an equal key when the index covers all of it.
     test.each([[["a", "b"], false], [["a", "b", "c"], false], [["a"], true], [["a", "c"], true], [["c"], true]])(
         "unique index on %j → checked: %s", async (columns, expected) => { expect(await checked(columns)).toBe(expected); });
 });

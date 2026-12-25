@@ -1,12 +1,8 @@
 import { Database } from "../src/db/database";
 
-// runTransactionsWithConcurrency's connect-failure branch: "must not reject the whole batch —
-// return one failure result per group." Only the happy/lock-held path was ever tested
-// (schema-lock-concurrency-cap.test.ts); this specific contract had zero coverage.
-
 function makeDb() {
     const db = Database.create({ sqlDialect: "mysql", host: "h", user: "u", password: "p", database: "d" }) as any;
-    db.connection = undefined; // force the establishConnection() branch
+    db.connection = undefined; // forces the establishConnection() branch
     db.establishConnection = jest.fn().mockRejectedValue(new Error("ECONNREFUSED"));
     return db;
 }
@@ -42,7 +38,7 @@ describe("Database.runTransactionsWithConcurrency — connect failure", () => {
 
     test("regression guard: an already-established connection skips establishConnection entirely", async () => {
         const db = makeDb();
-        db.connection = {}; // already connected
+        db.connection = {};
         db.runTransaction = jest.fn().mockResolvedValue({ success: true });
         db.getMaxConnections = () => 5;
 

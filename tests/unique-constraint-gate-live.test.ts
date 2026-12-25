@@ -1,12 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// A10 live proof: autosql must not silently drop a UNIQUE constraint (incl. a user-defined one) just
-// because a batch's data collides with it. Default (`dropUniqueConstraints` off) → the constraint is
-// KEPT and the load fails loud on the collision; opt-in → the constraint is dropped and the load
-// proceeds. The teeth: assert the constraint STILL EXISTS in the catalog after the flag-off load.
+// The constraint may be user-defined, so one colliding batch must not drop it silently (A10).
 
-// Per-dialect: count NON-primary unique constraints on the table.
 const UNIQUE_COUNT: Record<string, (s: string, t: string) => string> = {
     mysql: (s, t) => `SELECT COUNT(DISTINCT INDEX_NAME) c FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='${s}' AND TABLE_NAME='${t}' AND NON_UNIQUE=0 AND INDEX_NAME <> 'PRIMARY'`,
     pgsql: (s, t) => `SELECT COUNT(*) c FROM pg_constraint WHERE conrelid = '${s}.${t}'::regclass AND contype = 'u'`,
@@ -45,11 +41,9 @@ Object.values(DB_CONFIG)
                 const db = Database.create({ ...base, logger: { warn: (m: string) => warnings.push(m) } });
                 await db.establishConnection();
                 try {
-                    // id=2 is a new PK but code='A' collides with the existing row on the UNIQUE.
+                    // id=2 is new, but code='A' collides with the existing row.
                     await db.autoSQL(TABLE, [{ id: 2, code: "A" }]);
-                    // TEETH: the constraint is still in the catalog — NOT silently dropped. (Whether the
-                    // load then fails loud (Postgres: ON CONFLICT pk only) or upserts on the secondary
-                    // unique (MySQL: ON DUPLICATE KEY) is the separate A11 cross-dialect divergence.)
+                    // Load success is not asserted: Postgres fails on the collision while MySQL upserts on the secondary unique (A11).
                     expect(await uniqueCount()).toBe(1);
                     expect(warnings.some((w) => /dropUniqueConstraints is off/i.test(w))).toBe(true);
                 } finally {
@@ -63,7 +57,7 @@ Object.values(DB_CONFIG)
                 try {
                     const r = await db.autoSQL(TABLE, [{ id: 2, code: "A" }]);
                     expect(r.success).toBe(true);
-                    expect(await uniqueCount()).toBe(0);           // constraint dropped (opted in)
+                    expect(await uniqueCount()).toBe(0);
                     const cnt = await admin.runQuery({ query: `SELECT COUNT(*) c FROM ${ref}`, params: [] });
                     expect(Number(Object.values(cnt.results![0])[0])).toBe(2);
                 } finally {

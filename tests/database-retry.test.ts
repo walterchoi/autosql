@@ -23,10 +23,10 @@ Object.values(DB_CONFIG).forEach((config) => {
                 if (attemptCount < 3) {
                     const tempError = new Error("Temporary error");
                     if(config.sqlDialect == 'mysql') {
-                        (tempError as any).code = "ER_LOCK_DEADLOCK"; // Example MySQL temporary error
+                        (tempError as any).code = "ER_LOCK_DEADLOCK";
                     }
                     else if (config.sqlDialect === 'pgsql') {
-                        (tempError as any).code = "40P01"; // PostgreSQL deadlock error
+                        (tempError as any).code = "40P01"; // Postgres deadlock_detected
                     }
                     throw tempError;
                 }
@@ -44,10 +44,10 @@ Object.values(DB_CONFIG).forEach((config) => {
                 attemptCount++;
                 const permanentError = new Error("Syntax error");
                 if(config.sqlDialect == 'mysql') {
-                    (permanentError as any).code = "ER_SYNTAX_ERROR"; // MySQL permanent error
+                    (permanentError as any).code = "ER_SYNTAX_ERROR";
                 }
                 else if (config.sqlDialect === 'pgsql') {
-                    (permanentError as any).code = "42601"; // PostgreSQL permanent error
+                    (permanentError as any).code = "42601"; // Postgres syntax_error
                 }
                 throw permanentError;
             });
@@ -55,7 +55,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             const result = await db.runQuery('INVALID SQL');
             expect(result.success).toBe(false);
             expect(result.error).toBe("Syntax error");
-            expect(attemptCount).toBe(1); // No retries
+            expect(attemptCount).toBe(1);
         });
     
         test('Retries transactions with temporary errors and rolls back on failure', async () => {
@@ -73,17 +73,16 @@ Object.values(DB_CONFIG).forEach((config) => {
                     if (attemptCount < 3) {
                         const tempError = new Error("Deadlock");
                         if (config.sqlDialect === 'mysql') {
-                            (tempError as any).code = "ER_LOCK_DEADLOCK"; // MySQL temporary error
+                            (tempError as any).code = "ER_LOCK_DEADLOCK";
                         } else if (config.sqlDialect === 'pgsql') {
-                            (tempError as any).code = "40P01"; // PostgreSQL deadlock error
+                            (tempError as any).code = "40P01"; // Postgres deadlock_detected
                         }
                         throw tempError;
                     }
                 }
                 return { affectedRows: 1 };
             });
-            
-        
+
             const transactionResult = await db.runTransaction([
                 { query: "UPDATE users SET name='Test' WHERE id=1" },
                 { query: "UPDATE users SET name='Another' WHERE id=2" },
@@ -108,9 +107,9 @@ Object.values(DB_CONFIG).forEach((config) => {
                     const permanentError = new Error("Column not found");
             
                     if (config.sqlDialect === 'mysql') {
-                        (permanentError as any).code = "ER_BAD_FIELD_ERROR"; // MySQL permanent error
+                        (permanentError as any).code = "ER_BAD_FIELD_ERROR";
                     } else if (config.sqlDialect === 'pgsql') {
-                        (permanentError as any).code = "42P01"; // PostgreSQL permanent error
+                        (permanentError as any).code = "42P01"; // Postgres undefined_table
                     }
                     
                     throw permanentError;

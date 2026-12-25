@@ -83,7 +83,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             db = Database.create(config);
             await db.establishConnection();
 
-            // ✅ Create table before testing metadata retrieval
             const queries = db.createTableQuery(TEST_TABLE_NAME, TEST_COLUMNS);
             for (const query of queries) {
                 await db.runQuery(query);
@@ -91,11 +90,9 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         afterAll(async () => {
-            // ✅ Drop table after tests
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME);
             await db.runQuery(dropQuery);
 
-            // ✅ Ensure database closes successfully
             const closeResult = await db.closeConnection();
             expect(closeResult.success).toBe(true);
         });
@@ -105,13 +102,12 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(metadata).not.toBeNull();
             expect(metadata).toBeDefined();
 
-            if (!metadata) return; // Stop test if metadata is null
+            if (!metadata) return;
 
             Object.keys(TEST_COLUMNS).forEach((col) => {
                 expect(metadata[col]).toBeDefined();
                 expect(metadata[col].type).toEqual(TEST_COLUMNS[col].type);
             
-                // ✅ Ignore length check for integer & text-based types
                 if (!["int", "smallint", "bigint", "tinyint", "text", "mediumtext", "longtext", "json"].includes(TEST_COLUMNS[col].type ?? "")) {
                     expect(metadata[col].length).toEqual(TEST_COLUMNS[col].length ?? undefined);
                 }
@@ -143,12 +139,12 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("✅ Detects `index` properties correctly", async () => {
             const metadata = await db.getTableMetaData(db.getConfig().schema || db.getConfig().database || "", TEST_TABLE_NAME);
         
-            // ✅ If a column is unique, ignore the index check
+            // A unique column doesn't have to be flagged as an index too.
             if (!metadata?.email.unique) {
                 expect(metadata?.email.index).toBe(true);
             }
         
-            expect(metadata?.is_active.index).toBe(true); // ✅ Manually indexed
+            expect(metadata?.is_active.index).toBe(true);
         });        
     });
 });

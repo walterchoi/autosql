@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// H2: a per-call schema override (autoSQL(table, data, schema)) must apply to EVERY generated
-// statement — DDL, staging, and inserts. The AsyncLocalStorage refactor left ~15 DDL/staging/
-// index builder wrappers reading the stale this.config.schema, so the table was created in the
-// base schema while inserts targeted the override. This proves it lands entirely in the override.
+// A builder that reads this.config.schema directly would create the table in one schema and insert into another (H2).
 
 const BASE = "test_schema";
 const OTHER = "override_schema";
@@ -41,13 +38,11 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("autoSQL(table, data, override) creates + inserts into the override schema, not the base", async () => {
             const res = await db.autoSQL(TABLE, [{ id: 1, name: "a" }, { id: 2, name: "b" }], OTHER);
             expect(res.success).toBe(true);
-            expect(await countIn(OTHER)).toBe(2); // everything landed in the override schema
-            expect(await countIn(BASE)).toBe(-1); // nothing was created in the base schema
+            expect(await countIn(OTHER)).toBe(2);
+            expect(await countIn(BASE)).toBe(-1);
         });
 
-        // Staging path (useStagingInsert:true) exercises the temp-table builders too — the
-        // ones the H2 fix routed through getConfig().schema. updatePrimaryKey:false avoids the
-        // separate, pre-existing staging+PK bug (documented) which is orthogonal to schema routing.
+        // The staging path uses separate temp-table builders. updatePrimaryKey is off to keep key changes out of this test.
         test("staging path also lands entirely in the override schema", async () => {
             const stagingTable = "schema_override_staging_test";
             const sref = (schema: string) => `${qi(schema)}.${qi(stagingTable)}`;
@@ -64,7 +59,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 const inOther = await stagingDb.runQuery({ query: `SELECT COUNT(*) AS c FROM ${sref(OTHER)}`, params: [] });
                 expect(Number(Object.values(inOther.results![0])[0])).toBe(2);
                 const inBase = await stagingDb.runQuery({ query: `SELECT COUNT(*) AS c FROM ${sref(BASE)}`, params: [] });
-                expect(inBase.success).toBe(false); // base table never created
+                expect(inBase.success).toBe(false);
             } finally {
                 await cleanStaging();
                 await stagingDb.closeConnection();

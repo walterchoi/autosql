@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof that `numberFormat` flows end-to-end through autoSQL into stored data — not just into
-// inferred column shape. Under EU, a lone-dot 3-digit value ("1.234") is a THOUSANDS-grouped integer
-// (1234), so the column is created INT and the row lands as 1234. This is the arbiter test: if the
-// resolved separators failed to reach the load path, the value would corrupt to 1 (int) or 1.234.
+// If the separators reached inference but not the load, EU "1.234" would be stored as 1 or 1.234 instead of 1234.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")

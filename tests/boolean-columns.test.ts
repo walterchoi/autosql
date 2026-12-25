@@ -9,8 +9,7 @@ const BASE_CONFIG: DatabaseConfig = {
     autoIndexing: false,
 };
 
-// R3: a bare 0/1 is inferred as an integer, not a boolean. The `booleanColumns` hint is the
-// explicit opt-in for flags stored as 0/1 (or true/false); out-of-domain values are rejected.
+// A bare 0/1 is inferred as an integer, so `booleanColumns` is the explicit opt-in for flags stored that way (R3).
 
 describe("R3 default inference — 0/1 is integer, not boolean", () => {
     test("a 0/1 column is inferred as a small integer without the hint", async () => {
@@ -72,9 +71,7 @@ describe("booleanColumns hint", () => {
     });
 });
 
-// A boolean column stores a canonical 0/1. Without normalization a string flag ("true"/"false",
-// as CSV sources deliver them) reaches the driver unchanged and MySQL rejects it against a
-// TINYINT(1). This is not hint-specific — plain inference of literal true/false hits the same path.
+// CSV sources deliver "true"/"false" as strings, which MySQL rejects against a TINYINT(1).
 describe("sqlize boolean normalization", () => {
     for (const [name, cfg] of [["mysql", MYSQL_CONFIG], ["pgsql", PGSQL_CONFIG]] as const) {
         describe(name, () => {

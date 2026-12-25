@@ -1,9 +1,7 @@
 import { buildMergeFromStreamQuery } from "../src/helpers/streamHelpers";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 
-// The dedup wrapper is what makes re-staging a page safe, and it only works if it actually reaches
-// the SQL. Assert on the generated statement so a regression shows up here rather than as duplicate
-// rows in a live target.
+// Without this dedup in the SQL, re-staging a page puts duplicate rows in the target.
 
 const meta: MetadataHeader = {
     id: { type: "int", primary: true, allowNull: false },

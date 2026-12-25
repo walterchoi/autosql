@@ -1,9 +1,6 @@
 import { collectDataColumns, schemaCoversColumns, overlaySchema, fillColumnDefaults } from "../src/helpers/metadata";
 import type { MetadataHeader } from "../src/config/types";
 
-// A-4 provided-schema fast path — pure helpers that let AutoSQL skip inference when the caller
-// supplies the schema.
-
 describe("assumeSchema helpers", () => {
     test("collectDataColumns unions keys across all rows", () => {
         expect(collectDataColumns([{ a: 1, b: 2 }, { a: 1, c: 3 }])).toEqual(new Set(["a", "b", "c"]));
@@ -20,8 +17,8 @@ describe("assumeSchema helpers", () => {
         const inferred = { a: { type: "boolean" }, b: { type: "int" } } as MetadataHeader;
         const provided = { a: { type: "bigint" } } as MetadataHeader;
         const r = overlaySchema(inferred, provided);
-        expect(r.a.type).toBe("bigint"); // provided wins (kills the 0/1 boolean trap)
-        expect(r.b.type).toBe("int");    // inferred column kept
+        expect(r.a.type).toBe("bigint");
+        expect(r.b.type).toBe("int");
     });
 
     test("fillColumnDefaults fills sparse fields and defaults varchar length", () => {

@@ -3,11 +3,8 @@ import { DuplicateKeyError } from "../src/errors";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { ALL_DIALECT_CONFIGS } from "./utils/allDialects";
 
-// Characterization (docs/streaming.md, "A re-sent page versus a source duplicate"). The stream merge
-// keeps ONE row per key (last staged wins) because a resumed run re-sends a page. The same dedup
-// cannot tell a re-sent page from a duplicate that is really in the source, so it swallows both
-// silently. These tests pin that on purpose, so a change to it is a decision rather than a side
-// effect. They also pin where `onDuplicateKey: 'error'` stops: inside ONE write() chunk, no further.
+// Pins a known limit: the merge cannot tell a re-sent page from a real source duplicate, so it drops both silently.
+// `onDuplicateKey: 'error'` only checks inside one write() chunk (docs/streaming.md).
 
 ALL_DIALECT_CONFIGS.forEach((config) => {
     describe(`re-sent page vs source duplicate (live) for ${config.sqlDialect.toUpperCase()}`, () => {
@@ -54,7 +51,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
 
             const second = await db.openStream(T, undefined, ["id"], { sessionKey: SESSION, onDuplicateKey: "error" });
             expect(second.adopted).toBe(true);
-            // The resumed run re-sends page-2 wholesale. Not an error, though id 3 is now staged twice.
+            // Re-sending page-2 is not an error, though id 3 is staged twice.
             await second.write([{ id: 3, v: "c" }], { cursor: "page-2" });
             expect((await second.end()).success).toBe(true);
 
@@ -62,8 +59,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
         });
 
         test("a source duplicate split across two cursors is collapsed silently, last wins, even with onDuplicateKey 'error'", async () => {
-            // Indistinguishable from the re-send above as far as the stream can tell: same key, staged
-            // twice. The check only looks inside one write() chunk, so this is where it stops.
+            // To the stream this looks the same as a re-sent page: same key, staged twice, in separate chunks.
             const h = await db.openStream(T, undefined, ["id"], { sessionKey: SESSION, onDuplicateKey: "error" });
             await h.write([{ id: 1, v: "first-in-source" }, { id: 2, v: "b" }], { cursor: "page-1" });
             await h.write([{ id: 1, v: "second-in-source" }], { cursor: "page-2" });
@@ -100,7 +96,7 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 expect(result.success).toBe(true);
                 expect(await rows()).toEqual([[1, "last"], [2, "b"]]);
             } else {
-                // `ON CONFLICT ... DO UPDATE` / `MERGE` refuse to touch one row twice in a statement.
+                // `ON CONFLICT ... DO UPDATE` and `MERGE` refuse to touch one row twice in a statement.
                 expect(result.success).toBe(false);
             }
         });

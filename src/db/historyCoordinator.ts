@@ -11,10 +11,7 @@ import {
     detectSchemaDrift,
 } from "../helpers/schemaHistory";
 
-/**
- * Row-level history collaborator: builds the per-table history inputs and populates the history
- * tables. Holds a back-ref to the handler because table configuration is worker-dispatched.
- */
+/** Holds the handler because table configuration is worker-dispatched. */
 export class HistoryCoordinator {
     private handler: AutoSQLHandler;
     private db: Database;
@@ -33,10 +30,6 @@ export class HistoryCoordinator {
         return allInsertResults
     }
 
-    /**
-     * Build the per-table history inputs (cleaned metadata + `dwh_as_at` PK). Shared by the atomic
-     * and non-atomic paths. Returns [] when history is off or no eligible table is present.
-     */
     private async buildHistoryInputs(insertInput: InsertInput[]): Promise<InsertInput[]> {
         const config = this.db.getConfig();
         const historyTables = config.historyTables;
@@ -75,7 +68,6 @@ export class HistoryCoordinator {
               cleanedMeta["dwh_as_at"] = { type: "datetime", allowNull: false, primary: true };
 
               const automatedColumns = ['dwh_created_at', 'dwh_modified_at', 'dwh_loaded_at']
-              // Ensure existing PKs are retained
               for (const col in currentMetaData) {
                 if (currentMetaData[col].primary) { cleanedMeta[col].primary = true; }
                 if (automatedColumns.includes(col)) { cleanedMeta[col].calculated = true }
@@ -86,8 +78,7 @@ export class HistoryCoordinator {
                 data: [],
                 metaData: cleanedMeta,
                 previousMetaData: currentHistoryMetaData,
-                // Carry the prefix/suffix so history/temp/real table names resolve consistently in
-                // both the before-image query and the atomic path's table map.
+                // The before-image query and the atomic path's table map must both resolve the same table names.
                 stagingPrefix: matchingInput?.stagingPrefix,
                 historyTableSuffix: matchingInput?.historyTableSuffix,
               };
@@ -102,18 +93,13 @@ export class HistoryCoordinator {
         return this.insertToHistoryTables(historyInputs)
     }
 
-    /**
-     * Create the history tables (DDL only) for the ATOMIC path; the before-image INSERT itself is
-     * deferred into the merge transaction (see `insertFromStagingTablesAtomic`).
-     */
+    /** DDL only: the before-image INSERT runs inside the merge transaction (see `insertFromStagingTablesAtomic`). */
     async configureHistoryTables(insertInput: InsertInput[]): Promise<InsertInput[]> {
         const historyInputs = await this.buildHistoryInputs(insertInput);
         if (!historyInputs.length) return [];
         await this.handler['configureTables'](historyInputs);
         return historyInputs;
     }
-
-    // --- Schema-history / drift (thin wrappers over helpers/schemaHistory) ---
 
     async detectDrift(table: string): Promise<void> {
         await detectSchemaDrift(this.db, table);

@@ -2,11 +2,8 @@ import { Database } from "../src/db/database";
 import { getMetaData, getDataHeaders, compareMetaData, restrictInferredUniques } from "../src/helpers/metadata";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 
-// inferUnique / inferAdditionalUniques. A column that is 100% distinct within one batch gets a UNIQUE
-// constraint, even beside an explicit primary key. On MySQL a stray UNIQUE(id) next to
-// PRIMARY KEY (conn, id) makes ON DUPLICATE KEY UPDATE overwrite another connection's row. Both options
-// default to true (unchanged behaviour); false opts out. Pure SQL generation, no live database (the live
-// regression is in infer-unique-live.test.ts).
+// A stray UNIQUE(id) beside PRIMARY KEY (conn, id) makes MySQL's ON DUPLICATE KEY UPDATE overwrite another
+// connection's row. Both options default to true, and false opts out.
 
 const mk = (d: string, extra: Partial<DatabaseConfig> = {}) =>
     Database.create({ sqlDialect: d as any, host: "h", user: "u", password: "p", database: "d", schema: "s", ...extra }) as any;
@@ -101,8 +98,8 @@ describe("restrictInferredUniques (existing table)", () => {
     const inferred: MetadataHeader = {
         id: { type: "int", primary: true, unique: true },
         email: { type: "varchar", length: 50, unique: true },
-        code: { type: "varchar", length: 10, unique: true },   // newly 100% distinct in this batch
-        extra: { type: "varchar", length: 10, unique: true },  // brand-new column
+        code: { type: "varchar", length: 10, unique: true },   // fully distinct in this batch
+        extra: { type: "varchar", length: 10, unique: true },
     };
 
     test("keeps uniques already on the live column, drops the rest", () => {
@@ -141,7 +138,7 @@ describe.each(["mysql", "pgsql"])("ALTER never adds a UNIQUE (%s)", (d) => {
             extra: { type: "varchar", length: 10, unique: true },
         };
         const { changes } = compareMetaData(old, next);
-        // compareMetaData passes the flag through on addColumns; the ALTER builder must ignore it.
+        // compareMetaData still passes the flag through on addColumns, so the ALTER builder must ignore it.
         expect(changes.addColumns.extra.unique).toBe(true);
         const sql = (await mk(d).getAlterTableQuery("t", changes)).map((q: any) => q.query).join("\n");
         expect(sql).toMatch(/ADD COLUMN/i);

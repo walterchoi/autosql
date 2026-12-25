@@ -2,13 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import type { QueryStats } from "../src/config/types";
 
-// Runtime instrumentation: every autoSQL load returns per-phase timings + throughput on
-// QueryResult.stats and, if a stats sink is configured, calls logger.stats once with the same object.
-// This is what a pipeline forwards to its observability / stats store.
-
-// id starts at 1000 so the first chunk (for the chunked test) already infers a wide-enough integer
-// type — the chunked path locks the first chunk's schema, and ids 1..100 would infer tinyint and then
-// overflow on a later chunk's larger id.
+// Chunked loads lock the first chunk's schema: ids from 1 would infer tinyint and overflow in a later chunk.
 const ROWS = Array.from({ length: 300 }, (_, i) => ({ id: 1000 + i, name: "n" + (i % 7), amount: (i + 1) * 1.5, active: i % 2 === 0 }));
 
 Object.values(DB_CONFIG).forEach((config) => {
@@ -42,7 +36,6 @@ Object.values(DB_CONFIG).forEach((config) => {
             const res = await db.autoSQL(TABLE, ROWS);
             expect(res.success).toBe(true);
 
-            // On the result envelope
             const s = res.stats!;
             expect(s).toBeDefined();
             expect(s.table).toBe(TABLE);
@@ -50,17 +43,14 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(s.affectedRows).toBeGreaterThan(0);
             expect(s.durationMs).toBeGreaterThan(0);
             expect(s.rowsPerSecond).toBeGreaterThan(0);
-            // Phases that ran on a fresh table: prepare (inference), configure (CREATE), load.
             expect(s.phases.prepare).toBeGreaterThanOrEqual(0);
             expect(s.phases.configure).toBeGreaterThanOrEqual(0);
             expect(s.phases.load).toBeGreaterThanOrEqual(0);
             expect(typeof s.staged).toBe("boolean");
             expect(typeof s.bulkLoad).toBe("boolean");
-            // The three phase timings should sum to roughly (≤) the total duration.
             const phaseSum = (s.phases.prepare ?? 0) + (s.phases.configure ?? 0) + (s.phases.load ?? 0);
-            expect(phaseSum).toBeLessThanOrEqual(s.durationMs + 50); // small slack for other steps
+            expect(phaseSum).toBeLessThanOrEqual(s.durationMs + 50); // slack for steps outside the three phases
 
-            // The sink was called once with the same stats.
             expect(collected).toHaveLength(1);
             expect(collected[0]).toEqual(s);
         });
@@ -81,10 +71,10 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(res.success).toBe(true);
 
             const s = res.stats!;
-            expect(s.rows).toBe(300);                              // summed across the 3 chunks
-            expect(s.phases.prepare).toBeGreaterThanOrEqual(0);    // inference on the first chunk only
-            expect(s.phases.configure).toBeGreaterThanOrEqual(0);  // DDL on the first chunk only
-            expect(s.phases.load).toBeGreaterThanOrEqual(0);       // accumulated over all chunks
+            expect(s.rows).toBe(300);
+            expect(s.phases.prepare).toBeGreaterThanOrEqual(0);    // inferred from the first chunk only
+            expect(s.phases.configure).toBeGreaterThanOrEqual(0);  // DDL runs on the first chunk only
+            expect(s.phases.load).toBeGreaterThanOrEqual(0);
             expect(s.rowsPerSecond).toBeGreaterThan(0);
             expect(collected).toHaveLength(1);
             expect(collected[0]).toEqual(s);

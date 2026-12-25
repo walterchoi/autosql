@@ -1,10 +1,7 @@
 import { validateConfig } from "../src/helpers/utilities";
 import type { DatabaseConfig } from "../src/config/types";
 
-// SSH tunnelling on SQL Server was silently a no-op: the base establishConnection opens the tunnel
-// for every dialect, but only mysql.ts and pgsql.ts pass the resulting stream to their driver, so the
-// mssql pool connected DIRECTLY while the caller believed the traffic was tunnelled. Refused at
-// config time, before a useless tunnel is opened on the bastion.
+// The mssql driver never gets the tunnel stream, so it would connect directly while the caller believes it is tunnelled.
 
 const base = (over: Partial<DatabaseConfig> = {}): DatabaseConfig =>
     ({ sqlDialect: "sqlserver", host: "h", user: "u", password: "p", database: "d", ...over } as DatabaseConfig);

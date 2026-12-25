@@ -1,10 +1,8 @@
 import { resolve } from "path";
 import WorkerPool from "../src/workers/workerPool";
 
-// WorkerPool.close()'s gracefulTerminate: the bounded timeout (A14) that stops a wedged worker
-// (one that never acks __closeConnection__) from hanging teardown forever. Every existing close()
-// test uses crashWorker.js, which always acks close promptly — the entire reason the timeout
-// exists had zero coverage.
+// A worker that never acknowledges the close must not hang teardown forever (A14).
+// crashWorker.js always acknowledges, so this needs its own fixture.
 
 const WEDGED_WORKER = resolve(process.cwd(), "tests", "fixtures", "wedgedCloseWorker.js");
 
@@ -21,7 +19,7 @@ function withDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 describe("WorkerPool.close() — graceful-termination timeout for a wedged worker", () => {
     test("close() resolves within the grace bound even when the worker never acks __closeConnection__", async () => {
         const pool = new WorkerPool(1, {}, WEDGED_WORKER);
-        // Prime a real worker thread (close() only terminates workers that exist).
+        // close() only terminates workers that exist, so start one first.
         const ok = await withDeadline(pool.runTask("ok", "primed"), 5000, "prime");
         expect(ok.success).toBe(true);
 
@@ -30,7 +28,7 @@ describe("WorkerPool.close() — graceful-termination timeout for a wedged worke
         await withDeadline(pool.close(graceMs), graceMs + 2000, "close");
         const elapsed = Date.now() - start;
 
-        // Resolved via the timeout branch, not an instant ack — bounded close, not a hang.
+        // A result near graceMs shows the timeout branch ran, not an instant acknowledgement.
         expect(elapsed).toBeGreaterThanOrEqual(graceMs - 50);
         expect(elapsed).toBeLessThan(graceMs + 2000);
     });
@@ -48,8 +46,7 @@ describe("WorkerPool.close() — graceful-termination timeout for a wedged worke
         await withDeadline(pool.close(graceMs), graceMs + 2000, "close 3");
         const elapsed = Date.now() - start;
 
-        // All 3 terminate in parallel (Promise.all in close()), so this is still ~one graceMs
-        // window, not 3x it.
+        // Workers terminate in parallel, so three still take about one graceMs.
         expect(elapsed).toBeLessThan(graceMs + 2000);
     });
 });

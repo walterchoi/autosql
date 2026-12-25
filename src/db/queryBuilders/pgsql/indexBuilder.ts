@@ -5,7 +5,7 @@ import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const PostgresIndexQueryBuilder = {
     getPrimaryKeysQuery(table: string, schema?: string): QueryInput {
@@ -64,9 +64,7 @@ export const PostgresIndexQueryBuilder = {
     },
 
     getUniqueIndexesQuery(table: string, columnName?: string, schema?: string): QueryInput {
-        // pg_class.relname isn't schema-qualified, so without the pg_namespace join this could
-        // match a same-named table's index in a DIFFERENT schema (MySQL's sibling already scopes
-        // by table_schema).
+        // relname isn't schema-qualified: without the pg_namespace join, a same-named table in another schema matches.
         let query = `
             SELECT i.relname AS index_name, array_to_string(array_agg(a.attname), ', ') AS columns
             FROM pg_index ix
@@ -105,8 +103,7 @@ export const PostgresIndexQueryBuilder = {
           ? structure.primary.map(col => `${t1}.${q(col)} IS DISTINCT FROM ${t2}.${q(col)}`).join(" OR ")
           : "FALSE";
 
-        // Join on the unique columns (indexed, near-linear) and filter on the PK mismatch. Joining on
-        // the mismatch itself visits every (live, staged) row pair, which is quadratic in load size.
+        // Joining on the PK mismatch instead would visit every (live, staged) row pair, quadratic in load size.
         const conflictColumns = Object.entries(structure.uniques).map(([indexName, cols]) => {
             const sameUnique = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
             return `(SELECT COUNT(*) FROM ${schemaPrefix}${q(table)} ${t1} JOIN ${schemaPrefix}${q(tempTable)} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${q(indexName)}`;

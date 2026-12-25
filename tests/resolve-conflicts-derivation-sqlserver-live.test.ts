@@ -2,10 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// SQL Server counterpart of resolve-conflicts-derivation-live: proves the metadata-derivation win
-// end-to-end on the sqlserver MERGE-from-staging path (which also reaches resolveConflicts). The
-// enriched sys.indexes name must feed getDropUniqueConstraintQuery correctly — sqlserver isn't in
-// the shared DB_CONFIG (its ~250-test parity isn't complete, D-F), so it gets its own focused test.
+// SQL Server is not in the shared DB_CONFIG, so its MERGE-from-staging path needs its own test.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver",
@@ -17,7 +14,7 @@ const CONFIG: DatabaseConfig = {
     port: 1433,
     useWorkers: false,
     addTimestamps: false,
-    dropUniqueConstraints: true, // this suite exercises the auto-drop, now opt-in (A10)
+    dropUniqueConstraints: true, // the auto-drop is opt-in (A10)
 };
 
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");

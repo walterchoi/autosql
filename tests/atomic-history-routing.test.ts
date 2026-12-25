@@ -1,19 +1,14 @@
 import { Database } from "../src/db/database";
 import type { InsertInput, MetadataHeader } from "../src/config/types";
 
-// R1 Slice 2, PR 2g (spec-1 §5.b): the plain addHistory case (row-level history WITHOUT the
-// rejectedRowsTable degradation opt-in) used to run insertHistory and then the merge as TWO separate
-// transactions — a crash between them recorded history for rows that never merged. It now takes the
-// same zero-window atomic path as the degradation combo: before-image + merge in ONE transaction, so
-// history and data commit — or roll back — together. As of spec-4 §3.8 SQL Server takes this atomic
-// path too (its pkFilter before-image+merge form landed), so the routing is uniform across dialects.
+// History and merge share one transaction: a crash between two would record history for rows that never merged (R1).
 
 const meta: MetadataHeader = { id: { type: "int", primary: true }, val: { type: "int" } };
 const input = (): InsertInput[] => [
     { table: "t", data: [{ id: 1, val: 5 }], previousMetaData: meta, metaData: meta } as InsertInput,
 ];
 
-// Stub the DB-touching staging/history steps so load() exercises only the routing decision.
+// Stub the DB-touching steps so load() exercises only the routing decision.
 function stubPipeline(db: any) {
     const h = db.autoSQLHandler;
     h.staging.prepareStagingTables = jest.fn().mockResolvedValue(undefined);
@@ -36,7 +31,6 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
 
         expect(h.history.configureHistoryTables).toHaveBeenCalledWith(inp);
         expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(inp, [], { perRowFallback: false });
-        // The old two-transaction plumbing must NOT run for this case.
         expect(h.history.insertHistory).not.toHaveBeenCalled();
         expect(h.staging.insertFromStagingTables).not.toHaveBeenCalled();
     });
@@ -47,7 +41,6 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
         const inp = input();
         await h.strategy.load({ insertInput: inp, table: "t", label: "test" });
 
-        // The SQL Server pkFilter atomic path landed (spec-4 §3.8), so the routing is now uniform.
         expect(h.history.configureHistoryTables).toHaveBeenCalledWith(inp);
         expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(inp, [], { perRowFallback: false });
         expect(h.history.insertHistory).not.toHaveBeenCalled();
@@ -55,13 +48,13 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
 });
 
 describe("insertFromStagingTablesAtomic — one transaction for before-image + merge (2g)", () => {
-    // Sentinel query objects: we only care that both land in the SAME transaction group.
+    // Sentinel queries: all that matters is that both land in the same transaction group.
     function setup(over: Record<string, any> = {}) {
         const db: any = Database.create({ sqlDialect: "pgsql", host: "h", user: "u", password: "p", database: "d", useStagingInsert: true, addHistory: true, historyTables: ["t"], ...over });
         db.getInsertChangedRowsToHistoryQuery = jest.fn().mockReturnValue({ query: "BEFORE_IMAGE", params: [] });
         db.getInsertFromStagingQuery = jest.fn().mockReturnValue({ query: "MERGE", params: [] });
         const staging = db.autoSQLHandler.staging;
-        // "t__history" resolves (getTrueTableName) back to "t", so the before-image is added for "t".
+        // "t__history" resolves back to "t" through getTrueTableName, so the before-image is added for "t".
         const historyInputs: InsertInput[] = [{ table: "t__history", data: [], metaData: meta, previousMetaData: meta } as InsertInput];
         return { db, staging, historyInputs };
     }

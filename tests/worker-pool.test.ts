@@ -1,13 +1,10 @@
 import { resolve } from "path";
 import WorkerPool from "../src/workers/workerPool";
 
-// Resolve the crash fixture from the repo root (jest runs with cwd = rootDir),
-// avoiding any __dirname/ESM ambiguity in the transformed test module.
+// Resolved from the repo root because __dirname is unreliable in the transformed test module.
 const CRASH_WORKER = resolve(process.cwd(), "tests", "fixtures", "crashWorker.js");
 
-// A regression here is a HANG, not a wrong value. Race every awaited task against
-// a deadline so a reintroduced hang FAILS fast instead of stalling for the full
-// jest testTimeout.
+// A regression here is a hang, so a deadline makes it fail fast instead of waiting for the jest timeout.
 function withDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
     p,
@@ -62,8 +59,7 @@ describe("WorkerPool — F4: a dead/wedged worker must never hang the pool", () 
   });
 
   it("fails every task when more tasks than workers are queued and the only worker dies", async () => {
-    // 1 worker, 3 tasks submitted together: task 0 crashes the worker; tasks 1 & 2
-    // sit in the queue and must be drained as failures rather than hang.
+    // Task 0 crashes the only worker, so the two queued tasks must be failed rather than left waiting.
     const pool = new WorkerPool(1, {}, CRASH_WORKER);
     try {
       const results = await withDeadline(
@@ -83,9 +79,8 @@ describe("WorkerPool — F4: a dead/wedged worker must never hang the pool", () 
   });
 
   it("fails fast for a task submitted AFTER every worker has already died", async () => {
-    // This is the WorkerHelper path: the next task is dispatched from the previous
-    // task's .then, i.e. after the crash already emptied the pool. Without the
-    // runTask fast-fail guard this task would queue against a dead pool and hang.
+    // The next task is sent from the previous task's .then, after the crash emptied the pool.
+    // Without the fast-fail guard in runTask it would queue against a dead pool and hang.
     const pool = new WorkerPool(1, {}, CRASH_WORKER);
     try {
       const first = await withDeadline(pool.runTask("crash", { id: 0 }), 5000, "prime crash");
@@ -99,7 +94,7 @@ describe("WorkerPool — F4: a dead/wedged worker must never hang the pool", () 
   });
 
   it("times out an alive-but-wedged worker when workerTaskTimeout is set", async () => {
-    // workerTaskTimeout is in SECONDS.
+    // workerTaskTimeout is in seconds.
     const pool = new WorkerPool(1, { workerTaskTimeout: 0.3 }, CRASH_WORKER);
     try {
       const result = await withDeadline(pool.runTask("hang", {}), 5000, "timeout");

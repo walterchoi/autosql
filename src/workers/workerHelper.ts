@@ -3,18 +3,13 @@ import type { DatabaseConfig } from "../config/types";
 import type { WorkerTaskResult } from "./workerTypes";
 import { DEFAULTS } from "../config/defaults";
 
-// A namespace of related helpers, not a data constant (was `class X { static ... }`; see
-// no-extraneous-class).
-// eslint-disable-next-line @typescript-eslint/naming-convention
+// eslint-disable-next-line @typescript-eslint/naming-convention -- a namespace, not a data constant
 const WorkerHelper = {
   async run(dbConfig: DatabaseConfig, method: string, paramsArray: unknown[], workerSize: number = dbConfig.maxWorkers ?? DEFAULTS.maxWorkers): Promise<WorkerTaskResult[]> {
-    // Nothing to dispatch. Without this, the loop below never runs for an empty array (its
-    // bound is `i < paramsArray.length`), so processNextTask — the only place that resolves the
-    // returned promise — is never called, and run() hangs forever instead of resolving to [].
+    // With no tasks, nothing would ever resolve the promise below and run() would hang.
     if (paramsArray.length === 0) return [];
 
-    // Never spawn more workers than there are tasks (A8): configuring a single table shouldn't stand up
-    // an 8-thread pool, each with its own DB connection pool.
+    // Never more workers than tasks: each one opens its own DB connection pool (A8).
     workerSize = Math.max(1, Math.min(workerSize, paramsArray.length || 1));
     const workerPool = new WorkerPool(workerSize, dbConfig);
 
@@ -29,7 +24,6 @@ const WorkerHelper = {
         if (taskIndex >= paramsArray.length) {
           if (activeWorkers === 0) {
             resolve(results);
-            // Fire-and-forget graceful teardown (closes each worker's DB connections, then terminates).
             workerPool.close().catch(() => {});
           }
           return;

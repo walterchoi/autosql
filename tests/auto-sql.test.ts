@@ -7,8 +7,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         let db: Database;
 
         beforeAll(async () => {
-            // Disable workers (worker.js only exists post-build) and staging inserts
-            // (staging path has a separate test surface; here we just verify affectedRows)
+            // worker.js only exists after a build, and the staging path is tested separately.
             db = Database.create({ ...config, useWorkers: false, useStagingInsert: false });
             await db.establishConnection();
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME);
@@ -22,8 +21,6 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         test("returns affectedRows > 0 after inserting data", async () => {
-            // Use IDs and scores clearly outside the boolean range (0/1) to avoid
-            // the MySQL tinyint(1) type-inference trap on the second autoSQL call.
             const data = [
                 { id: 100, name: "Alice", score: 950 },
                 { id: 200, name: "Bob",   score: 820 },

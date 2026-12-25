@@ -1,10 +1,5 @@
-// Where one autoSQL upsert spends its time, by stage, across dataset shapes.
-//
-//   node bench/phases.js --dist dist --dialect pgsql [--shapes narrow,wide,...] [--ms 4000]
-//
-// Stages are timed from outside by wrapping the compiled build's own functions, so the same script works
-// on any version. Statement stages are wall time inside the driver, server work included. `other` is
-// what no wrapper covers: placeholder text, promise scheduling, pool checkout.
+// node bench/phases.js --dist dist --dialect pgsql [--shapes 1x8,5000x8,...] [--ms 4000]
+// Wraps the build's functions from outside so it works on any version; `other` is whatever no wrapper covers.
 const path = require("path");
 const { CONFIGS, percentile } = require("./common");
 
@@ -18,7 +13,7 @@ const cell = {
     cat: (i) => `status-${i % 12}`, uniqTs: (i) => new Date(1767225600000 + i * 1000).toISOString(),
     json: (i) => ({ tags: ["a", "b", i % 7], nested: { n: i % 100 } }), long: (i) => `${i % 50} ` + "lorem ipsum dolor sit amet ".repeat(35),
 };
-/** rows × columns. `kinds` cycles over the non-key columns; `strings` delivers every value as text, like a CSV. */
+/** `strings` delivers every value as text, like a CSV. */
 const shape = (rows, cols, kinds, strings = false) => () => Array.from({ length: rows }, (_, i) => {
     const row = { id: strings ? String(100000 + i) : 100000 + i };
     for (let c = 1; c < cols; c++) {
@@ -37,7 +32,7 @@ const SHAPES = {
 
 const totals = {};
 let depth = 0, childMs = 0;
-/** Exclusive (self) time of a synchronous function, so nested wrapped calls aren't counted twice. */
+/** Records self time, so nested wrapped calls aren't counted twice. */
 function wrapSync(module, name, stage) {
     const original = module[name];
     if (typeof original !== "function") return;

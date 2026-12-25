@@ -1,7 +1,6 @@
 import { classifySeparatorFormat, resolveDatasetSeparators } from "../src/helpers/numberFormat";
 
-// Dataset-level consensus: pool structural separator evidence across ALL columns into ONE decision,
-// so a decisive column resolves an ambiguous sibling. Conflict (both layouts) → let caller warn+default.
+// Evidence is pooled across all columns so a decisive column can settle an ambiguous one.
 
 describe("classifySeparatorFormat — structural evidence per value", () => {
     test.each([
@@ -55,7 +54,7 @@ describe("resolveDatasetSeparators — one pair for the whole dataset", () => {
     const EU = { thousands: ".", decimal: "," };
 
     test("a decisive column resolves an ambiguous sibling (the core payoff)", () => {
-        // amt is ambiguous on its own; total is decisive US → whole dataset is US.
+        // `amt` is ambiguous on its own, and `total` is decisively US.
         const rows = [
             { amt: "1,234", total: "1,234,567" },
             { amt: "5,678", total: "2,345,678" },
@@ -97,8 +96,8 @@ describe("resolveDatasetSeparators — one pair for the whole dataset", () => {
 
         test("floor 2: a lone opposing vote is treated as noise, the supported layout wins", () => {
             const rows = [
-                { a: "1,234,567" }, { a: "2,345,678" }, // 2 US votes (meets floor)
-                { b: "1.234.567" },                     // 1 EU vote (below floor → noise)
+                { a: "1,234,567" }, { a: "2,345,678" }, // 2 US votes, meets the floor
+                { b: "1.234.567" },                     // 1 EU vote, below the floor so it counts as noise
             ];
             expect(resolveDatasetSeparators(rows, 2)).toEqual(US);
         });

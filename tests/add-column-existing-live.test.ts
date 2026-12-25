@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// R11 (live): adding a new column to an existing, populated table must succeed on both dialects
-// (Postgres previously failed a NOT NULL add with "column contains null values"). The new column is
-// nullable so pre-existing rows are left NULL rather than fabricated. Also checks D-B: autoSQL
-// returns its resolved schema (incl. managed dwh_* columns).
+// Postgres rejects a NOT NULL add on a populated table, so the new column must come in nullable (R11, D-B).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -31,26 +28,23 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("a new non-nullable column is added nullable; existing rows stay NULL", async () => {
             const r1 = await db.autoSQL(TABLE, [{ id: 1000, name: "a" }, { id: 1001, name: "b" }]);
             expect(r1.success).toBe(true);
-            // D-B: the result carries the resolved schema, incl. managed dwh_* columns.
             expect(r1.metaData).toBeDefined();
             expect(r1.metaData!.id).toBeDefined();
             expect(r1.metaData!.dwh_created_at).toBeDefined();
 
-            // `status` is present in every row here, so inference marks it NOT NULL — but the table
-            // already has rows, so it must be added nullable.
+            // Every row here has `status`, so inference says NOT NULL, but the table already has rows without it.
             const r2 = await db.autoSQL(TABLE, [
                 { id: 1000, name: "a", status: "active" },
                 { id: 1002, name: "c", status: "new" },
             ]);
-            expect(r2.success).toBe(true); // pre-fix (PG): column "status" contains null values
+            expect(r2.success).toBe(true);
 
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
             expect(Number(Object.values(c.results![0])[0])).toBe(3); // 1000 upserted, 1001, 1002
 
-            // The pre-existing row 1001 has no status → NULL (not fabricated).
+            // Row 1001 never had a status, so it must stay NULL rather than get a made-up value.
             const nullCount = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref} WHERE ${qi("status")} IS NULL`, params: [] });
             expect(Number(Object.values(nullCount.results![0])[0])).toBe(1);
-            // The upserted row got its value.
             const s = await db.runQuery({ query: `SELECT ${qi("status")} AS s FROM ${ref} WHERE ${qi("id")} = 1000`, params: [] });
             expect(String(Object.values(s.results![0])[0])).toBe("active");
         });

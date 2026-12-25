@@ -1,13 +1,9 @@
 import { StagingPipeline } from "../src/db/stagingPipeline";
 import type { InsertInput, AlterTableChanges, MetadataHeader } from "../src/config/types";
 
-// deriveConstraintStructure: derives the unique/primary-key structure from already-known metadata
-// to skip a live-introspection round-trip, but must bail to null (forcing introspection) on ANY
-// of 5 conditions where the derived structure could be wrong. Only 2 of the 5 had live-test
-// coverage (resolve-conflicts-derivation-*-live.test.ts); this covers all 5 directly, pure/no DB.
+// Deriving skips live introspection, so any doubt about the result must return null to force it.
 
-// The method under test never touches `this.db`/`this.handler` — only `input` — so a bare
-// instance with no real db/handler is enough.
+// The method only reads `input`, so an instance with no real db or handler is enough.
 const pipeline = new StagingPipeline({} as any, {} as any) as any;
 
 const NO_CHANGES: AlterTableChanges = {
@@ -54,7 +50,7 @@ describe("deriveConstraintStructure — bail conditions", () => {
     test("a unique column with no real DB index name: bails (just-created/inferred unique)", () => {
         const input = makeInput({
             id: { type: "int", primary: true },
-            code: { type: "varchar", unique: true }, // no uniqueName
+            code: { type: "varchar", unique: true },
         });
         expect(pipeline.deriveConstraintStructure(input)).toBeNull();
     });

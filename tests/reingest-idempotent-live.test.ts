@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Durable guard: re-ingesting identical data must be schema-idempotent — no column's inferred type
-// may drift on the second load. A drift means the type doesn't round-trip through introspection
-// (the R10 class: tinyint↔boolean, but this covers small int, boolean, varchar, decimal, date), and
-// causes a spurious — sometimes destructive — re-ALTER on every ingest.
+// A type that does not round-trip through introspection causes a spurious, sometimes destructive, ALTER per load (R10).
 
 const DATA = [
     { id: 5, active: true, name: "alpha", amount: 12.50, event_date: "2026-03-15" },
@@ -47,10 +44,10 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect((await db.autoSQL(TABLE, DATA)).success).toBe(true);
             const before = await columnTypes();
 
-            expect((await db.autoSQL(TABLE, DATA)).success).toBe(true); // identical
+            expect((await db.autoSQL(TABLE, DATA)).success).toBe(true);
             const after = await columnTypes();
 
-            expect(after).toEqual(before); // no re-typing ALTER — every inferred type round-trips
+            expect(after).toEqual(before);
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
             expect(Number(Object.values(c.results![0])[0])).toBe(3);
         });

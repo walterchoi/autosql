@@ -11,9 +11,7 @@ import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../db/config/pgsqlConfig";
 import { SQL_SERVER_CONFIG } from "../db/config/sqlServerConfig";
 
-// Verified (by a minimal repro before relying on this): excluding a case from `unknown` and then
-// calling String() in that SAME function scope trips no-base-to-string; calling String() inside a
-// SEPARATE function that takes a fresh `unknown` parameter, as here, does not.
+// A separate function because no-base-to-string rejects String() on an `unknown` narrowed in the same scope.
 function stringifyUnknown(v: unknown): string {
     return String(v);
 }
@@ -39,12 +37,6 @@ export function initializeMetaData(headers: string[]): DataRow[] {
     }
 }
 
-/**
- * Provided-schema ("assumeSchema", A-4) helpers. A caller that already knows the schema hands it in
- * so autosql skips per-value inference and its footguns (e.g. small ints mis-typed as boolean).
- */
-
-/** Every distinct column key present across the data rows. Cheap — key iteration, no per-value regex. */
 export function collectDataColumns(data: DataRow[]): Set<string> {
     const cols = new Set<string>();
     for (const row of data) {
@@ -53,7 +45,6 @@ export function collectDataColumns(data: DataRow[]): Set<string> {
     return cols;
 }
 
-/** True when the provided schema declares every column present in the data (inference can be skipped). */
 export function schemaCoversColumns(schema: MetadataHeader, columns: Set<string>): boolean {
     for (const col of columns) {
         if (!(col in schema)) return false;
@@ -61,20 +52,15 @@ export function schemaCoversColumns(schema: MetadataHeader, columns: Set<string>
     return true;
 }
 
-/** Overlay provided column definitions onto an inferred header — provided wins per declared column. */
 export function overlaySchema(inferred: MetadataHeader, provided: MetadataHeader): MetadataHeader {
     return { ...inferred, ...provided };
 }
 
-/**
- * Fill a provided (possibly sparse) schema with `ColumnDefinition` defaults so DDL builders get
- * complete definitions. Provided values win; only `type` is required, and a length-requiring type
- * with no length gets a default so the DDL stays valid.
- */
+/** DDL builders need complete definitions, and a length-requiring type with no length would be invalid DDL. */
 export function fillColumnDefaults(schema: MetadataHeader): MetadataHeader {
     const result: MetadataHeader = {};
     for (const [col, def] of Object.entries(schema)) {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- assumeSchema is user-provided and "possibly sparse" per this function's own contract; a caller can set a column to an explicit `undefined`.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- user-provided schema; a column can be explicitly undefined.
         if (!def || !def.type) {
             throw new Error(`assumeSchema: column "${col}" is missing a required "type".`);
         }
@@ -103,12 +89,11 @@ interface ColumnState {
     meta: ColumnDefinition;
     interim: metaDataInterim[string];
     forceString: boolean;
-    /** Primitive raw values already processed; null once the column proves mostly distinct. */
+    /** Null once the column proves mostly distinct, when remembering values costs more than it saves. */
     seen: Set<unknown> | null;
     repeats: number;
 }
 
-// Distinct values after which a column with fewer repeats than this stops paying for its `seen` set.
 const SEEN_TRIAL = 512;
 
 function rememberValue(state: ColumnState, value: unknown): void {
@@ -125,17 +110,14 @@ function trackTextLength(interim: metaDataInterim[string], text: string): void {
     }
 }
 
-/** Fold one typed value into the column's running length/precision maxes. */
 function trackLengths(interim: metaDataInterim[string], value: unknown, type: string, config: DatabaseConfig, decimalScaleCap: number): void {
-    // `exponent` is a specialInt but normalizeNumber() returns null for "1.23e10", so the
-    // numeric length branch would compute a bogus decimal length. It maps to a no-length
-    // DOUBLE anyway, so route it to the plain string-length branch.
+    // `exponent` is left out of the numeric types: normalizeNumber() rejects "1.23e10", which would give a bogus length.
     if (!NUMERIC_LENGTH_TYPES.has(type)) {
         trackTextLength(interim, stringifyUnknown(value));
         return;
     }
     const valueStr = normalizeNumber(value, config.thousandsSeparator, config.decimalSeparator) || stringifyUnknown(value).trim();
-    // Digits between the first and second dot, matching split(".")[1] for non-canonical text.
+    // Stops at a second dot to match split(".")[1] on non-canonical text.
     const dot = valueStr.indexOf(".");
     const nextDot = dot === -1 ? -1 : valueStr.indexOf(".", dot + 1);
     const decimalLen = dot === -1 ? 0 : (nextDot === -1 ? valueStr.length : nextDot) - dot - 1;
@@ -145,18 +127,14 @@ function trackLengths(interim: metaDataInterim[string], value: unknown, type: st
     interim.trueMaxDecimal = Math.max(interim.trueMaxDecimal, interim.decimal);
     interim.decimal = Math.min(interim.decimal, decimalScaleCap);
 
-    // Precision = max integer digits + max scale, tracked as independent running maxes
-    // (summing this row's integer length with the running scale under-counts when the
-    // widest-integer and widest-scale values are different rows, e.g. decimal(3,2)
-    // overflowing on 10.5).
+    // Independent maxes, because the widest integer and widest scale can be in different rows:
+    // a per-row sum gives decimal(3,2), which overflows on 10.5.
     interim.length = Math.max(interim.length, interim.intLen + interim.decimal);
 }
 
 const NUMERIC_LENGTH_TYPES = new Set([...GROUPINGS.intGroup, ...GROUPINGS.specialIntGroup].filter(t => t !== "exponent"));
 
-// Entirely synchronous (type inference over an in-memory array), but callers rely on the
-// exported getDataHeaders() rejecting rather than throwing — so it's wrapped below instead of
-// exported directly.
+// Kept synchronous and wrapped below: callers rely on getDataHeaders() rejecting, not throwing.
 function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): MetadataHeader {
     const sampling = databaseConfig.sampling;
     const samplingMinimum = databaseConfig.samplingMinimum;
@@ -170,9 +148,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
 
     const dialect = databaseConfig.sqlDialect;
     const dialectConfig: DialectConfig = dialect === 'mysql' ? MYSQL_CONFIG : dialect === 'sqlserver' ? SQL_SERVER_CONFIG : PGSQL_CONFIG;
-    // Decimal scale ceiling: configured cap if set, else the dialect's numeric limit (keep full
-    // precision up to what the DB can hold). Deeper values are rounded (with a warning), or with
-    // `decimalToVarchar` stored as text to preserve them exactly.
     const decimalScaleCap = databaseConfig.decimalMaxLength ?? dialectConfig.maxDecimalScale;
 
     let sampleData = data;
@@ -187,20 +162,13 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         remainingData = shuffledData.slice(sampleSize);
     }
 
-    // Cap uniqueSet per column at sampled rows + 1: enough to observe every distinct sample value
-    // and confirm 100% uniqueness. A cap tied to the pseudounique ratio saturated a truly-unique
-    // column at ~0.9N rows, so `unique` was never confirmable past ~10 rows.
+    // Must exceed the sampled row count, or a truly unique column saturates and can never be confirmed `unique`.
     const uniqueSetCap = sampleData.length + 1;
     const forceStringSet = new Set<string>(databaseConfig.forceStringColumns ?? []);
     const booleanSet = new Set<string>(databaseConfig.booleanColumns ?? []);
-    // A `booleanColumns`-hinted value must be a real boolean: true/false, 0/1 (case-insensitive),
-    // or null/blank. Anything else is rejected rather than silently coerced (forcing to boolean is
-    // lossy). Nullish is allowed and handled by the normal null path.
+    // Values outside true/false, 0/1 and null are rejected, because forcing them to boolean loses data.
     const isBooleanDomainValue = (v: unknown): boolean => {
         if (v === '' || v === null || v === undefined || v === '\\N' || v === 'null') return true;
-        // stringifyUnknown (defined above) — a non-string/number/boolean `v` reaching here (e.g. an
-        // object) stringifies to something that never matches the list below anyway, correctly
-        // falling through to "not a boolean domain value"; preserved as-is, not a new behavior.
         return ["0", "1", "true", "false"].includes(stringifyUnknown(v).trim().toLowerCase());
     };
     const assertBooleanColumn = (column: string, value: unknown) => {
@@ -209,17 +177,14 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         }
     };
 
-    // A24c: track columns with a lone-separator number ambiguous between thousands-grouping and a
-    // decimal ("1,234"). We assume decimal but warn once per run so the caller can disambiguate.
-    // One hoisted closure (no per-value alloc) records the current column before each predictType().
+    // A24c: "1,234" could be 1234 or 1.234. We assume decimal, and record the column to warn once per run.
     const ambiguousSeparatorColumns = new Set<string>();
     let ambiguitySeparatorColumn: string | null = null;
     const noteAmbiguousSeparator = () => {
         if (ambiguitySeparatorColumn !== null) ambiguousSeparatorColumns.add(ambiguitySeparatorColumn);
     };
 
-    // One record per column in first-seen order, holding what the per-value loop needs so it does no
-    // keyed lookups. `interim`/`meta` are the same objects as metaDataInterim[column]/metaData[column].
+    // `interim` and `meta` alias metaDataInterim[column] and metaData[column], sparing the per-value loop keyed lookups.
     const columnStates: ColumnState[] = [];
     const trackColumns = (rowColumns: string[]) => {
         for (const column of rowColumns) {
@@ -251,18 +216,15 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
                 continue;
             }
 
-            // Everything below is idempotent per distinct value except this count, so a primitive the
-            // column has already processed needs nothing more.
+            // Only this count changes when a primitive value repeats, so skip the rest.
             if (state.seen?.has(value)) {
                 interim.valueCount++;
                 state.repeats++;
                 continue;
             }
 
-            // booleanColumns: reject out-of-domain values early (type forced to boolean at collation below).
             assertBooleanColumn(column, value);
 
-            // forceStringColumns: skip type inference, track only raw string length
             if (state.forceString) {
                 const strValue = stringifyUnknown(value);
                 interim.valueCount++;
@@ -289,10 +251,8 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         }
     }
 
-    // A17: a column first appearing partway through the sample never had EARLIER rows counted as nulls
-    // (it wasn't in `allColumns` yet), so a sparse column looks NOT-NULL and fully-unique — a spurious
-    // PRIMARY-KEY candidate the same batch then fails to insert. Reconcile: count every row scanned
-    // before a column's first value as a null, so it's correctly inferred nullable (and not a PK).
+    // A17: rows before a column first appears must count as nulls, or a sparse column looks NOT NULL and unique:
+    // a false PRIMARY KEY candidate that this same batch then fails to insert.
     const totalSampledRows = sampleData.length;
     for (const column in metaDataInterim) {
         const interim = metaDataInterim[column];
@@ -301,8 +261,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     }
 
     for (const column in metaDataInterim) {
-        // forceStringColumns always resolve to varchar, booleanColumns always to boolean,
-        // regardless of observed types (0/1 would otherwise infer as int).
         const type = forceStringSet.has(column)
             ? "varchar"
             : booleanSet.has(column)
@@ -313,9 +271,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         metaData[column].length = metaDataInterim[column].length || 0;
         metaData[column].decimal = metaDataInterim[column].decimal || 0;
 
-        // A decimal whose true scale exceeds the cap (`decimalMaxLength`, else the dialect's numeric
-        // limit) can't be stored at full precision as a number. Either store as exact text (opt-in
-        // `decimalToVarchar`) or round + warn so it's visible. See decisions.md D-G.
+        // D-G: past the cap a number cannot keep full precision, so store exact text (opt-in) or round with a warning.
         if (type === "decimal" && metaDataInterim[column].trueMaxDecimal > decimalScaleCap) {
             const trueScale = metaDataInterim[column].trueMaxDecimal;
             const intLen = metaDataInterim[column].intLen ?? 0;
@@ -332,7 +288,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         const uniqueSize = metaDataInterim[column].uniqueSet.size;
         const valueCount = metaDataInterim[column].valueCount;
         const saturated = metaDataInterim[column].uniqueSaturated;
-        // When saturated, uniqueSize/valueCount is a lower bound on the true unique percentage.
+        // When saturated, this is a lower bound on the true unique percentage.
         const uniquePercentage = uniqueSize / valueCount;
         if (!saturated && uniquePercentage == 1 && uniqueSize > 0) {
             metaData[column].unique = true;
@@ -346,8 +302,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         if(metaDataInterim[column].nullCount !== 0) {
             metaData[column].allowNull = true;
         }
-        // Key length limits are enforced in bytes, so use the max byte length for multibyte
-        // (e.g. CJK/emoji) data — a 200-char value can still exceed the byte key limit.
+        // Key limits are in bytes, so a 200-character multibyte (CJK/emoji) value can still exceed one.
         const keyByteLen = Math.max(metaData[column].length, metaDataInterim[column].byteLength);
         if(keyByteLen > (databaseConfig.maxKeyLength || DEFAULTS.maxKeyLength) && metaData[column].unique) {
             metaData[column].unique = false
@@ -357,11 +312,8 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         }
     }
 
-    // The unique/pseudounique flags above are sample-only. A column 100% unique in the sample but
-    // duplicated in the remainder would get a UNIQUE constraint (and maybe a PK) at CREATE TABLE,
-    // then fail on insert. Re-validate the still-`unique` columns against the full dataset and
-    // demote. Only runs when sampling split the data. A truly-unique column is never saturated, so
-    // its uniqueSet holds every sampled value and this continuation is exact.
+    // A column unique in the sample but duplicated in the rest would get a UNIQUE constraint (maybe a PK)
+    // at CREATE TABLE and then fail on insert.
     if (remainingData.length > 0) {
         const isNullish = (v: unknown) => v === '' || v === null || v === undefined || v === '\\N' || v === 'null';
         for (const column in metaData) {
@@ -388,8 +340,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             }
             if (duplicate) {
                 metaData[column].unique = false;
-                // Demote to pseudounique if still highly distinct across the full data, so it can
-                // still serve as an index / composite-key candidate downstream.
+                // Still distinct enough to serve as an index or composite-key candidate.
                 const ratio = valueCount > 0 ? seen.size / valueCount : 0;
                 if (ratio >= (databaseConfig.pseudoUnique || DEFAULTS.pseudoUnique)) {
                     metaData[column].pseudounique = true;
@@ -402,11 +353,8 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         for (const column of allColumns) {
             const value: unknown = row[column]
             if (value === null || value === undefined) continue;
-            // booleanColumns: validate non-sampled values too (type forced to boolean at recollation below).
             assertBooleanColumn(column, value);
-            // Re-evaluate type on non-sampled rows too (not just length): a wider value (int needing
-            // int/bigint, or decimal/float on an int column) must upgrade the inferred type set, else
-            // it overflows/truncates on insert. Re-collated from this set below.
+            // A wider value outside the sample must widen the type, or it overflows or truncates on insert.
             const valueType = predictType(value, databaseConfig.thousandsSeparator, databaseConfig.decimalSeparator);
             if(!valueType) continue;
             metaDataInterim[column].types.add(valueType);
@@ -415,9 +363,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     }
 
     for (const column in metaDataInterim) {
-        // When sampling was used, re-collate from the full type set (sample + remaining) so non-sampled
-        // values can widen the inferred type. Guarded on remainingData so the no-sampling path is
-        // untouched. Text promotion is re-applied below off the final length.
         if (remainingData.length > 0) {
             const recollated = forceStringSet.has(column)
                 ? "varchar"
@@ -428,9 +373,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             metaData[column].type = recollated;
         }
 
-        // Non-decimal type but decimal set: fold decimal into length (+1 for the dot) and zero decimal,
-        // on metaDataInterim[column] for later use. Use trueMaxDecimal (not the capped decimal) so a
-        // scale rounded down by the cap is still fully accounted for when converting to a non-decimal type.
+        // Use trueMaxDecimal, not the capped decimal: as text the column must fit the digits the cap would have rounded off.
         if (!dialectConfig.decimals.includes(metaDataInterim[column].collated_type || 'varchar')) {
             metaDataInterim[column].length = metaDataInterim[column].length + (metaDataInterim[column].decimal > 0 ? 1 : 0) - metaDataInterim[column].decimal + metaDataInterim[column].trueMaxDecimal;
             metaDataInterim[column].decimal = 0;
@@ -438,11 +381,9 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         metaData[column].length = metaDataInterim[column].length || 0;
         metaData[column].decimal = metaDataInterim[column].decimal || 0;
 
-        // Re-apply length-based text promotion: remainingData may hold longer values than the sample,
-        // so varchar→text (and wider) thresholds must be re-checked once the final length is known.
+        // Rows outside the sample may be longer, so text promotion is checked again on the final length.
         const finalLen = metaData[column].length || 0;
-        // TEXT/MEDIUMTEXT/LONGTEXT caps are byte limits, so promote on byte length — else a multibyte
-        // value under the char threshold overflows and the DB silently truncates on insert.
+        // TEXT/MEDIUMTEXT/LONGTEXT caps are in bytes: promoting on characters would let the DB silently truncate multibyte text.
         const finalByteLen = Math.max(finalLen, metaDataInterim[column].byteLength);
         if (metaData[column].type === 'varchar' && finalLen > (databaseConfig.maxVarcharLength || DEFAULTS.maxVarcharLength)) {
             metaData[column].type = 'text';
@@ -455,11 +396,8 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         }
     }
 
-    // An all-null column has no data to infer from, so it is DEFERRED rather than guessed: not added
-    // now, created correctly typed when a later batch carries data. A `varchar` guess would lock the
-    // column so later int/date data collates back to varchar, and a bare `varchar` is invalid DDL on
-    // MySQL. A column already in the table is unaffected. Unconditional now; gating it on
-    // `excludeBlankColumns` was a footgun that could re-enable the guess. See D-C.
+    // D-C: defer an all-null column until a batch has data. Guessing `varchar` would lock it, since later ints or dates
+    // collate back to varchar, and a bare `varchar` is invalid DDL on MySQL.
     const emptyOrNullKeys = Object.entries(metaDataInterim)
         .filter(([_, meta]) => meta.uniqueSet.size === 0 && meta.valueCount === 0 && meta.nullCount > 0)
         .map(([key]) => key);
@@ -467,14 +405,12 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         Reflect.deleteProperty(metaData, key);
     }
 
-    // A24c: warn once per run for columns that resolved to numeric AND carried an ambiguous
-    // lone-separator value. Suppressed when the caller gave explicit separators, and limited to
-    // numeric columns so a text column that merely contained "1,234" stays silent.
+    // A24c: only numeric columns, so a text column that merely contains "1,234" stays silent.
     if (ambiguousSeparatorColumns.size > 0
         && databaseConfig.thousandsSeparator === undefined
         && databaseConfig.decimalSeparator === undefined) {
         const numericAmbiguous = [...ambiguousSeparatorColumns]
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- col comes from the ambiguousSeparatorColumns Set, not metaData's own keys; not provably always present (noUncheckedIndexedAccess isn't set).
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- col may have been removed from metaData.
             .filter(col => metaData[col] && isNumeric(metaData[col].type ?? ""));
         if (numericAmbiguous.length > 0) {
             const warn = databaseConfig.logger?.warn ?? databaseConfig.logger?.log;
@@ -497,7 +433,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
     try {
         let validatedConfig: DatabaseConfig;
         let dbInstance: Database | undefined;
-        // Unused below; kept only so the else branch still throws on an unsupported dialect.
+        // Unused; assigned only so the else branch rejects an unsupported dialect.
         let _dialectConfig: DialectConfig;
 
         if (databaseOrConfig instanceof Database) {
@@ -510,7 +446,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
                 _dialectConfig = MYSQL_CONFIG;
             } else if(validatedConfig.sqlDialect == 'pgsql') {
                 _dialectConfig = PGSQL_CONFIG;
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- validateConfig's return type only has 3 literal dialects, but a plain-JS caller can still reach here with an unsupported one; this check (and the throw below) is the real validation for that.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can pass an unsupported dialect.
             } else if(validatedConfig.sqlDialect == 'sqlserver') {
                 _dialectConfig = SQL_SERVER_CONFIG;
             } else {
@@ -531,10 +467,8 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
             metaData = headers
         }
 
-        // Drop inferred uniques AFTER predictIndexes, which reads `unique` to pick (or confirm) the
-        // primary key: stripping earlier would change PK selection, and with an explicit composite
-        // key could widen it with an extra column. Only the UNIQUE constraint goes; index,
-        // pseudounique and primary flags stay as predicted.
+        // Must run after predictIndexes, which reads `unique` to pick the primary key: stripping it earlier would change
+        // the key, or widen an explicit composite one.
         const explicitKey = (effectivePrimaryKey?.length ?? 0) > 0;
         if (validatedConfig.inferUnique === false || (validatedConfig.inferAdditionalUniques === false && explicitKey)) {
             for (const column in metaData) metaData[column].unique = false;
@@ -547,18 +481,14 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
     }
 }
 
-/**
- * `inferAdditionalUniques: false` on an existing table: an inferred `unique` survives only where the
- * live column is already unique, which stops compareMetaData reading it as `noLongerUnique`.
- * Everything else loses the flag. Applies to INFERRED metadata only, never a caller's assumeSchema,
- * and never mutates the input.
- */
+/** Keeps `unique` where the live column already has it, so compareMetaData does not report `noLongerUnique`.
+ * For inferred metadata only, never a caller's assumeSchema. */
 export function restrictInferredUniques(inferred: MetadataHeader, current: MetadataHeader | null | undefined, config: DatabaseConfig): MetadataHeader {
     if (config.inferAdditionalUniques !== false) return inferred;
     if (!current || Object.keys(current).length === 0) return inferred;
     let result: MetadataHeader | null = null;
     for (const [column, def] of Object.entries(inferred)) {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- current[column] is a cross-object lookup (column comes from `inferred`'s keys, not `current`'s); not provably present (noUncheckedIndexedAccess isn't set).
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- column may not exist in current.
         if (!def.unique || current[column]?.unique) continue;
         result ??= { ...inferred };
         result[column] = { ...def, unique: false };
@@ -600,10 +530,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         }
     }
 
-    // A rename is inferred only when exactly one removed column matches exactly one added column
-    // by full definition fingerprint; ambiguous cases stay drop+add. Deliberately conservative —
-    // a rename can't be known from metadata alone, and loosening the match to type-only would
-    // risk associating data with the wrong column.
+    // Rename only on a one-to-one match of the full definition; anything ambiguous stays drop+add.
+    // Matching on type alone could attach data to the wrong column.
     const fingerprint = (col: ColumnDefinition): string =>
         JSON.stringify(Object.fromEntries(Object.entries(col).sort()));
 
@@ -641,10 +569,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
 
     for (const [columnName, newColumn] of Object.entries(newHeaders)) {
         if (!oldHeaders.hasOwnProperty(columnName)) {
-            // Pre-existing rows have no value for a column added to an EXISTING table, so it must be
-            // nullable: a NOT NULL add fails on Postgres and silently back-fills 0/'' on MySQL. A
-            // back-fillable column (calculated timestamp, or an explicit default) keeps its NOT NULL.
-            // (R11 / D-A.)
+            // Existing rows have no value here: a NOT NULL add fails on Postgres and silently back-fills 0/'' on MySQL,
+            // unless the column is calculated or has a default (R11 / D-A).
             const canBackfill = newColumn.calculated === true || newColumn.default !== undefined;
             addColumns[columnName] = canBackfill ? newColumn : { ...newColumn, allowNull: true };
         } else {
@@ -692,7 +618,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 }                
             }
 
-            // Allow `NOT NULL` to `NULL`, but not vice versa
+            // `NOT NULL` may relax to `NULL`, never the reverse.
             if (newColumn.allowNull && !oldColumn.allowNull) {
                 modifiedColumn.allowNull = true;
                 nullableColumns.push(columnName);
@@ -736,11 +662,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         }
     }
 
-    // A widen candidate must already exist on the live table and be NOT NULL: a column added THIS run
-    // is forced nullable (R11, existing rows have no value for it) and a column inferred nullable for
-    // any other reason can't satisfy `ADD PRIMARY KEY` (every dialect requires NOT NULL, and existing
-    // NULLs would fail the constraint outright). Excluding both here just defers them to a later run,
-    // once the column is established and non-null, rather than failing the whole ALTER.
+    // ADD PRIMARY KEY needs NOT NULL, and a column added this run is forced nullable (R11).
+    // Leaving those out defers them to a later run instead of failing the whole ALTER.
     const structuralPrimaryKeyChanges = newPrimaryKeys.filter(
         pk => !oldPrimaryKeys.includes(pk) && oldHeaders.hasOwnProperty(pk) && !newHeaders[pk].allowNull
     );
@@ -777,13 +700,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         Reflect.deleteProperty(updatedMetaData, oldName);
     }
 
-    // NOTE: `updatedMetaData` deliberately does NOT get `primaryKeyChanges`' columns flipped to
-    // `primary: true` here. Whether that's safe to cache depends on whether the caller is actually
-    // GOING to apply the ALTER (`updatePrimaryKey: true`, which this function has no visibility into)
-    // — caching it unconditionally would mark a column primary in-memory for a change that
-    // `updatePrimaryKey: false` just blocked, so the next INSERT's ON CONFLICT/MERGE would target a
-    // constraint the live table doesn't have. See `applyPendingPrimaryKeyFlags`, called by the
-    // dialect layer only when the ALTER actually runs.
+    // `primaryKeyChanges` are not flagged primary here: if `updatePrimaryKey: false` blocks the ALTER, the next upsert
+    // would target a constraint the table lacks. See `applyPendingPrimaryKeyFlags`.
 
     return {
         changes: {
@@ -800,12 +718,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
     };
 }
 
-/**
- * Flip `primary: true` onto `primaryKeyChanges`' columns in the metadata a dialect is about to cache
- * — call ONLY when the PK ALTER is actually being applied (`updatePrimaryKey: true`, not a staging
- * table). Mutates and returns the same object for convenience; cheap no-op when `primaryKeyChanges`
- * is empty. See the note in `compareMetaData` for why this can't happen unconditionally in there.
- */
+/** Mutates its input. Call ONLY when the PK ALTER is really being applied; `compareMetaData` explains why. */
 export function applyPendingPrimaryKeyFlags(metaData: MetadataHeader, primaryKeyChanges: string[]): MetadataHeader {
     for (const col of primaryKeyChanges) {
         if (metaData.hasOwnProperty(col)) {

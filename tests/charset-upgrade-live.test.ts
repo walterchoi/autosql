@@ -1,11 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// R8 (live, MySQL only): a pre-existing 3-byte utf8/utf8mb3 column rejects 4-byte characters (emoji)
-// regardless of the pinned connection charset. The opt-in `upgradeCharset` converts such columns to
-// utf8mb4 before insert. Verifies: the problem exists (baseline fails), the migration fixes it
-// (emoji round-trips), it works with an INDEXED text column (the CONVERT key-length hazard), and it
-// is convergent (a second ingest triggers no further conversion).
+// A utf8/utf8mb3 column rejects 4-byte characters whatever the connection charset,
+// so only converting the column to utf8mb4 fixes it (R8).
 
 const mysqlConfig = Object.values(DB_CONFIG).find((c) => c.sqlDialect === "mysql");
 
@@ -17,8 +14,7 @@ const EMOJI = "party 🎉 中文 café";
 
     const ref = (t: string) => `${qi("test_schema")}.${qi(t)}`;
 
-    // Create an externally-shaped utf8mb3 table with an INDEXED varchar (exercises the CONVERT
-    // key-length path). autosql did not create this, so its columns are 3-byte.
+    // The varchar is indexed because CONVERT can exceed the index key length. autosql would never create utf8mb3 itself.
     const createLegacyTable = async (table: string) => {
         await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref("temp_staging__" + table)}`, params: [] }).catch(() => {});
         await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref(table)}`, params: [] }).catch(() => {});
@@ -59,10 +55,10 @@ const EMOJI = "party 🎉 中文 café";
     test("baseline: without the flag, a utf8mb3 column rejects 4-byte characters", async () => {
         const TABLE = "charset_baseline_test";
         await createLegacyTable(TABLE);
-        // No upgradeCharset — the column stays utf8mb3, so the emoji insert fails at the wire.
+        // Without upgradeCharset the column stays utf8mb3 and rejects the emoji.
         const res = await db.autoSQL(TABLE, [{ id: 1, name: EMOJI }]);
         expect(res.success).toBe(false);
-        expect(await columnCharset(TABLE, "name")).toBe("utf8mb3"); // unchanged
+        expect(await columnCharset(TABLE, "name")).toBe("utf8mb3");
     });
 
     test("with upgradeCharset: the column is migrated and emoji round-trips; convergent on re-ingest", async () => {
@@ -76,16 +72,14 @@ const EMOJI = "party 🎉 中文 café";
             const res = await upgradeDb.autoSQL(TABLE, [{ id: 1, name: EMOJI }]);
             expect(res.success).toBe(true);
 
-            // The indexed varchar column is now utf8mb4 (CONVERT succeeded despite the index).
             expect(await columnCharset(TABLE, "name")).toBe("utf8mb4");
 
             const r = await db.runQuery({ query: `SELECT ${qi("name")} AS name FROM ${ref(TABLE)} WHERE ${qi("id")} = 1`, params: [] });
-            expect((r.results?.[0] as any)?.name).toBe(EMOJI); // 4-byte characters stored intact
+            expect((r.results?.[0] as any)?.name).toBe(EMOJI);
 
-            // Convergent: the column already matches, so no further CONVERT is generated.
+            // The column already matches, so there must be no further CONVERT.
             expect(await (upgradeDb as any).getCharsetUpgradeQueries(TABLE)).toEqual([]);
 
-            // And a second ingest still succeeds (idempotent).
             expect((await upgradeDb.autoSQL(TABLE, [{ id: 2, name: "second 🚀" }])).success).toBe(true);
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref(TABLE)}`, params: [] });
             expect(Number(Object.values(c.results![0])[0])).toBe(2);

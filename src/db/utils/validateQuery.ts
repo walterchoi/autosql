@@ -1,24 +1,18 @@
-// Defense-in-depth guard on caller-supplied SQL (runQuery/testQuery only — NOT the internal builders,
-// which are parameter-bound and identifier-escaped, and NOT runTransaction, which intentionally runs
-// multi-statement DDL/DML). Returns true when the string is a single statement.
-//
-// A left-to-right tokenizer, not layered regexes (A23): stripping comments before strings let a `/*`
-// in one string literal and `*/` in a later one swallow an intervening `; DROP …`, and mishandled
-// doubled quotes ('') and Postgres dollar-quoting. This walks the string once, skipping string/
-// identifier literals, comments and dollar-quoted bodies, counting only separating semicolons.
+// For caller-supplied SQL in runQuery/testQuery only; runTransaction runs multi-statement SQL on purpose.
+// A tokenizer because regexes let comment markers inside string literals hide a `; DROP` between them (A23).
 export function isValidSingleQuery(query: string): boolean {
     const n = query.length;
     let i = 0;
     let statementCount = 0;
-    let sawContent = false; // non-whitespace seen since the last separator
+    let sawContent = false; // since the last separator
 
-    // Skip a quoted run delimited by `quote`, honouring a doubled-quote escape (''/""/``).
+    // A doubled quote (''/""/``) is an escape, not the end.
     const skipQuoted = (quote: string): void => {
-        i++; // opening quote
+        i++;
         while (i < n) {
             if (query[i] === quote) {
-                if (query[i + 1] === quote) { i += 2; continue; } // escaped quote
-                i++; return; // closing quote
+                if (query[i + 1] === quote) { i += 2; continue; }
+                i++; return;
             }
             i++;
         }
@@ -27,12 +21,12 @@ export function isValidSingleQuery(query: string): boolean {
     while (i < n) {
         const c = query[i];
 
-        if (c === '-' && query[i + 1] === '-') {                 // line comment
+        if (c === '-' && query[i + 1] === '-') {
             i += 2;
             while (i < n && query[i] !== '\n') i++;
             continue;
         }
-        if (c === '/' && query[i + 1] === '*') {                 // block comment
+        if (c === '/' && query[i + 1] === '*') {
             i += 2;
             while (i < n && !(query[i] === '*' && query[i + 1] === '/')) i++;
             i += 2;
@@ -40,7 +34,7 @@ export function isValidSingleQuery(query: string): boolean {
         }
         if (c === "'" || c === '"' || c === '`') { skipQuoted(c); sawContent = true; continue; }
 
-        if (c === '$') {                                         // Postgres dollar-quoting: $tag$ … $tag$
+        if (c === '$') {                                         // Postgres dollar-quoting: $tag$ ... $tag$
             const m = /^\$[A-Za-z0-9_]*\$/.exec(query.slice(i));
             if (m) {
                 const tag = m[0];
@@ -51,7 +45,7 @@ export function isValidSingleQuery(query: string): boolean {
             }
         }
 
-        if (c === ';') {                                         // statement separator
+        if (c === ';') {
             if (sawContent) { statementCount++; sawContent = false; }
             i++;
             continue;

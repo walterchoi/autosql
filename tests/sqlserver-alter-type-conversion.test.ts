@@ -1,10 +1,6 @@
 import { getUsingExpression } from "../src/db/queryBuilders/sqlserver/alterTableTypeConversion";
 
-// getUsingExpression returns the bare CAST/CASE T-SQL expression ALTER COLUMN splices into a
-// two-step convert. 16 branches (more than mysql's getUsingClause sibling — SQL Server has no
-// native boolean/JSON type, and distinguishes datetimetz and the CONVERT-style-code text
-// conversions), zero coverage anywhere. A regression in any one silently produces the wrong
-// expression (not an error) — generated SQL that quietly corrupts data on the next ALTER.
+// A wrong expression here raises no error; it silently corrupts data on the next ALTER.
 
 describe("getUsingExpression (SQL Server)", () => {
     test("same type: returns just the quoted column name", () => {
@@ -78,12 +74,12 @@ describe("getUsingExpression (SQL Server)", () => {
     });
 
     test("text -> an unmatched target type: falls to the NULLIF-guarded generic CAST", () => {
-        // varchar -> text: both isText, no specific branch matches (not boolean/numeric/json/date/time).
+        // Both are text types and no specific branch matches.
         expect(getUsingExpression("x", "varchar", "text")).toBe("CAST(NULLIF([x], '') AS text)");
     });
 
     test("a non-text, unmatched pair: falls to the plain CAST with no NULLIF guard", () => {
-        // int -> binary: neither numeric<->boolean, integer<->floating, text, date, nor time.
+        // No specific branch matches this pair.
         expect(getUsingExpression("x", "int", "binary")).toBe("CAST([x] AS binary)");
     });
 

@@ -5,7 +5,7 @@ import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "mysql");
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLIndexQueryBuilder = {
     getPrimaryKeysQuery(table: string, schema?: string): QueryInput {
@@ -101,8 +101,7 @@ export const MySQLIndexQueryBuilder = {
           ? structure.primary.map(col => `${t1}.${q(col)} != ${t2}.${q(col)}`).join(" OR ")
           : "FALSE";
 
-        // Join on the unique columns (indexed, near-linear) and filter on the PK mismatch. Joining on
-        // the mismatch itself visits every (live, staged) row pair, which is quadratic in load size.
+        // Joining on the PK mismatch instead would visit every (live, staged) row pair, quadratic in load size.
         const conflictColumns = Object.entries(structure.uniques).map(([indexName, cols]) => {
             const sameUnique = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
             return `(SELECT COUNT(*) FROM ${schemaPrefix}${q(table)} ${t1} JOIN ${schemaPrefix}${q(tempTable)} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${q(indexName)}`;

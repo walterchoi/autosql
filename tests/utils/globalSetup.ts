@@ -1,14 +1,10 @@
 import { DB_CONFIG } from "./testConfig";
 import { Database } from "../../src/db/database";
 
-// Jest global preflight (full suite only). Before any live test runs, verify every configured test
-// database is actually reachable. If one is not, fail FAST with a single, actionable message instead
-// of dozens of tests failing with a cryptic ECONNREFUSED whose driver message is swallowed to an
-// empty string (exactly the confusing failure this guards against). A short retry tolerates a DB that
-// is still warming up. Disabled for the unit config (`globalSetup: undefined`), which needs no DB.
+// Otherwise an unreachable database fails dozens of tests with an empty error message.
 export default async function globalSetup(): Promise<void> {
     const entries = Object.entries(DB_CONFIG);
-    const MAX_ATTEMPTS = 8; // ~ up to 20s per DB before giving up (each probe ~2s + 1s backoff)
+    const MAX_ATTEMPTS = 8; // about 20 s per database (each probe about 2 s, plus 1 s between attempts)
     const unreachable: string[] = [];
 
     for (const [name, config] of entries) {

@@ -36,13 +36,12 @@ export const PGSQL_CONFIG: DialectConfig = {
     "CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP": "CURRENT_TIMESTAMP"
   },
   sqlize:  [
-    // NOTE: no quote/backslash literal-escaping rules here. `sqlize` output is only ever
-    // parameter-bound (getInsertValues) or compared in memory (metadata sampling); escaping
-    // it would double-escape values that the driver then binds (storing O''Brien for O'Brien).
+    // No quote or backslash escaping here: `sqlize` output is parameter-bound or compared in memory,
+    // so escaping would store O''Brien for O'Brien.
     { regex: "T", replace: " ", type: ["date", "datetime", "datetimetz"] },
     { regex: "\\.\\d{3,}Z$", replace: "", type: ["date", "datetime"] },
     { regex: "Z$", replace: "", type: ["date", "datetime", "datetimetz"] }
   ],
   maxIndexCount: 64,
-  maxDecimalScale: 16383 // Postgres NUMERIC: max scale 16383 (effectively unbounded for real data)
+  maxDecimalScale: 16383 // Postgres's own maximum
 };

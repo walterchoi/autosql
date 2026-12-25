@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### 🔧 Development
+- The `mssql` driver surface and other untyped values now have real types; lint warnings go from 195 to 0.
+  `DataRow` is unchanged.
+- Code comments now only say why, in at most two lines. No behaviour change.
+
 ## [3.3.0] - 2026-12-25
 
 > **Performance and security.** One new option, no default changes in autosql itself. Figures and method: `docs/performance.md`.

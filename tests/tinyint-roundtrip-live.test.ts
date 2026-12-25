@@ -1,9 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// R10 (live): a small-integer key (<=255 -> MySQL tinyint) must survive re-ingest. Previously the
-// column round-tripped as boolean, and a spurious boolean->int conversion collapsed every id to
-// 0/1 (data loss, then a PRIMARY-key duplicate). A genuine boolean (tinyint(1)) must still work.
+// Reading a MySQL tinyint key back as boolean collapses every id to 0/1 and loses data (R10).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -15,8 +13,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         let db: Database;
 
         beforeAll(async () => {
-            // These flows relax an inferred unique as more data arrives, which is now opt-in (A10);
-            // this suite is about key/boolean round-trip, not the unique gate, so enable auto-drop.
+            // These loads relax an inferred unique constraint as more data arrives, which is opt-in (A10).
             db = Database.create({ ...config, schema: "test_schema", useWorkers: false, dropUniqueConstraints: true });
             await db.establishConnection();
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${tempRef}`, params: [] }).catch(() => {});
@@ -30,7 +27,7 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         test("small-int ids are preserved on re-ingest (not collapsed to 0/1)", async () => {
-            // ids 5/6 are <=255 -> MySQL tinyint; `active` is a genuine boolean.
+            // ids up to 255 become MySQL tinyint, while `active` is a real boolean.
             const r1 = await db.autoSQL(TABLE, [
                 { id: 5, active: true, label: "five" },
                 { id: 6, active: false, label: "six" },
@@ -38,17 +35,17 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(r1.success).toBe(true);
 
             const r2 = await db.autoSQL(TABLE, [
-                { id: 5, active: true, label: "FIVE" }, // upsert existing
-                { id: 7, active: false, label: "seven" }, // new
+                { id: 5, active: true, label: "FIVE" },
+                { id: 7, active: false, label: "seven" },
             ]);
-            expect(r2.success).toBe(true); // pre-fix (MySQL): Duplicate entry '1' for key 'PRIMARY'
+            expect(r2.success).toBe(true);
 
-            // If ids had collapsed to 0/1, the upsert would have merged rows and COUNT would be < 3.
+            // Collapsed ids would merge rows and give a count below 3.
             const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref}`, params: [] });
-            expect(Number(Object.values(c.results![0])[0])).toBe(3); // ids 5, 6, 7 all distinct
+            expect(Number(Object.values(c.results![0])[0])).toBe(3);
 
             const r = await db.runQuery({ query: `SELECT ${qi("label")} AS l FROM ${ref} WHERE ${qi("id")} = 5`, params: [] });
-            expect(String(Object.values(r.results![0])[0])).toBe("FIVE"); // id 5 upserted in place
+            expect(String(Object.values(r.results![0])[0])).toBe("FIVE");
         });
 
         test("a boolean added via ALTER round-trips (no non-converging re-ALTER)", async () => {
@@ -58,19 +55,15 @@ Object.values(DB_CONFIG).forEach((config) => {
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${temp2}`, params: [] }).catch(() => {});
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref2}`, params: [] }).catch(() => {});
             try {
-                // Step 2 adds a boolean column via ALTER (the path my introspection change made
-                // load-bearing: it must be stored as tinyint(1), or it reads back as int and
-                // re-ALTERs forever). `active` is nullable (one row omits it) to avoid the separate
-                // NOT-NULL-column-added-to-a-populated-table issue on Postgres (R11).
+                // Stored as anything but tinyint(1), the column reads back as int and is altered again on every load.
+                // `active` is nullable because Postgres rejects adding a NOT NULL column to a populated table (R11).
                 expect((await db.autoSQL(T2, [{ id: 5, label: "five" }, { id: 6, label: "six" }])).success).toBe(true);
                 const addBool = [{ id: 5, active: true, label: "five" }, { id: 6, active: false, label: "six" }, { id: 7, label: "seven" }];
                 expect((await db.autoSQL(T2, addBool)).success).toBe(true);
 
-                // The boolean round-trips as boolean (not int) — that's the round-trip the fix closes.
                 const { currentMetaData } = await (db as any).autoSQLHandler.fetchTableMetadata(T2);
                 expect(currentMetaData.active.type).toBe("boolean");
 
-                // Identical re-ingest must converge: succeed and add no rows.
                 expect((await db.autoSQL(T2, addBool)).success).toBe(true);
                 const c = await db.runQuery({ query: `SELECT COUNT(*) AS c FROM ${ref2}`, params: [] });
                 expect(Number(Object.values(c.results![0])[0])).toBe(3);

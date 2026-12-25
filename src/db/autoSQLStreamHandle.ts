@@ -20,10 +20,7 @@ import {
     STAGING_SEQ_COLUMN,
 } from '../helpers/streamHelpers';
 
-/**
- * Collapse rows sharing a primary key to the one staged last, ordered by `_autosql_seq`.
- * JSON-encodes the key tuple so a composite key can't be made ambiguous by a separator (A24).
- */
+/** JSON-encodes the key tuple so a separator inside a value can't make a composite key ambiguous (A24). */
 function dedupByKeyKeepingLast(rows: DataRow[], primaryKey: string[]): DataRow[] {
     const bySeq = new Map<string, DataRow>();
     for (const row of rows) {
@@ -49,18 +46,12 @@ export class AutoSQLStreamHandle {
     private ended = false;
     /** Opened with a `sessionKey`, so staging may outlive this run. */
     public readonly resumable: boolean;
-    /**
-     * Attached to rows an earlier run staged.
-     *
-     * ⚠ A caller with its own resume point must read this: trusting a stored high-water mark against
-     * a non-adopted stream silently drops every row before that mark.
-     */
+    /** Attached to rows an earlier run staged. Trusting a stored resume point when false drops every row before it. */
     public readonly adopted: boolean;
-    /** Columns added to an adopted table mid-load. Reporting only; the load is correct either way. */
+    /** Reporting only; the load is correct either way. */
     public readonly widenedColumns: string[] = [];
-    /** Cursors this handle staged, for reporting. `stagingState()` reads the table for the truth. */
+    /** Reporting only; `stagingState()` reads the table for the truth. */
     private cursorsWritten = new Set<string>();
-    /** Per-`write()` key checks, from `openStream`'s options. Both off by default. */
     private readonly keyChecks: Pick<OpenStreamOptions, 'onDuplicateKey' | 'onNullKey'>;
 
     constructor(
@@ -82,7 +73,7 @@ export class AutoSQLStreamHandle {
         this.resumable = resume?.resumable ?? false;
         this.keyChecks = { onDuplicateKey: options?.onDuplicateKey, onNullKey: options?.onNullKey };
 
-        // Pre-set so write() doesn't try to create a table that's already there.
+        // Stops write() from creating a table that already exists.
         const adoptedColumns = resume?.adoptedColumns ?? null;
         if (adoptedColumns && adoptedColumns.length > 0) {
             this.columns = adoptedColumns;
@@ -94,9 +85,7 @@ export class AutoSQLStreamHandle {
         }
     }
 
-    // `columns`/`columnSet` are set once — by the constructor (adopted columns) or by write()'s
-    // first-chunk setup — before any code past that point reads them again. These narrow that
-    // invariant for TS instead of asserting it away.
+    // Narrows for TS: the constructor or write()'s first chunk sets both before anything reads them.
     private requireColumns(): string[] {
         if (this.columns === null) throw new Error("autoSQLStream: columns are not yet established (write() must run first).");
         return this.columns;
@@ -106,27 +95,19 @@ export class AutoSQLStreamHandle {
         return this.columnSet;
     }
 
-    // Same message+code shape as Database.createSchema's failure path: the code is both appended
-    // to the message (for logs) and attached to `.code` (for a caller that wants to branch on it).
+    // The code goes in the message for logs and on `.code` for callers that branch on it.
     private failWithCode(message: string, errorCode?: string): never {
         const err: Error & { code?: string } = new Error(errorCode ? `${message} [${errorCode}]` : message);
         if (errorCode) err.code = errorCode;
         throw err;
     }
 
-    /**
-     * Append a chunk of rows to this run's staging table.
-     *
-     * Must be awaited — an un-awaited rejection is lost, and leaves staging indeterminate. Retry
-     * the same chunk (append-only, so safe) or {@link abort}; don't call {@link end} expecting a
-     * failed write to be skipped — it merges whatever staged, so a lost chunk means missing rows.
-     */
+    /** Must be awaited. After a failure, retry the chunk or {@link abort}: {@link end} would merge without those rows. */
     async write(chunk: DataRow[], opts?: { cursor?: string }): Promise<void> {
         if (this.ended) throw new Error(`autoSQLStream: write() called after end()/abort()`);
         if (chunk.length === 0) return;
         const cursor = opts?.cursor;
-        // Validated before the cursor is recorded or anything is staged, so a rejected chunk leaves
-        // the handle exactly as it was. Only the declared key is known here (inference runs at end()).
+        // Checked before anything is recorded, so a rejected chunk leaves the handle unchanged.
         if (this.primaryKey?.length) assertKeyIntegrity(chunk, this.primaryKey, this.keyChecks);
         if (cursor !== undefined) {
             if (!this.resumable) {
@@ -141,11 +122,10 @@ export class AutoSQLStreamHandle {
             const config = this.db.getConfig();
 
             if (!this.stagingCreated) {
-                // Union of the first chunk's rows, not just chunk[0] — a key first appearing later
-                // in the chunk would otherwise silently drop (A18).
+                // Every row, not just chunk[0]: a key first appearing later would silently drop (A18).
                 const cols = new Set<string>();
                 for (const row of chunk) for (const k of Object.keys(row)) cols.add(k);
-                // Reserved, or the injected column collides and the CREATE fails unhelpfully.
+                // A caller column with the reserved prefix would collide with ours and fail the CREATE unhelpfully.
                 const reserved = [...cols].filter(isStagingMetaColumn);
                 if (reserved.length > 0) {
                     throw new Error(`autoSQLStream: column(s) ${reserved.join(', ')} use the reserved '${STAGING_COLUMN_PREFIX}' prefix, which autosql uses for its own staging columns. Rename them.`);
@@ -160,8 +140,7 @@ export class AutoSQLStreamHandle {
                 this.stagingCreated = true;
             }
 
-            // A key first appearing in a LATER row/chunk has no column to land in, and dropping it
-            // silently is data loss (A18).
+            // A key with no column to land in would be lost silently (A18).
             const unknown: string[] = [];
             for (const row of chunk) {
                 for (const k of Object.keys(row)) {
@@ -169,11 +148,7 @@ export class AutoSQLStreamHandle {
                 }
             }
             if (unknown.length > 0) {
-                // Widen rather than refuse (consistent with autosql elsewhere); refusing would
-                // strand a resume mid-load. safeMode forbids DDL, so refusal is the only non-lossy
-                // option there. A keyless stream still throws — its columns came from its own
-                // first chunk moments earlier, so an unknown key there is caller inconsistency,
-                // not drift.
+                // Refusing would strand a resume mid-load. safeMode forbids DDL, so there only refusing avoids losing data.
                 if (this.resumable && !config.safeMode) {
                     const alterQ = buildAddStreamStagingColumnsQuery(this.stagingTable, unknown, config);
                     const alterResult = await this.db.runTransaction([alterQ]);
@@ -191,9 +166,7 @@ export class AutoSQLStreamHandle {
                 }
             }
 
-            // SQL Server caps a request at 2,100 bound parameters, so split the chunk into sub-batches of
-            // ≤ floor(2000 / colCount) rows (one request each). Other dialects send the whole chunk in one.
-            // A bound cursor is one more parameter per row, so it counts toward the cap.
+            // SQL Server caps a request at 2,100 bound parameters. A cursor adds one per row.
             const boundPerRow = this.requireColumns().length + (cursor !== undefined ? 1 : 0);
             const perStatement = config.sqlDialect === 'sqlserver'
                 ? Math.max(1, Math.floor(2000 / boundPerRow))
@@ -209,15 +182,7 @@ export class AutoSQLStreamHandle {
         });
     }
 
-    /**
-     * Merge all staged rows into the target (infer schema, apply DDL, bulk INSERT…SELECT with a
-     * per-row retry fallback), then drop staging.
-     *
-     * Never rejects — a failure resolves to `{success: false, error, errorCode}` instead (every
-     * failure path here is caught, same contract as {@link Database.runQuery}/`runTransaction`).
-     * Must still be awaited and its `.success` checked: it merges whatever write() staged, so an
-     * un-awaited or unchecked call can silently miss the result of a failed merge.
-     */
+    /** Never rejects: check `.success`, or a failed merge goes unnoticed. */
     async end(): Promise<QueryResult> {
       return this.db.runWithSchema(this.schema, async () => {
         const start = new Date();
@@ -225,7 +190,7 @@ export class AutoSQLStreamHandle {
         const config = this.db.getConfig();
         const insertType = config.insertType ?? 'UPDATE';
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
-        // QueryStats here cover the end() FLUSH (read+infer→DDL→merge), not the incremental write()s.
+        // Covers this flush only, not the earlier write() calls.
         const perf = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
         const phases: { prepare?: number; configure?: number; load?: number } = {};
         let promoted = false; // gates the drop in `finally`
@@ -240,29 +205,23 @@ export class AutoSQLStreamHandle {
             if (!selectResult.success || !selectResult.results) {
                 this.failWithCode(`autoSQLStream: failed to read staging data: ${selectResult.error ?? "unknown error"}`, selectResult.errorCode);
             }
-            // Dedup BEFORE inference, not just at merge: a resumed run's re-sent page makes a key
-            // appear twice in staging, and inference reading that infers a composite key instead
-            // of unique (e.g. `id` becomes `(id, name)`). Keep the last-staged row per key,
-            // matching merge's own dedup.
+            // Before inference, not just at merge: a re-sent page repeats keys, so `id` would infer as `(id, name)`.
             const rawRows: DataRow[] = this.resumable && this.primaryKey?.length
                 ? dedupByKeyKeepingLast(selectResult.results, this.primaryKey)
                 : selectResult.results;
-            // Strip after: `_autosql_*` describes the load, not the data.
+            // Only after the dedup, which orders by `_autosql_seq`.
             const stagingRows: DataRow[] = rawRows.map((r: DataRow) => {
                 const out: DataRow = {};
                 for (const k of Object.keys(r)) if (!isStagingMetaColumn(k)) out[k] = r[k] as unknown;
                 return out;
             });
             if (stagingRows.length === 0) {
-                // Empty table: nothing to lose dropping it, so don't leak it to the orphan sweeper.
+                // Nothing to lose, so drop it now rather than leave it to the orphan sweeper.
                 promoted = true;
                 return { start, end: new Date(), success: true, duration: 0, affectedRows: 0, table: this.table };
             }
 
-            // Overlay the resolved separators for inference AND the per-row fallback: the bulk
-            // merge casts via the DB, so a grouped value like "1,234" fails there and lands
-            // per-row, where sqlize normalizes it under these separators. numberFormat needs no
-            // overlay — already on this.config.
+            // The per-row fallback needs these too: the bulk merge casts in the DB, where "1,234" fails and lands per row.
             const separators = this.handler['resolveSeparatorConsensus'](stagingRows);
             const flushConfig = separators
                 ? { ...config, thousandsSeparator: separators.thousands, decimalSeparator: separators.decimal }
@@ -318,8 +277,7 @@ export class AutoSQLStreamHandle {
             let affectedRows = mergeResult.affectedRows ?? 0;
 
             if (!mergeResult.success) {
-                // Fallback: per-row retry w/ schema widening, under the resolved separators so
-                // sqlize (via getConfig()) normalizes to the detected format.
+                // The separators let sqlize normalise values that the DB cast rejected.
                 affectedRows = await this.db.runWithSeparators(separators, () =>
                     this._perRowMerge(stagingRows, updatedMetaData, insertType, maxRetries));
             }
@@ -349,13 +307,11 @@ export class AutoSQLStreamHandle {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            // rows/affected unknown here (the failure may precede the staging read) — record 0 with the error.
+            // The failure may precede the staging read, so the row count is unknown.
             await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
             return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode };
         } finally {
-            // A resumable stream keeps its table when rows didn't land — the failure may be
-            // transient, and dropping would discard rows accumulated over earlier runs, the exact
-            // loss this feature exists to prevent. A per-run table is useless after the call either way.
+            // The failure may be transient, and dropping would lose rows staged by earlier runs.
             const keepForResume = this.resumable && !promoted;
             if (this.stagingCreated && !keepForResume) {
                 const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
@@ -376,17 +332,13 @@ export class AutoSQLStreamHandle {
         insertType: 'UPDATE' | 'INSERT',
         maxRetries: number
     ): Promise<number> {
-        // Shared with the non-streaming direct-insert path — see AutoSQLHandler.perRowInsertWithRetry.
         const { inserted } = await this.handler.perRowInsertWithRetry(
             this.table, rows, metaData, insertType, maxRetries, this.primaryKey, 'autoSQLStream'
         );
         return inserted;
     }
 
-    /**
-     * What is currently staged, for a caller that lost its run. Reads the table, not this handle, so
-     * it is valid when another process staged the rows. See docs/streaming.md.
-     */
+    /** Reads the table, not this handle, so it includes rows another process staged. */
     async stagingState(): Promise<{
         stagedRows: number;
         cursors: string[];
@@ -424,11 +376,7 @@ export class AutoSQLStreamHandle {
         });
     }
 
-    /**
-     * Stop without promoting and without discarding, so a later run can adopt the staging table.
-     * Throws on a non-resumable stream — its table name is per-invocation, so suspending would
-     * leak an unreachable table; refusing loudly is better than that or silently dropping the rows.
-     */
+    /** Keeps staging for a later run. Rejects without a `sessionKey`: the per-run table would be unreachable. */
     suspend(): Promise<void> {
         if (!this.resumable) {
             return Promise.reject(new Error(
@@ -441,11 +389,7 @@ export class AutoSQLStreamHandle {
         return Promise.resolve();
     }
 
-    /**
-     * Discard the run: drop the staging table without merging. Safe to call even if {@link write}
-     * was never called — the correct way to bail out after a failed write(). On a resumable
-     * stream this discards work from earlier runs too; use {@link suspend} to keep it.
-     */
+    /** On a resumable stream this also discards rows from earlier runs; use {@link suspend} to keep them. */
     async abort(): Promise<void> {
         this.ended = true;
         return this.db.runWithSchema(this.schema, async () => {

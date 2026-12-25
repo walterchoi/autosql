@@ -1,11 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof that dataset-level number-format CONSENSUS flows end-to-end into stored data. The
-// resolved separators are overlaid on getConfig() via AsyncLocalStorage (same mechanism as the
-// per-operation schema override), so inference AND load-time sqlize — on the main thread and in
-// workers — see them. Key arbiter: a column that is ambiguous on its own ("1,234") is stored
-// correctly because a DECISIVE sibling column ("1,234,567") resolves the whole dataset.
+// "1,234" is ambiguous on its own, so it is only stored correctly if a decisive sibling column
+// sets the format for the whole dataset, both for inference and for loading.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")
@@ -38,7 +35,7 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     const r = await db.autoSQL(TABLE, [
-                        { id: 1, amt: "1,234", total: "1,234,567" }, // total is decisive US → dataset is US
+                        { id: 1, amt: "1,234", total: "1,234,567" }, // only `total` is decisive
                         { id: 2, amt: "5,678", total: "2,345,678" },
                     ]);
                     expect(r.success).toBe(true);
@@ -67,13 +64,7 @@ Object.values(DB_CONFIG)
             });
 
             test("consensus is unaffected by useWorkers:true (no regression with the flag on)", async () => {
-                // NOTE: this single-table load does NOT actually dispatch a worker — worker dispatch is
-                // gated on insertInput.length > 1 (multiple/nested tables). It asserts the flag causes no
-                // regression. Worker correctness is guaranteed BY CONSTRUCTION rather than exercised here:
-                // the resolved separators are overlaid on Database.getConfig() (the same AsyncLocalStorage
-                // mechanism as the per-operation schemaContext), and the worker dispatch calls getConfig()
-                // INSIDE the runWithSeparators scope, serializing the overlaid config into the worker's
-                // dbConfig — exactly how schema already reaches workers in production.
+                // A single-table load never dispatches a worker, so this only shows the flag does no harm.
                 const db = Database.create({ ...baseConfig, useWorkers: true });
                 await db.establishConnection();
                 try {
@@ -94,8 +85,8 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     const r = await db.autoSQL(TABLE, [
-                        { id: 1, a: "1,234,567" }, // decisive US
-                        { id: 2, b: "1.234.567" }, // decisive EU → contradiction
+                        { id: 1, a: "1,234,567" },
+                        { id: 2, b: "1.234.567" }, // decisive EU, which contradicts row 1
                     ]);
                     expect(r.success).toBe(true);
                     expect(warnings.some((w) => /conflicting number formats/i.test(w))).toBe(true);
@@ -109,7 +100,7 @@ Object.values(DB_CONFIG)
                 const db = Database.create({ ...baseConfig, useWorkers: true, logger: { warn: (m: string) => warnings.push(m) } });
                 await db.establishConnection();
                 try {
-                    // Only ambiguous values → no consensus → default + A24c per-column warning.
+                    // Only ambiguous values means no consensus, so it falls back to the default and warns per column (A24c).
                     const r = await db.autoSQL(TABLE, [{ id: 1, amt: "1,234" }, { id: 2, amt: "5,678" }]);
                     expect(r.success).toBe(true);
                     expect(warnings.some((w) => w.includes('"amt"'))).toBe(true);
@@ -123,7 +114,7 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     async function* chunks() {
-                        yield [{ id: 1, amt: "1,234", total: "1,234,567" }]; // first chunk decides US
+                        yield [{ id: 1, amt: "1,234", total: "1,234,567" }];
                         yield [{ id: 2, amt: "5,678", total: "2,345,678" }];
                     }
                     const r = await db.autoSQLChunked(TABLE, chunks());
@@ -135,8 +126,5 @@ Object.values(DB_CONFIG)
                 }
             });
 
-            // NOTE: no streaming test here — the stream path stores values via DB CAST / raw parameter
-            // binding (never sqlize/normalizeNumber), so separators (consensus OR numberFormat) don't
-            // apply to streams. That's a pre-existing limitation tracked as a roadmap follow-up.
         });
     });

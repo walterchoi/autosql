@@ -3,9 +3,7 @@ import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
 
-// Cursor + dedup on SQL Server. The riskiest dialect for this: the dedup wraps the staging table in
-// a derived table that then feeds MERGE's USING clause, and T-SQL is the one dialect that rejects
-// duplicate source keys outright rather than tolerating them.
+// T-SQL MERGE rejects duplicate source keys outright, so a dedup failure is fatal here.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -44,7 +42,7 @@ describe("SQL Server stream cursor (live)", () => {
         expect(state.lastCursor).toBe("page-2");
         expect(state.stagedRows).toBe(2);
 
-        await second.write([{ id: 2, name: "b" }], { cursor: "page-2" }); // the re-run
+        await second.write([{ id: 2, name: "b" }], { cursor: "page-2" });
         expect((await second.end()).success).toBe(true);
 
         const rows = await db.runQuery({ query: `SELECT id, name FROM ${ref(TABLE)} ORDER BY id`, params: [] });
@@ -68,7 +66,7 @@ describe("SQL Server stream cursor (live)", () => {
 
     test("staged_at is set from the database clock, and seq orders within one second", async () => {
         const h: any = await db.openStream(TABLE, undefined, ["id"], { sessionKey: SESSION });
-        // Three pages inside the same second: only _autosql_seq can order them.
+        // These pages can share the same second, so only _autosql_seq can order them.
         await h.write([{ id: 1, name: "a" }], { cursor: "p1" });
         await h.write([{ id: 2, name: "b" }], { cursor: "p2" });
         await h.write([{ id: 3, name: "c" }], { cursor: "p3" });

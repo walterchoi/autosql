@@ -1,10 +1,8 @@
 import { Database } from "../src/db/database";
 import type { AlterTableChanges, DatabaseConfig } from "../src/config/types";
 
-// R9: deleteColumns / updatePrimaryKey default to false (the safe default), so compareMetaData can
-// compute a column drop or PK change that is then not executed. That silent no-op must be observable:
-// a warning naming the columns and the flag to flip, fired once on the real table only, and never on
-// a steady-state re-ingest (no computed change).
+// deleteColumns and updatePrimaryKey default to false, so a computed drop or PK change is skipped.
+// The warning is the only sign of that, and it must not fire on a steady-state re-ingest (R9).
 
 const changesWith = (over: Partial<AlterTableChanges>): AlterTableChanges => ({
     addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],

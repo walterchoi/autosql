@@ -1,11 +1,5 @@
-/**
- * Serialization for the bulk-load path (Postgres `COPY` / MySQL `LOAD DATA LOCAL INFILE`).
- *
- * Both dialects consume the same tab-delimited text format, and values arrive already
- * dialect-sqlized, so this layer only handles the text framing.
- */
+/** COPY and LOAD DATA share one tab-delimited format; values arrive already sqlized, so only framing happens here. */
 
-/** Escape one already-sqlized value for the COPY / LOAD DATA text format. */
 export function escapeCopyValue(value: unknown): string {
     if (value === null || value === undefined) return "\\N";
     let s: string;
@@ -20,7 +14,6 @@ export function escapeCopyValue(value: unknown): string {
         .replace(/\r/g, "\\r");
 }
 
-/** Serialize rows (arrays of sqlized values, aligned to the column list) into the load body. */
 export function serializeRowsToCopyText(rows: unknown[][]): string {
     let out = "";
     for (const row of rows) {

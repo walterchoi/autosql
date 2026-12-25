@@ -3,9 +3,6 @@ import { buildStreamStagingTableName, isAutosqlStreamTable, buildMergeFromStream
 import type { MetadataHeader, DatabaseConfig, QueryWithParams } from "../src/config/types";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 
-// ---------------------------------------------------------------------------
-// Stream staging table naming
-// ---------------------------------------------------------------------------
 describe("stream staging table naming", () => {
     test("buildStreamStagingTableName includes prefix, table, and runId", () => {
         expect(buildStreamStagingTableName("users", "autosql_stream__", "a1b2c3d4"))
@@ -31,9 +28,6 @@ describe("stream staging table naming", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// Merge query builder
-// ---------------------------------------------------------------------------
 const META: MetadataHeader = {
     id:   { type: "int",     primary: true,  allowNull: false },
     name: { type: "varchar", allowNull: false, length: 100 },
@@ -102,9 +96,6 @@ describe("buildMergeFromStreamQuery — PostgreSQL", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// AutoSQLStreamHandle flow (mocked db)
-// ---------------------------------------------------------------------------
 const OK_RESULT = { start: new Date(), end: new Date(), duration: 0, success: true, affectedRows: 1, results: [] };
 
 function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
@@ -154,7 +145,6 @@ describe("AutoSQLStreamHandle", () => {
     test("write() after end() throws", async () => {
         const db = makeDb();
         const handle = new AutoSQLStreamHandle(makeHandler(db) as any, db as any, "users", "autosql_stream__users__abc12345", undefined, undefined);
-        // Mark as ended by calling abort
         await handle.abort();
         await expect(handle.write([{ id: 1 }])).rejects.toThrow("write() called after end()/abort()");
     });
@@ -162,7 +152,6 @@ describe("AutoSQLStreamHandle", () => {
     test("abort() drops staging table if created", async () => {
         const db = makeDb();
         const handle = new AutoSQLStreamHandle(makeHandler(db) as any, db as any, "users", "autosql_stream__users__abc12345", undefined, undefined);
-        // Simulate staging created
         (handle as any).stagingCreated = true;
         await handle.abort();
         expect(db.runTransaction).toHaveBeenCalledWith(
@@ -177,11 +166,7 @@ describe("AutoSQLStreamHandle", () => {
         expect(db.runTransaction).not.toHaveBeenCalled();
     });
 
-    // A filed residual (cross-session design discussion, 2026-11-01): abort()'s own DROP can fail
-    // silently — autosql never rejects, it only .catch()es and logs — so a reopen-after-mismatch
-    // could re-adopt the very table abort() meant to discard. Pin the documented contract: abort()
-    // still resolves, logs via db.error, and still releases the active-set slot even when the drop
-    // itself fails.
+    // A failed DROP is only logged, so reopening could adopt the table that abort() meant to discard.
     test("abort() still resolves, logs, and releases the slot when the DROP itself fails", async () => {
         const db = makeDb();
         db.runTransaction = jest.fn().mockRejectedValue(new Error("permission denied"));
@@ -189,7 +174,7 @@ describe("AutoSQLStreamHandle", () => {
         const handle = new AutoSQLStreamHandle(handler as any, db as any, "users", "autosql_stream__users__abc12345", undefined, undefined);
         (handle as any).stagingCreated = true;
 
-        await expect(handle.abort()).resolves.toBeUndefined(); // never rejects
+        await expect(handle.abort()).resolves.toBeUndefined();
 
         expect(db.error).toHaveBeenCalledWith(expect.stringContaining("failed to drop staging table during abort"));
         expect(handler.releaseStreamStaging).toHaveBeenCalledWith("autosql_stream__users__abc12345");

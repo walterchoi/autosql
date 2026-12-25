@@ -1,10 +1,7 @@
-/**
- * The part of the `mssql` driver autosql uses. The package ships no types, and it is an optional peer
- * dependency, so this describes the shapes locally instead of depending on a separate types package.
- * Kept to what both supported majors (11 and 12) provide.
- */
+/** `mssql` ships no types and is an optional peer, so the parts used are declared here.
+ * Kept to what both supported majors (11 and 12) provide. */
 
-/** A SQL type token (`sql.Int`) or the result of a parameterised one (`sql.NVarChar(50)`). Only ever passed back. */
+/** `sql.Int`, or the result of a parameterised type such as `sql.NVarChar(50)`. */
 export type MssqlType = object;
 
 export interface MssqlResult {

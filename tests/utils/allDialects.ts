@@ -1,7 +1,7 @@
 import type { DatabaseConfig } from "../../src/config/types";
 import { DB_CONFIG } from "./testConfig";
 
-/** mysql + pgsql from the shared test config, plus the SQL Server container the sqlserver-*-live tests use. */
+/** Same container that the sqlserver-*-live tests use; it is not part of the shared DB_CONFIG. */
 export const SQLSERVER_TEST_CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
     database: "master", schema: "test_schema", port: 1433,

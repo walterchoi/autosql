@@ -12,15 +12,14 @@ const q = (name: string) => escapeIdentifier(name, "sqlserver");
 
 const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
-    // T-SQL has no IS DISTINCT FROM — expand the NULL-safe difference test explicitly.
+    // Expanded by hand because older SQL Server versions have no IS DISTINCT FROM.
     colDiff: (a, b) => `((${a} <> ${b}) OR (${a} IS NULL AND ${b} IS NOT NULL) OR (${a} IS NOT NULL AND ${b} IS NULL))`,
     now: "CURRENT_TIMESTAMP",
-    // buildHistoryQuery passes a 1-based param index; mssql binds @p0-based, so shift by one (spec-4 §3.8).
+    // buildHistoryQuery counts from 1 but parameters start at @p0 (spec-4 §3.8).
     placeholder: (n) => `@p${n - 1}`,
 };
 
-// MERGE tail shared by direct and staging upserts. WITH (HOLDLOCK) serialises match+insert so two
-// concurrent upserts of the same key can't both hit WHEN NOT MATCHED and double-insert (A11).
+// HOLDLOCK stops two concurrent upserts of one key both hitting WHEN NOT MATCHED and double-inserting (A11).
 function buildMerge(target: string, sourceClause: string, columns: string[], header: MetadataHeader, primaryKeys: string[]): string {
     const updateCols = updatableColumns(columns, header, primaryKeys);
     const onMatch = primaryKeys.map(pk => `target.${q(pk)} = source.${q(pk)}`).join(" AND ");
@@ -28,18 +27,18 @@ function buildMerge(target: string, sourceClause: string, columns: string[], hea
     if (updateCols.length > 0) {
         query += `WHEN MATCHED THEN UPDATE SET ${updateCols.map(col => `target.${q(col)} = source.${q(col)}`).join(", ")} `;
     }
-    // WHEN MATCHED omitted with no updatable columns = DO NOTHING equivalent.
+    // With no updatable columns, leaving out WHEN MATCHED skips the duplicate, like DO NOTHING.
     query += `WHEN NOT MATCHED THEN INSERT (${columns.map(col => q(col)).join(", ")}) VALUES (${columns.map(col => `source.${q(col)}`).join(", ")});`;
     return query;
 }
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const SqlServerInsertQueryBuilder = {
     getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT"): QueryInput {
         const schemaPrefix = databaseConfig?.schema ? `${q(databaseConfig.schema)}.` : "";
         const { table, rows, header, insertType } = resolveStatementInput(tableOrInput, data, metaData, databaseConfig, inputInsertType);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- isInput only checks "table" in v; a malformed InsertInput-shaped object without data still reaches here with rows undefined.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a malformed InsertInput can lack data
         if (!rows || rows.length === 0) throw new Error(`No data provided for insert into table "${table}"`);
 
         const columns = insertColumns(header, databaseConfig);
@@ -53,9 +52,8 @@ export const SqlServerInsertQueryBuilder = {
         }).join(", ");
 
         const primaryKeys = primaryKeysOf(header);
-        // A surrogate/DB-generated PK isn't in insertColumns, so it can't be a merge key — both
-        // sides would generate it, making target.pk=source.pk a self-match. Merge only on PKs
-        // actually written; none left → plain append (surrogate is unique per insert, spec-4 §3.7).
+        // A DB-generated PK isn't in the insert columns, so merging on it would compare the column with itself.
+        // With no written PK left, append instead (spec-4 §3.7).
         const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
         if (insertType !== "UPDATE" || mergeKeys.length === 0) {
             return { query: `INSERT INTO ${target} (${quotedCols}) VALUES ${valueTuples};`, params };
@@ -75,13 +73,11 @@ export const SqlServerInsertQueryBuilder = {
         const target = `${schemaPrefix}${q(table)}`;
         const source = `${schemaPrefix}${q(tempTable)}`;
         const primaryKeys = primaryKeysOf(header);
-        // Same reasoning as getInsertStatementQuery — here the staging clone also regenerates
-        // IDENTITY values for a surrogate PK, so merging on it would self-match either way.
+        // The staging clone regenerates IDENTITY values too, so a surrogate PK can't be a merge key here either.
         const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
 
         if (pkFilter) {
-            // Scope the MERGE to one primary key via a filtered source subquery (spec-4 §3.8), so
-            // this PK's before-image + merge run in one transaction.
+            // Scoped to one primary key so its before-image and merge can share a transaction (spec-4 §3.8).
             const params: unknown[] = [];
             const where = primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${q(pk)} = @p${params.length - 1}`; }).join(" AND ");
             const scoped = `USING (SELECT ${selectCols} FROM ${source} WHERE ${where}) AS source (${escapedCols})`;

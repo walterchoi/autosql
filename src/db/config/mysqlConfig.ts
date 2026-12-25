@@ -30,9 +30,8 @@ export const MYSQL_CONFIG: DialectConfig = {
     "FALSE": "0"
   },
   sqlize: [
-    // NOTE: no quote/backslash literal-escaping rules here. `sqlize` output is only ever
-    // parameter-bound (getInsertValues) or compared in memory (metadata sampling); escaping
-    // it would double-escape values that the driver then binds (storing O''Brien for O'Brien).
+    // No quote or backslash escaping here: `sqlize` output is parameter-bound or compared in memory,
+    // so escaping would store O''Brien for O'Brien.
     { regex: "^true$", replace: "1", type: ["boolean", "tinyint"] },
     { regex: "^false$", replace: "0", type: ["boolean", "tinyint"] },
     { regex: "T", replace: " ", type: ["date", "datetime", "datetimetz"] },
@@ -40,5 +39,5 @@ export const MYSQL_CONFIG: DialectConfig = {
     { regex: "Z$", replace: "", type: ["date", "datetime", "datetimetz"] }
   ],
   maxIndexCount: 64,
-  maxDecimalScale: 30 // MySQL DECIMAL: max scale 30 (max precision 65)
+  maxDecimalScale: 30 // MySQL's own maximum
 };

@@ -46,8 +46,8 @@ describe("forceStringColumns", () => {
 
     test("forced column length tracks max string length", async () => {
         const data = [
-            { phone: "4155550100" },    // 10 chars
-            { phone: "14155550100" },   // 11 chars
+            { phone: "4155550100" },
+            { phone: "14155550100" },
         ];
         const result = await getDataHeaders(data, { ...BASE_CONFIG, forceStringColumns: ["phone"] });
         expect(result.phone.length).toBe(11);
@@ -84,16 +84,10 @@ describe("forceStringColumns", () => {
 });
 
 describe("varchar→text promotion after remainingData", () => {
-    // Use sampling so that sampleData sees only short values (→ varchar)
-    // while remainingData sees a long value that should trigger promotion.
     test("column promoted to text when long value appears only in remainingData", async () => {
-        const longRow = { note: "x".repeat(2000) }; // 2000 > maxVarcharLength default (1024)
+        const longRow = { note: "x".repeat(2000) };
 
-        // With sampling, shuffle places the long row in remainingData most of the time.
-        // Use a deterministic setup: first 10 rows are sample (samplingMinimum=10, sampling=0.9 of 11 ≈ 10)
-        // and the long row ends up in remainingData.
-        // To guarantee it: build data so the sample definitely won't include the long row.
-        // We use sampling=0.5 with samplingMinimum=5 on 12 rows, giving sampleSize=6.
+        // The sample is shuffled, so the long row can land in the sample or the remainder. Both must end as text.
         const shortRows12 = Array.from({ length: 11 }, (_, i) => ({ note: `s${i}` }));
         const data12 = [...shortRows12, longRow];
 
@@ -104,7 +98,6 @@ describe("varchar→text promotion after remainingData", () => {
             maxVarcharLength: 1024,
         });
 
-        // Whether the long row landed in sample or remainder, the final type must be text
         expect(["text", "mediumtext", "longtext"]).toContain(result.note.type);
     });
 

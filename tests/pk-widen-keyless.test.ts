@@ -1,12 +1,7 @@
 import { Database } from "../src/db/database";
 import type { AlterTableChanges, DatabaseConfig, MetadataHeader, QueryInput } from "../src/config/types";
 
-// A table that never had a primary key at all (a keyless object whose spec is later corrected to
-// declare one — the actual shape of a `updatePrimaryKey: true` first-correction) must not have its
-// PK *dropped* before being added: MySQL's bare `DROP PRIMARY KEY` errors outright when the table has
-// no key to drop (Postgres' `DROP CONSTRAINT IF EXISTS` and SQL Server's dynamic lookup already
-// tolerate this; MySQL did not). `primaryKeyExistedBefore: false` must suppress the DROP on every
-// dialect, while still emitting the ADD.
+// MySQL's bare `DROP PRIMARY KEY` errors on a table that never had a key; Postgres and SQL Server tolerate it.
 
 const changesWith = (over: Partial<AlterTableChanges>): AlterTableChanges => ({
     addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
@@ -76,8 +71,7 @@ describe.each(["mysql", "pgsql", "sqlserver"] as const)("Widening a keyless tabl
         await applied.getAlterTableQuery("orders", oldHeaders, newHeaders);
         expect(applied.getConfig().metaData?.orders?.tenant_id.primary).toBe(true);
 
-        // Off by default: the ALTER is blocked, so the live table still has the old key — the cache
-        // must keep matching what's actually on the table, not what was merely computed.
+        // The ALTER is blocked, so the cache must keep matching the key that is really on the table.
         const blocked = makeDb(dialect, false);
         await blocked.getAlterTableQuery("orders", oldHeaders, newHeaders);
         expect(blocked.getConfig().metaData?.orders?.tenant_id.primary).toBeFalsy();

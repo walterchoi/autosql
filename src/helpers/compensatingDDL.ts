@@ -2,15 +2,7 @@ import type { AlterTableChanges, MetadataHeader, QueryInput } from '../config/ty
 import type { DialectConfig } from '../config/types';
 import { escapeIdentifier, assertSafeTypeToken, assertSafeLength } from '../db/utils/escape';
 
-/**
- * Builds best-effort compensating DDL to reverse a failed ALTER TABLE.
- *
- * Postgres DDL is transactional, so `runTransaction` already rolled back and no compensating queries
- * are emitted; warnings still go out for irreversible changes like dropped columns.
- *
- * MySQL's single ALTER is atomic, so a failure leaves the schema unchanged. Compensating queries are
- * emitted anyway as a safety net, with `IF EXISTS` / `IF NOT EXISTS` making them no-ops.
- */
+/** Safety net for a failed MySQL ALTER; Postgres DDL is transactional, so it only gets the warnings. */
 export function buildCompensatingDDL(
     table: string,
     changes: AlterTableChanges,
@@ -20,7 +12,6 @@ export function buildCompensatingDDL(
 ): { queries: QueryInput[]; warnings: string[] } {
     const warnings: string[] = [];
 
-    // Dropped columns can never be recovered regardless of dialect
     if (changes.dropColumns.length > 0) {
         warnings.push(
             `DDL rollback (${table}): cannot recover dropped column(s) ` +
@@ -28,7 +19,7 @@ export function buildCompensatingDDL(
         );
     }
 
-    // Nullable changes are not compensated — nulls may already have been written
+    // Not compensated: nulls may already have been written.
     if (changes.nullableColumns.length > 0) {
         warnings.push(
             `DDL rollback (${table}): NOT NULL constraints on ` +
@@ -36,20 +27,17 @@ export function buildCompensatingDDL(
         );
     }
 
-    // Postgres: transactional DDL already rolled everything back; compensating queries would be
-    // redundant and could error (e.g. ALTER COLUMN TYPE when the column is already the old type).
+    // Postgres already rolled back; reversing again could error, e.g. ALTER COLUMN TYPE to the type it already has.
     if (dialectConfig.dialect === 'pgsql') {
         return { queries: [], warnings };
     }
 
-    // MySQL: best-effort safety net. Column names come from arbitrary caller JSON keys, so every
-    // identifier is quote-escaped and every type/length validated — same as the main builders.
+    // Column names are arbitrary caller JSON keys, so escape every identifier and validate every type and length.
     const queries: QueryInput[] = [];
     const qi = (name: string) => escapeIdentifier(name, 'mysql');
     const schemaPrefix = schema ? `${qi(schema)}.` : '';
     const tbl = `${schemaPrefix}${qi(table)}`;
 
-    // Build a validated `type[(len[,dec])]` fragment (rejects unsafe type tokens/lengths).
     const buildTypeDef = (colType: string, length?: number, decimal?: number): string => {
         assertSafeTypeToken(colType);
         let typeDef = colType;
@@ -61,10 +49,10 @@ export function buildCompensatingDDL(
         return typeDef;
     };
 
-    // 1. Reverse renames (newName → oldName) before other operations
+    // Reverse renames before the other steps.
     for (const { oldName, newName } of changes.renameColumns) {
         const col = updatedMetaData[newName] ?? updatedMetaData[oldName];
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- newName/oldName come from changes.renameColumns, not updatedMetaData's own keys; neither is guaranteed present (noUncheckedIndexedAccess isn't set).
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- neither name is guaranteed to be in updatedMetaData.
         if (!col?.type) continue;
         let colType = col.type.toLowerCase();
         if (dialectConfig.translate.localToServer[colType]) {
@@ -78,7 +66,6 @@ export function buildCompensatingDDL(
         });
     }
 
-    // 2. Restore modified columns to their previous type
     for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
         const prevType = column.previousType;
         if (!prevType || prevType === column.type) continue;
@@ -95,7 +82,7 @@ export function buildCompensatingDDL(
         });
     }
 
-    // 3. Drop any newly added columns (IF EXISTS → no-op if the ALTER never applied them)
+    // IF EXISTS: the failed ALTER may never have added them.
     const addedCols = Object.keys(changes.addColumns);
     if (addedCols.length > 0) {
         const dropClauses = addedCols

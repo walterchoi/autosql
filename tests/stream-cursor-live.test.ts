@@ -2,9 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
 
-// Cursor support on a resumable stream: the resume point lives IN the staging table, so it shares
-// one lifetime with the rows it describes. The discriminating case is re-staging a page (which a
-// resumed run does deliberately, for safety) and still merging each row exactly once.
+// The resume point lives in the staging table so it cannot outlast the rows it describes.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect !== "sqlserver")
@@ -32,14 +30,13 @@ Object.values(DB_CONFIG)
             afterAll(async () => { await db.closeConnection(); });
 
             test("re-staging the page a run died on merges each row exactly once", async () => {
-                // Run 1 lands pages 1 and 2, then dies part way through page 3.
                 const first: any = await db.openStream(TABLE, undefined, ["id"], { sessionKey: SESSION });
                 await first.write([{ id: 1, name: "a" }], { cursor: "page-1" });
                 await first.write([{ id: 2, name: "b" }], { cursor: "page-2" });
                 await first.write([{ id: 3, name: "c-partial" }], { cursor: "page-3" });
                 await first.suspend();
 
-                // Run 2 reads the resume point off the staging table and re-sends page 3 wholesale.
+                // A resumed run re-sends the whole page to be safe.
                 const second: any = await db.openStream(TABLE, undefined, ["id"], { sessionKey: SESSION });
                 expect(second.adopted).toBe(true);
                 const state = await second.stagingState();
@@ -47,11 +44,11 @@ Object.values(DB_CONFIG)
                 expect(state.lastCursor).toBe("page-3");
                 expect(state.stagedRows).toBe(3);
 
-                await second.write([{ id: 3, name: "c" }], { cursor: "page-3" }); // the re-run
+                await second.write([{ id: 3, name: "c" }], { cursor: "page-3" });
                 await second.write([{ id: 4, name: "d" }], { cursor: "page-4" });
                 expect((await second.end()).success).toBe(true);
 
-                // Four rows, not five: the duplicated id 3 collapsed, and the RE-RUN won.
+                // Four rows, not five: id 3 was staged twice and the later copy wins.
                 const rows = await db.runQuery({ query: `SELECT id, name FROM ${ref} ORDER BY id`, params: [] });
                 expect(rows.results!.map((r: any) => Number(cell(r, "id")))).toEqual([1, 2, 3, 4]);
                 expect(String(cell(rows.results![2], "name"))).toBe("c");

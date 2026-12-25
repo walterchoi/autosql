@@ -1,10 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Live proof that separators reach the STREAMING path — now that the per-row fallback sqlizes.
-// A stream stores via the DB CAST bulk merge (which rejects a grouped "1,234"/"1.234") and then
-// degrades to the per-row fallback, which now normalizes the value. Covers numberFormat, dataset
-// consensus, AND the drift-sensitive transforms (decimal half-up rounding, datetime) through per-row.
+// The bulk merge's CAST rejects grouped numbers such as "1,234", so these rows only land through the per-row fallback.
 
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")
@@ -45,26 +42,26 @@ Object.values(DB_CONFIG)
                 try {
                     const handle = await db.openStream(TABLE, "test_schema", ["id"]);
                     await handle.write([
-                        { id: 1, amt: "1.234", price: "1.234,567", dt: "2024-01-15 12:00:00" }, // EU: 1234 / 1234.567 / dt
+                        { id: 1, amt: "1.234", price: "1.234,567", dt: "2024-01-15 12:00:00" }, // EU format: 1234 and 1234.567
                         { id: 2, amt: "5.678", price: "2.500,5", dt: "2024-06-30 23:59:59" },
                     ]);
                     const r = await handle.end();
                     expect(r.success).toBe(true);
-                    expect(Number(await read("amt", 1))).toBe(1234);           // grouped integer
-                    expect(Number(await read("price", 1))).toBeCloseTo(1234.57, 2); // EU decimal, half-up to cap 2
-                    expect(await dtText(1)).toBe("2024-01-15 12:00:00");       // datetime normalized, wall-clock preserved
+                    expect(Number(await read("amt", 1))).toBe(1234);
+                    expect(Number(await read("price", 1))).toBeCloseTo(1234.57, 2); // rounded half-up at scale 2
+                    expect(await dtText(1)).toBe("2024-01-15 12:00:00");
                 } finally {
                     await db.closeConnection();
                 }
             });
 
             test("consensus — a decisive sibling resolves an ambiguous stream value ('1,234' -> 1234)", async () => {
-                const db = Database.create(baseConfig); // no numberFormat — consensus infers from the staged rows
+                const db = Database.create(baseConfig); // no numberFormat, so it is inferred from the staged rows
                 await db.establishConnection();
                 try {
                     const handle = await db.openStream(TABLE, "test_schema", ["id"]);
                     await handle.write([
-                        { id: 1, amt: "1,234", total: "1,234,567" }, // total is decisive US
+                        { id: 1, amt: "1,234", total: "1,234,567" }, // only `total` is unambiguously US format
                         { id: 2, amt: "5,678", total: "2,345,678" },
                     ]);
                     const r = await handle.end();

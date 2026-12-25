@@ -1,17 +1,16 @@
 import crypto from "crypto";
 import { sshHostKeyFingerprint, fingerprintMatches } from "../src/helpers/ssh";
 
-// A7: the SSH tunnel now verifies the bastion's host key against a pinned fingerprint (ssh2 does NO
-// verification by default → MITM-able). Test the verifier as a pure function; no live handshake needed.
+// ssh2 does no host key verification by default, which allows a man-in-the-middle (A7).
 describe("SSH host-key fingerprint verification (A7)", () => {
     const key = Buffer.from("a-fake-host-key-blob-for-testing");
-    // Independent OpenSSH-format reference: SHA256 of the key blob, base64, padding stripped.
+    // Computed independently, in OpenSSH format with the base64 padding stripped.
     const ref = "SHA256:" + crypto.createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
 
     test("produces the OpenSSH SHA256:base64 form (not hex, no padding)", () => {
         const fp = sshHostKeyFingerprint(key);
         expect(fp).toBe(ref);
-        expect(fp).toMatch(/^SHA256:[A-Za-z0-9+/]+$/); // base64 charset, no '=' padding, not hex
+        expect(fp).toMatch(/^SHA256:[A-Za-z0-9+/]+$/);
     });
 
     test("matches the correct fingerprint (tolerating the SHA256: prefix and padding)", () => {
@@ -33,7 +32,7 @@ describe("SSH host-key fingerprint verification (A7)", () => {
     test("refuses a case-flipped digest (base64 is case-sensitive)", () => {
         const [prefix, digest] = ref.split(":");
         const flipped = `${prefix}:${[...digest].map(ch => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase())).join("")}`;
-        expect(flipped).not.toBe(ref); // only a meaningful negative test if the flip actually changed it
+        expect(flipped).not.toBe(ref); // the negative check means nothing if the flip changed nothing
         expect(fingerprintMatches(key, flipped)).toBe(false);
     });
 });

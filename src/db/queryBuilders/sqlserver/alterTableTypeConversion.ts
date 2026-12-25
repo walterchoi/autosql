@@ -3,9 +3,7 @@ import { escapeIdentifier, assertSafeTypeToken } from "../../utils/escape";
 
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
 
-// SQL Server has no USING clause on ALTER COLUMN; return a bare T-SQL CAST/CASE expression the
-// caller splices into a two-step convert or computed SELECT. Mirrors Postgres's getUsingClause,
-// in T-SQL: `bit` 1/0 for booleans, `CAST(... AS <type>)` not `::`.
+// SQL Server's ALTER COLUMN has no USING clause, so this returns a bare CAST/CASE expression.
 export function getUsingExpression(columnName: string, oldType: string, newType: string): string {
     if (oldType === newType) return q(columnName);
     assertSafeTypeToken(newType);
@@ -22,7 +20,7 @@ export function getUsingExpression(columnName: string, oldType: string, newType:
         return `CASE WHEN ${q(columnName)} IS NULL THEN NULL WHEN ${q(columnName)} = 1 THEN 'true' ELSE 'false' END`;
     }
 
-    // SQL Server has no boolean literal, so a boolean result is always `bit` 1/0.
+    // SQL Server has no boolean literal, so the result is `bit` 1/0.
     if (isText(oldType) && isBoolean(newType)) {
         return `CASE
                     WHEN ${q(columnName)} IS NULL THEN NULL
@@ -44,7 +42,7 @@ export function getUsingExpression(columnName: string, oldType: string, newType:
         return `CAST(NULLIF(${q(columnName)}, '') AS DECIMAL)`;
     }
 
-    // SQL Server has no native JSON type, so JSON stores as NVARCHAR(MAX) either direction.
+    // SQL Server has no native JSON type; JSON is stored as NVARCHAR(MAX).
     if (oldType === "json" && isText(newType)) {
         return `CAST(${q(columnName)} AS NVARCHAR(MAX))`;
     }

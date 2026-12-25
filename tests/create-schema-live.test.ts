@@ -1,9 +1,7 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 
-// createSchema must report a refused CREATE. runQuery returns success:false on a SQL error instead of
-// throwing, and createSchema used to ignore it and return success, so a login without create rights
-// "created" the schema and the load then failed with a misleading "schema does not exist" (found live
-// on Postgres 16, 2026-10-03). Now it throws with the driver code on error.code.
+// runQuery returns success:false instead of throwing, so an unchecked CREATE would report success
+// and the load would later fail with a misleading "schema does not exist".
 
 const RESTRICTED_USER = "autosql_nocreate";
 const RESTRICTED_PASSWORD = "NoCreate_pw1";
@@ -31,11 +29,11 @@ Object.values(DB_CONFIG)
                 if (isMySQL) {
                     await run(`DROP USER IF EXISTS '${RESTRICTED_USER}'@'%'`);
                     await run(`CREATE USER '${RESTRICTED_USER}'@'%' IDENTIFIED BY '${RESTRICTED_PASSWORD}'`);
-                    // Enough to connect with test_schema as the default database, nothing more.
+                    // Just enough to connect with test_schema as the default database.
                     await run(`GRANT SELECT ON test_schema.* TO '${RESTRICTED_USER}'@'%'`);
                 } else {
                     await run(`DROP ROLE IF EXISTS ${RESTRICTED_USER}`);
-                    // A plain login role has no CREATE ON DATABASE (not granted to PUBLIC by default).
+                    // A plain login role has no CREATE ON DATABASE, since PUBLIC isn't granted it by default.
                     await run(`CREATE ROLE ${RESTRICTED_USER} LOGIN PASSWORD '${RESTRICTED_PASSWORD}'`);
                 }
                 await run(`DROP SCHEMA IF EXISTS ${NEW_SCHEMA}`);

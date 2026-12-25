@@ -21,14 +21,14 @@ describe("estimateRowSize", () => {
     };
 
     const result = estimateRowSize(metadata, "mysql");
-    expect(result.rowSize).toBeLessThan(16 * 1024); // Should only count pointer size
+    expect(result.rowSize).toBeLessThan(16 * 1024); // text is stored off-row, so only its pointer counts
     expect(result.exceedsLimit).toBe(false);
   });
 
   it("detects when row size exceeds MySQL limit", () => {
     const metadata: MetadataHeader = {
       id: { type: "int", primary: true },
-      large_text: { type: "varchar", length: 16428 } // Too large for a single row
+      large_text: { type: "varchar", length: 16428 } // over the 16 KB limit even at 1 byte per character
     };
 
     const result = estimateRowSize(metadata, "mysql");

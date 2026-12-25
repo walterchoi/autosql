@@ -1,187 +1,147 @@
 export const MYSQL_PERMANENT_ERRORS = [
-  // Syntax errors
-  "ER_SYNTAX_ERROR", // Syntax error or access rule violation
+  "ER_SYNTAX_ERROR",
 
-  // Table or field issues
-  "ER_NO_SUCH_TABLE", // Table doesn't exist
-  "ER_BAD_FIELD_ERROR", // Unknown column
-  "ER_TOO_BIG_PRECISION", // Column precision was too big
-  "ER_TOO_MANY_KEYS", // Too many keys added to table
+  "ER_NO_SUCH_TABLE",
+  "ER_BAD_FIELD_ERROR",
+  "ER_TOO_BIG_PRECISION",
+  "ER_TOO_MANY_KEYS",
 
-  // Constraint violations
-  "ER_DUP_ENTRY", // Duplicate entry for key
-  "ER_ROW_IS_REFERENCED_2", // Cannot delete or update a parent row: a foreign key constraint fails
-  "ER_NO_REFERENCED_ROW_2", // Cannot add or update a child row: a foreign key constraint fails
+  "ER_DUP_ENTRY",
+  "ER_ROW_IS_REFERENCED_2",
+  "ER_NO_REFERENCED_ROW_2",
 
-  // Access and permission errors
-  "ER_DBACCESS_DENIED_ERROR", // Access denied for user to database
-  "ER_ACCESS_DENIED_ERROR", // Access denied for user
-  "ER_SPECIFIC_ACCESS_DENIED_ERROR", // Access denied; you need (at least one of) the specified privilege(s)
+  "ER_DBACCESS_DENIED_ERROR",
+  "ER_ACCESS_DENIED_ERROR",
+  "ER_SPECIFIC_ACCESS_DENIED_ERROR",
 
-  // Resource limits
-  "ER_OUT_OF_RESOURCES", // Out of resources
-  "ER_TOO_MANY_CONNECTIONS", // Too many connections
+  "ER_OUT_OF_RESOURCES",
+  "ER_TOO_MANY_CONNECTIONS",
 
-  // Data type issues
-  "ER_TRUNCATED_WRONG_VALUE_FOR_FIELD", // Incorrect value for column
-  "ER_DATA_TOO_LONG", // Data too long for column
-  "ER_DATA_OUT_OF_RANGE", // Out of range value for column
+  "ER_TRUNCATED_WRONG_VALUE_FOR_FIELD",
+  "ER_DATA_TOO_LONG",
+  "ER_DATA_OUT_OF_RANGE",
 
-  // Authentication errors
-  "ER_PASSWORD_NO_MATCH", // Password does not match
+  "ER_PASSWORD_NO_MATCH",
 
-  // View-related errors
-  "ER_VIEW_NO_EXPLAIN", // View's SELECT contains a subquery in the FROM clause
-  "ER_VIEW_WRONG_LIST", // View's SELECT and view's field list have different column counts
+  "ER_VIEW_NO_EXPLAIN",
+  "ER_VIEW_WRONG_LIST",
 
-  // Stored procedure and function errors
-  "ER_SP_DOES_NOT_EXIST", // Stored procedure does not exist
-  "ER_SP_LILABEL_MISMATCH", // Label mismatch in stored procedure
-  "ER_SP_LABEL_REDEFINE", // Duplicate label in stored procedure
+  "ER_SP_DOES_NOT_EXIST",
+  "ER_SP_LILABEL_MISMATCH",
+  "ER_SP_LABEL_REDEFINE",
 
-  // Trigger errors
-  "ER_TRG_DOES_NOT_EXIST", // Trigger does not exist
-  "ER_TRG_ALREADY_EXISTS", // Trigger already exists
+  "ER_TRG_DOES_NOT_EXIST",
+  "ER_TRG_ALREADY_EXISTS",
 
-  // Partitioning errors
-  "ER_PARTITION_NO_SUCH_PARTITION", // Unknown partition
-  "ER_PARTITION_FUNCTION_FAILURE", // Partition function not supported
+  "ER_PARTITION_NO_SUCH_PARTITION",
+  "ER_PARTITION_FUNCTION_FAILURE",
 
-  // Foreign key constraint errors
-  "ER_CANNOT_ADD_FOREIGN", // Cannot add foreign key constraint
-  "ER_CANNOT_DROP_FOREIGN", // Cannot drop foreign key constraint
+  "ER_CANNOT_ADD_FOREIGN",
+  "ER_CANNOT_DROP_FOREIGN",
 
-  // Index errors
-  "ER_DUP_KEYNAME", // Duplicate key name
-  "ER_TOO_MANY_KEYS", // Too many keys specified
-  "ER_TOO_MANY_KEY_PARTS", // Too many key parts specified
-  "ER_KEY_COLUMN_DOES_NOT_EXIST", // Key column doesn't exist in table
+  "ER_DUP_KEYNAME",
+  "ER_TOO_MANY_KEYS",
+  "ER_TOO_MANY_KEY_PARTS",
+  "ER_KEY_COLUMN_DOES_NOT_EXIST",
 
-  // Schema errors
-  "ER_BAD_DB_ERROR", // Unknown database
-  "ER_DB_DROP_EXISTS", // Can't drop database; database doesn't exist
-  "ER_DB_CREATE_EXISTS", // Can't create database; database exists
+  "ER_BAD_DB_ERROR",
+  "ER_DB_DROP_EXISTS",
+  "ER_DB_CREATE_EXISTS",
 
-  // Table errors
-  "ER_TABLE_EXISTS_ERROR", // Table already exists
-  "ER_BAD_TABLE_ERROR", // Unknown table
-  "ER_TABLEACCESS_DENIED_ERROR", // Access denied for user to table
+  "ER_TABLE_EXISTS_ERROR",
+  "ER_BAD_TABLE_ERROR",
+  "ER_TABLEACCESS_DENIED_ERROR",
 
-  // Column errors
-  "ER_FIELD_SPECIFIED_TWICE", // Column specified twice
-  "ER_NO_DEFAULT_FOR_FIELD", // Field doesn't have a default value
+  "ER_FIELD_SPECIFIED_TWICE",
+  "ER_NO_DEFAULT_FOR_FIELD",
 
-  // Function errors
-  "ER_NO_SUCH_FUNCTION", // Function does not exist
-  "ER_WRONG_PARAMCOUNT_TO_PROCEDURE", // Incorrect parameter count to procedure
-  "ER_WRONG_PARAMETERS_TO_PROCEDURE", // Incorrect parameters to procedure
+  "ER_NO_SUCH_FUNCTION",
+  "ER_WRONG_PARAMCOUNT_TO_PROCEDURE",
+  "ER_WRONG_PARAMETERS_TO_PROCEDURE",
 
-  // Locking errors
-  "ER_LOCK_OR_ACTIVE_TRANSACTION", // Can't execute the given command because you have active locked tables or an active transaction
-  "ER_TABLE_LOCK_WAIT_TIMEOUT", // Timeout waiting for table lock
+  "ER_LOCK_OR_ACTIVE_TRANSACTION",
+  "ER_TABLE_LOCK_WAIT_TIMEOUT",
 
-  // Replication errors
-  "ER_MASTER_NET_READ", // Error reading master configuration
-  "ER_MASTER_NET_WRITE", // Error writing to master
-  "ER_BINLOG_PURGE_PROHIBITED", // Binlog purge prohibited
+  "ER_MASTER_NET_READ",
+  "ER_MASTER_NET_WRITE",
+  "ER_BINLOG_PURGE_PROHIBITED",
 
-  // Configuration errors
-  "ER_OPTION_PREVENTS_STATEMENT", // The MySQL server is running with the --read-only option so it cannot execute this statement
-  "ER_UNKNOWN_SYSTEM_VARIABLE", // Unknown system variable
+  "ER_OPTION_PREVENTS_STATEMENT", // server is running with --read-only
+  "ER_UNKNOWN_SYSTEM_VARIABLE",
 
-  // Connection errors
-  "ER_CON_COUNT_ERROR", // Too many connections
-  "ER_NET_READ_ERROR", // Network read error
-  "ER_NET_WRITE_ERROR", // Network write error
+  "ER_CON_COUNT_ERROR", // too many connections
+  "ER_NET_READ_ERROR",
+  "ER_NET_WRITE_ERROR",
 
-  // SSL errors
-  "ER_SSL_ERROR", // SSL connection error
-  "ER_SSL_CIPHER_ERROR", // SSL cipher error
+  "ER_SSL_ERROR",
+  "ER_SSL_CIPHER_ERROR",
 
-  // Plugin errors
-  "ER_UNKNOWN_PLUGIN", // Unknown plugin
-  "ER_PLUGIN_IS_NOT_LOADED", // Plugin is not loaded
+  "ER_UNKNOWN_PLUGIN",
+  "ER_PLUGIN_IS_NOT_LOADED",
 
-  // Geometry errors
-  "ER_GEOMETRY_IN_UNKNOWN_LENGTH_UNIT", // Geometry in unknown length unit
+  "ER_GEOMETRY_IN_UNKNOWN_LENGTH_UNIT",
 
-  // Backup errors
-  "ER_BACKUP_FAILED", // Backup failed
-  "ER_RESTORE_FAILED", // Restore failed
+  "ER_BACKUP_FAILED",
+  "ER_RESTORE_FAILED",
 
-  // Full-text search errors
-  "ER_FTS_QUERY_ERROR", // Full-text query error
-  "ER_FTS_TOO_MANY_WORDS", // Full-text query contains too many words
+  "ER_FTS_QUERY_ERROR",
+  "ER_FTS_TOO_MANY_WORDS",
 
-  // XA transaction errors
-  "ER_XAER_NOTA", // XAER_NOTA: Unknown XID
-  "ER_XAER_INVAL", // XAER_INVAL: Invalid arguments
-  "ER_XAER_RMFAIL", // XAER_RMFAIL: Resource manager failed
+  "ER_XAER_NOTA", // unknown XID
+  "ER_XAER_INVAL",
+  "ER_XAER_RMFAIL", // resource manager failed
 
-  // Event scheduler errors
-  "ER_EVENT_DROP_FAILED", // Failed to drop event
-  "ER_EVENT_COMPILE_ERROR", // Error during event compilation
+  "ER_EVENT_DROP_FAILED",
+  "ER_EVENT_COMPILE_ERROR",
 
-  // Foreign data wrapper errors
-  "ER_FDW_ERROR", // Foreign data wrapper error
-  "ER_FDW_TABLE_NOT_FOUND", // Foreign table not found
+  "ER_FDW_ERROR",
+  "ER_FDW_TABLE_NOT_FOUND",
 
-  // Partitioning errors
-  "ER_PARTITION_EXCHANGE_DIFFERENT_OPTION", // Partition exchange with table having different options
-  "ER_PARTITION_EXCHANGE_PART_TABLE", // Partition exchange with a partitioned table
+  "ER_PARTITION_EXCHANGE_DIFFERENT_OPTION",
+  "ER_PARTITION_EXCHANGE_PART_TABLE",
 
-  // Resource group errors
-  "ER_INVALID_RESOURCE_GROUP", // Invalid resource group
-  "ER_RESOURCE_GROUP_EXISTS", // Resource group already exists
-  "ER_RESOURCE_GROUP_NOT_EXISTS", // Resource group does not exist
-  "ER_RESOURCE_GROUP_BUSY", // Resource group is in use and cannot be dropped
-  "ER_INVALID_THREAD_PRIORITY", // Invalid thread priority in resource group
+  "ER_INVALID_RESOURCE_GROUP",
+  "ER_RESOURCE_GROUP_EXISTS",
+  "ER_RESOURCE_GROUP_NOT_EXISTS",
+  "ER_RESOURCE_GROUP_BUSY",
+  "ER_INVALID_THREAD_PRIORITY",
   
-  // Role-based access control errors
-  "ER_ROLE_NOT_GRANTED", // Role was not granted
-  "ER_CANNOT_USER", // Cannot create user with GRANT
-  "ER_ROLE_DROP_FAILED", // Failed to drop role
+  "ER_ROLE_NOT_GRANTED",
+  "ER_CANNOT_USER",
+  "ER_ROLE_DROP_FAILED",
 
-  // GTID errors
-  "ER_GTID_MODE_REQUIRES_BINLOG", // GTID mode requires binary logging
-  "ER_GTID_PURGED_WAS_CHANGED", // GTID_PURGED was changed manually
+  "ER_GTID_MODE_REQUIRES_BINLOG",
+  "ER_GTID_PURGED_WAS_CHANGED",
 
-  // Memory allocation errors
-  "ER_OUT_OF_SORTMEMORY", // Out of sort memory
-  "ER_OUTOFMEMORY", // Out of memory
+  "ER_OUT_OF_SORTMEMORY",
+  "ER_OUTOFMEMORY",
 
-  // Collation and charset issues
-  "ER_UNKNOWN_COLLATION", // Unknown collation
-  "ER_UNKNOWN_CHARACTER_SET", // Unknown character set
-  "ER_WRONG_STRING_LENGTH", // Incorrect string length
+  "ER_UNKNOWN_COLLATION",
+  "ER_UNKNOWN_CHARACTER_SET",
+  "ER_WRONG_STRING_LENGTH",
 
-  // Event scheduler errors
-  "ER_EVENT_ALREADY_EXISTS", // Event already exists
-  "ER_EVENT_DOES_NOT_EXIST", // Event does not exist
-  "ER_EVENT_CANNOT_ALTER_IN_THE_PAST", // Event cannot be altered to occur in the past
+  "ER_EVENT_ALREADY_EXISTS",
+  "ER_EVENT_DOES_NOT_EXIST",
+  "ER_EVENT_CANNOT_ALTER_IN_THE_PAST",
 
-  // JSON handling errors
-  "ER_INVALID_JSON_TEXT", // Invalid JSON text
-  "ER_INVALID_JSON_PATH", // Invalid JSON path expression
-  "ER_INVALID_JSON_CHARSET", // Invalid JSON character set
+  "ER_INVALID_JSON_TEXT",
+  "ER_INVALID_JSON_PATH",
+  "ER_INVALID_JSON_CHARSET",
 
-  // General execution errors
-  "ER_CANT_CREATE_FILE", // Can't create file
-  "ER_CANT_LOCK", // Can't lock file
-  "ER_DISK_FULL", // Disk is full
-  "ER_CHECKREAD", // Error on reading file
-  "ER_CHECKSUM_MISMATCH", // Table checksum mismatch
+  "ER_CANT_CREATE_FILE",
+  "ER_CANT_LOCK",
+  "ER_DISK_FULL",
+  "ER_CHECKREAD",
+  "ER_CHECKSUM_MISMATCH",
 
-  // XA transaction issues
-  "ER_XAER_RMERR", // XAER_RMERR: Resource manager error
-  "ER_XAER_DUPID", // XAER_DUPID: The XID already exists
-  "ER_XA_RBROLLBACK", // XA_RBROLLBACK: Transaction rolled back
+  "ER_XAER_RMERR", // resource manager error
+  "ER_XAER_DUPID",
+  "ER_XA_RBROLLBACK",
 
-  // Miscellaneous permanent failures
-  "ER_UNKNOWN_STORAGE_ENGINE", // Unknown storage engine
-  "ER_NOT_SUPPORTED_YET", // Feature not supported
-  "ER_STACK_OVERRUN", // Thread stack overrun
-  "ER_UNSUPPORTED_EXTENSION", // Unsupported extension
-  "ER_UNKNOWN_TABLESPACE", // Unknown tablespace
-  "ER_WRONG_VALUE_FOR_VAR", // Incorrect value for system variable
+  "ER_UNKNOWN_STORAGE_ENGINE",
+  "ER_NOT_SUPPORTED_YET",
+  "ER_STACK_OVERRUN",
+  "ER_UNSUPPORTED_EXTENSION",
+  "ER_UNKNOWN_TABLESPACE",
+  "ER_WRONG_VALUE_FOR_VAR",
 ];

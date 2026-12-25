@@ -1,10 +1,8 @@
 import { getDataHeaders } from "../src/helpers/metadata";
 import type { DatabaseConfig } from "../src/config/types";
 
-// Decimal precision = max integer digits + max scale, taken as INDEPENDENT running maxes across rows.
-// The old logic summed each row's integer length with the running scale, so when the widest-integer
-// value and the widest-scale value were different rows it under-counted precision and the load
-// overflowed (e.g. [10.5, 5.25] -> decimal(3,2), which cannot store 10.5). Affected all dialects.
+// The widest integer part and the widest scale can come from different rows,
+// so summing per row under-counts: [10.5, 5.25] would become decimal(3,2), which can't store 10.5.
 
 const BASE: DatabaseConfig = { sqlDialect: "pgsql", autoIndexing: false };
 

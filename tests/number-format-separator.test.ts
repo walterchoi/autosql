@@ -2,12 +2,8 @@ import { normalizeNumber, sqlize, validateConfig } from "../src/helpers/utilitie
 import { getMetaData } from "../src/helpers/metadata";
 import { PGSQL_CONFIG } from "../src/db/config/pgsqlConfig";
 
-// A24c + numberFormat. Two related concerns:
-//   A24c — a LONE separator followed by exactly three digits (with 1–3 leading digits) is genuinely
-//          ambiguous between thousands-grouping ("1,234" = 1234) and a decimal (1.234). We still
-//          assume decimal but flag it (callback) so getMetaData can warn once per numeric column.
-//   numberFormat — a US/EU/IN preset that resolves to thousandsSeparator/decimalSeparator in
-//          validateConfig, so the SAME fields the load path (sqlize) reads disambiguate the value.
+// A lone separator before exactly three digits could be grouping (1234) or a decimal (1.234).
+// It is read as a decimal and flagged, unless numberFormat settles it (A24c).
 
 describe("A24c — normalizeNumber flags the genuinely-ambiguous lone-separator shape", () => {
     const fires = (input: string, thousands?: string, decimal?: string) => {
@@ -24,7 +20,6 @@ describe("A24c — normalizeNumber flags the genuinely-ambiguous lone-separator 
         ["1.000", "the columnTypes doc example — 1 or 1000?"],
     ])("fires for %s (%s)", (input) => {
         expect(fires(input)).toBe(true);
-        // Parsing is UNCHANGED — still assumed decimal.
         expect(normalizeNumber(input)).toContain(".");
     });
 
@@ -72,8 +67,7 @@ describe("numberFormat — validateConfig resolves the preset into thousands/dec
 });
 
 describe("numberFormat — the arbiter: the resolved separators reach sqlize (the load-time value producer)", () => {
-    // sqlize()'s output IS the literal that gets parameter-bound and stored. If numberFormat reaches
-    // here, "1.234" under EU stores as 1234 — not just infers int, but the stored value is correct.
+    // sqlize()'s output is the literal that gets bound, so this checks the stored value and not just the inferred type.
     test("EU: lone-dot 3-digit value is stored as a grouped integer, not a decimal", () => {
         const euCfg = validateConfig({ sqlDialect: "pgsql", numberFormat: "EU" });
         expect(sqlize("1.234", "int", PGSQL_CONFIG, euCfg)).toBe("1234");

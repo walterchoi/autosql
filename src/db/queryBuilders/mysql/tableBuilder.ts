@@ -7,7 +7,7 @@ import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
 const DIALECT_CONFIG = MYSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "mysql");
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLTableQueryBuilder = {
     getCreateTableQuery(table: string, headers: MetadataHeader, databaseConfig?: DatabaseConfig): QueryInput[] {
@@ -31,9 +31,7 @@ export const MySQLTableQueryBuilder = {
             assertSafeTypeToken(columnType);
             let columnDef = `${q(columnName)} ${columnType}`;
 
-            // Never emit a display width for `tinyint`: it's cosmetic, and `tinyint(1)` is the
-            // boolean convention — a non-boolean tinyint(1) reads back as boolean and triggers
-            // destructive re-typing on the next ingest.
+            // tinyint(1) is MySQL's boolean convention, so a width here would read back as boolean and re-type the column.
             if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
                 columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
             }
@@ -65,7 +63,7 @@ export const MySQLTableQueryBuilder = {
     
         if (primaryKeys.length) {
             sqlQuery += `PRIMARY KEY (${primaryKeys.map(q).join(", ")}),\n`;
-            remainingIndexSlots--; // count primary key toward the limit
+            remainingIndexSlots--; // the primary key counts toward the limit
         }
         const includedUniqueKeys = uniqueKeys.slice(0, remainingIndexSlots);
         if (includedUniqueKeys.length) {
@@ -114,7 +112,7 @@ export const MySQLTableQueryBuilder = {
                 columnType = DIALECT_CONFIG.translate.localToServer[columnType];
             }
             assertSafeTypeToken(columnType);
-            // Same boolean→TINYINT(1) invariant as CREATE, so the round-trip stays consistent across CREATE/ALTER.
+            // Must match CREATE's boolean mapping, or the column reads back as a different type.
             let columnDef = `${q(columnName)} ${columnType}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
@@ -125,9 +123,7 @@ export const MySQLTableQueryBuilder = {
             if (column.default !== undefined) {
                 columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
             } else if (!column.allowNull && column.calculated) {
-                // A NOT NULL calculated timestamp needs a DEFAULT or ADD COLUMN fails on existing
-                // rows; backfill with the alter-time value (true creation time unknown) — new rows
-                // get calculatedDefault at insert.
+                // Without a DEFAULT, adding a NOT NULL column fails on existing rows; their true creation time is unknown.
                 columnDef += ` DEFAULT CURRENT_TIMESTAMP`;
             }
 
@@ -141,7 +137,7 @@ export const MySQLTableQueryBuilder = {
                 columnType = DIALECT_CONFIG.translate.localToServer[columnType];
             }
             assertSafeTypeToken(columnType);
-            // Same boolean→TINYINT(1) invariant as CREATE/ADD.
+            // Must match CREATE's boolean mapping, or the column reads back as a different type.
             let columnDef = `${q(columnName)} ${columnType}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
@@ -169,7 +165,6 @@ export const MySQLTableQueryBuilder = {
             alterStatements.push(`MODIFY COLUMN ${columnDef}`);
         };
 
-        // nullableColumns not already covered by modifyColumns need their own statement.
         changes.nullableColumns.forEach(columnName => {
             if (!Object.prototype.hasOwnProperty.call(changes.modifyColumns, columnName)) {
                 alterStatements.push(`MODIFY COLUMN ${q(columnName)} DROP NOT NULL`);

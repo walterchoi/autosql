@@ -1,17 +1,9 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// A6/A19 live proof: with schemaHistory + strictDriftDetection, re-ingesting the SAME data into an
-// UNCHANGED table must NOT report drift. The bug: the stored baseline checksum was taken over the
-// INFERRED metadata while the drift check compares the INTROSPECTED metadata — different shapes for
-// the same physical table (esp. boolean↔tinyint, decimals, datetimes, managed dwh_* columns), so
-// strict mode threw and BLOCKED every load after the first. Fix (A6): store the baseline from a
-// post-migration RE-INTROSPECTION, so both sides are introspection-derived and match.
-//
-// The columns below are deliberately the divergence-prone ones. Two re-ingest cycles prove stability.
-// A discriminating test then mutates the table out-of-band to prove real drift is still caught.
+// Inferred and introspected metadata differ for the same table, so a baseline taken from inference reports false drift
+// and blocks every later load. These columns are the ones most prone to it (A6/A19).
 
-// schemaHistory is guarded off for SQL Server (D-F); exercise the dialects that support it.
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect !== "sqlserver")
     .forEach((config) => {
@@ -28,9 +20,9 @@ Object.values(DB_CONFIG)
                 ...config,
                 schema: "test_schema",
                 useWorkers: false,
-                addTimestamps: true,            // stress the managed dwh_* columns too
+                addTimestamps: true,
                 schemaHistory: true,
-                strictDriftDetection: true,     // a false positive throws → load fails → test fails
+                strictDriftDetection: true,     // a false positive throws and fails the load
             };
 
             const rows = [
@@ -53,9 +45,8 @@ Object.values(DB_CONFIG)
                 await db.establishConnection();
                 try {
                     const first = await db.autoSQL(TABLE, rows);
-                    expect(first.success).toBe(true); // creates table + records baseline checksum
+                    expect(first.success).toBe(true);
 
-                    // Two more identical loads — strict drift would throw on a false positive.
                     const second = await db.autoSQL(TABLE, rows);
                     expect(second.success).toBe(true);
                     const third = await db.autoSQL(TABLE, rows);
@@ -72,7 +63,6 @@ Object.values(DB_CONFIG)
                     const first = await db.autoSQL(TABLE, rows);
                     expect(first.success).toBe(true);
 
-                    // Modify the table outside autosql, then re-ingest: strict drift must reject it.
                     await admin.runQuery({ query: `ALTER TABLE ${ref} ADD ${qi("sneaky")} INT`, params: [] });
 
                     const after = await db.autoSQL(TABLE, rows);

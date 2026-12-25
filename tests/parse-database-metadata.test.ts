@@ -1,10 +1,5 @@
 import { parseDatabaseMetaData } from "../src/helpers/utilities";
 
-// parseDatabaseMetaData turns a raw INFORMATION_SCHEMA-shaped result set into a MetadataHeader (or
-// a per-table Record<string, MetadataHeader> when multiple tables are present). Only its MySQL
-// tinyint-boolean branch had a dedicated test; the rest of its real surface — the mixed-rows
-// throw, multi-table grouping, and each dialect's distinct auto-increment signal — had none.
-
 const row = (overrides: Record<string, unknown>) => ({
     column_name: "col", data_type: "varchar", is_nullable: "YES", column_key: "", ...overrides,
 });
@@ -22,7 +17,7 @@ describe("parseDatabaseMetaData", () => {
     test("mixed rows (some with table_name, some without) throw", () => {
         expect(() => parseDatabaseMetaData([
             row({ table_name: "t1" }),
-            row({}), // no table_name
+            row({}),
         ])).toThrow(/Inconsistent data/);
     });
 
@@ -30,7 +25,7 @@ describe("parseDatabaseMetaData", () => {
         const result = parseDatabaseMetaData([row({ column_name: "id" }), row({ column_name: "name" })]) as any;
         expect(result.id).toBeDefined();
         expect(result.name).toBeDefined();
-        expect(result.t1).toBeUndefined(); // not nested under any table key
+        expect(result.t1).toBeUndefined();
     });
 
     test("a multi-table result set groups columns correctly per table", () => {

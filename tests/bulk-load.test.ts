@@ -1,12 +1,11 @@
 import { escapeCopyValue, serializeRowsToCopyText } from "../src/helpers/bulkLoad";
 
-// bulkLoad serialization: the tab-delimited text format shared by Postgres COPY and MySQL
-// LOAD DATA LOCAL INFILE — TAB fields, newline rows, `\N` NULL, backslash-escaped specials.
+// Postgres COPY and MySQL LOAD DATA LOCAL INFILE share this format: tab fields, newline rows, `\N` for NULL.
 
 const TAB = String.fromCharCode(9);
 const NL = String.fromCharCode(10);
 const CR = String.fromCharCode(13);
-const BS = String.fromCharCode(92); // backslash
+const BS = String.fromCharCode(92);
 
 describe("escapeCopyValue", () => {
     test("null / undefined become \\N", () => {
@@ -21,8 +20,7 @@ describe("escapeCopyValue", () => {
         expect(escapeCopyValue(10n)).toBe("10");
     });
 
-    // 3.0.0 (no-explicit-any Group B hardening): an unexpected value now throws instead of
-    // silently stringifying to "[object Object]" and writing a corrupt bulk-load row.
+    // Stringifying an unexpected value would silently write "[object Object]" into the bulk load.
     test("an unexpected object throws instead of stringifying to [object Object]", () => {
         expect(() => escapeCopyValue({ a: 1 })).toThrow(/unsupported value type "object"/);
     });
@@ -39,7 +37,7 @@ describe("escapeCopyValue", () => {
         expect(escapeCopyValue("a" + TAB + "b")).toBe("a" + BS + "t" + "b");
         expect(escapeCopyValue("a" + NL + "b")).toBe("a" + BS + "n" + "b");
         expect(escapeCopyValue("a" + CR + "b")).toBe("a" + BS + "r" + "b");
-        expect(escapeCopyValue("a" + BS + "b")).toBe("a" + BS + BS + "b"); // backslash doubled
+        expect(escapeCopyValue("a" + BS + "b")).toBe("a" + BS + BS + "b");
     });
 });
 

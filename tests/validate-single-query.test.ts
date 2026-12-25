@@ -1,8 +1,6 @@
 import { isValidSingleQuery } from "../src/db/utils/validateQuery";
 
-// A23: the single-statement guard is now a left-to-right tokenizer rather than layered regexes that
-// stripped comments before strings (a comment straddling two string literals could hide a `; DROP …`)
-// and mishandled doubled quotes and dollar-quoting.
+// Stripping comments before strings would let a comment that spans two string literals hide a `; DROP ...` (A23).
 describe("isValidSingleQuery tokenizer (A23)", () => {
     test("accepts a single statement (with or without trailing semicolon)", () => {
         expect(isValidSingleQuery("SELECT * FROM t")).toBe(true);

@@ -2,20 +2,17 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import type { MetadataHeader } from "../src/config/types";
 
-// A-4 provided-schema (assumeSchema) fast path, end to end. The discriminating case: declare
-// `id: bigint` on data whose id values are 0/1 — inference would mis-type that as boolean (R3),
-// but the provided schema is authoritative, so the column is created/loaded as bigint. Also covers
-// first-run CREATE-from-spec and steady-state re-ingest (upsert, no schema thrash).
+// Inference would pick a smaller integer for these ids, so a bigint `id` proves the provided schema won (A-4).
 
 const SCHEMA: MetadataHeader = {
     id: { type: "bigint", primary: true, allowNull: false },
-    flag: { type: "boolean" },                 // genuinely boolean
+    flag: { type: "boolean" },
     name: { type: "varchar", length: 100 },
 };
 const DATA = [
     { id: 100, flag: true, name: "alpha" },
     { id: 101, flag: false, name: "beta" },
-    { id: 0, flag: true, name: "zero" },       // id in {0,1} — the boolean-trap trigger
+    { id: 0, flag: true, name: "zero" },
     { id: 1, flag: false, name: "one" },
 ];
 
@@ -61,7 +58,7 @@ Object.values(DB_CONFIG).forEach((config) => {
 
         test("id declared bigint is stored as bigint, not boolean (inference-skip + R3)", async () => {
             expect(await columnType("id")).toBe("bigint");
-            // Functional proof too: an integer comparison on id works (a boolean id would throw on PG).
+            // On Postgres this integer comparison throws if `id` was created as boolean.
             const r = await db.runQuery({ query: `SELECT ${qi("name")} AS n FROM ${ref} WHERE ${qi("id")} = 1`, params: [] });
             expect(String(Object.values(r.results![0])[0])).toBe("one");
         });
@@ -70,8 +67,8 @@ Object.values(DB_CONFIG).forEach((config) => {
             const edited = DATA.map(r => (r.id === 100 ? { ...r, name: "ALPHA" } : r));
             const res = await db.autoSQL(TABLE, edited, undefined, undefined, { assumeSchema: SCHEMA });
             expect(res.success).toBe(true);
-            expect(await count()).toBe(4);           // upsert, not append
-            expect(await columnType("id")).toBe("bigint"); // type unchanged
+            expect(await count()).toBe(4);
+            expect(await columnType("id")).toBe("bigint");
             const r = await db.runQuery({ query: `SELECT ${qi("name")} AS n FROM ${ref} WHERE ${qi("id")} = 100`, params: [] });
             expect(String(Object.values(r.results![0])[0])).toBe("ALPHA");
         });

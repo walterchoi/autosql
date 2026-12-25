@@ -56,11 +56,9 @@ Object.values(DB_CONFIG).forEach((config) => {
             const insertQuery = db.getInsertStatementQuery('table_name', jsonData, metadata) as QueryWithParams;
             expect(insertQuery.query).not.toMatch(/age/i);
 
-            // The params array should have no null or undefined values
             expect(insertQuery.params).not.toContain(null);
             expect(insertQuery.params).not.toContain(undefined);
 
-            // Optionally check params length matches number of inserted columns * rows
             const columnsInQuery = (insertQuery.query.match(/\(([^)]+)\)/) || [])[1]
                 .split(",")
                 .map(col => col.trim().replace(/[`"'"]/g, ""));

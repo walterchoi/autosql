@@ -1,10 +1,8 @@
 import { PostgresTableQueryBuilder } from "../src/db/queryBuilders/pgsql/tableBuilder";
 import type { AlterTableChanges, DatabaseConfig } from "../src/config/types";
 
-// R1: the Postgres modify path comma-joined multiple sub-actions under a single `ALTER COLUMN`
-// prefix (`... SET DATA TYPE x, SET DEFAULT y`), which is a syntax error at the bare second
-// action — it broke widening an existing column on re-ingest. Each action must be its own
-// `ALTER COLUMN`, and a degenerate null default (an introspection artefact) must not be emitted.
+// Postgres needs a full `ALTER COLUMN` per action: `SET DATA TYPE x, SET DEFAULT y` is a syntax error that broke
+// widening on re-ingest. A null default is only an introspection artefact and must not be emitted (R1).
 
 const emptyChanges = (): AlterTableChanges => ({
     addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
@@ -25,7 +23,6 @@ describe("Postgres ALTER COLUMN generation (R1)", () => {
         const sql = sqlOf(changes);
         expect(sql).toContain('ALTER COLUMN "note" SET DATA TYPE varchar(40)');
         expect(sql).toContain('ALTER COLUMN "note" DROP NOT NULL');
-        // No sub-action left bare after a comma (the syntax error), and no degenerate null default.
         expect(sql).not.toMatch(/,\s*(SET DEFAULT|DROP NOT NULL|SET DATA TYPE)/);
         expect(sql).not.toContain("SET DEFAULT NULL");
     });
@@ -37,6 +34,6 @@ describe("Postgres ALTER COLUMN generation (R1)", () => {
         };
         const sql = sqlOf(changes);
         expect(sql).toContain(`ALTER COLUMN "status" SET DEFAULT 'active'::character varying`);
-        expect(sql).not.toMatch(/,\s*SET DEFAULT/); // its own action, not comma-appended
+        expect(sql).not.toMatch(/,\s*SET DEFAULT/);
     });
 });

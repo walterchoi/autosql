@@ -9,10 +9,6 @@ import { PGSQL_CONFIG } from "../src/db/config/pgsqlConfig";
 
 const sql = (qi: QueryInput): string => (typeof qi === "string" ? qi : qi.query);
 
-// Pure query-generation tests (no live DB) covering the SQL-injection hardening:
-// identifiers are quote-escaped, type tokens and lengths are validated, and the emitted
-// SQL is byte-identical for well-formed names.
-
 describe("escapeIdentifier", () => {
     test("wraps a normal identifier unchanged per dialect", () => {
         expect(escapeIdentifier("user_id", "mysql")).toBe("`user_id`");
@@ -79,8 +75,7 @@ describe("assertSafeLength", () => {
 });
 
 describe("getInsertValues does not double-escape parameter-bound values", () => {
-    // These values are bound as `?`/`$n` params by the drivers, so sqlize must NOT apply
-    // quote/backslash escaping — otherwise O'Brien is stored as O''Brien.
+    // Drivers bind these values as params, so escaping them would store O'Brien as O''Brien.
     test("MySQL: apostrophes and backslashes pass through untouched", () => {
         const meta: MetadataHeader = { name: { type: "varchar", length: 50 } };
         const [value] = getInsertValues(meta, { name: "O'Brien\\x" }, MYSQL_CONFIG, undefined, true);
@@ -108,8 +103,7 @@ describe("CREATE TABLE identifier injection is neutralized", () => {
     test("MySQL: a malicious column name is emitted only as a fully-escaped identifier", () => {
         const headers: MetadataHeader = { [EVIL_COL]: { type: "varchar", length: 10 } };
         const query = sql(MySQLTableQueryBuilder.getCreateTableQuery("t", headers)[0]);
-        // The name appears only inside doubled backticks; the raw single backtick that would
-        // close the identifier is doubled, so no ", ADD COLUMN" clause escapes the quoting.
+        // The inner backtick is doubled, so it cannot close the identifier and start a new clause.
         expect(query).toContain(escapeIdentifier(EVIL_COL, "mysql"));
         expect(query).not.toContain("`a`, ADD COLUMN evil TEXT");
     });
@@ -149,7 +143,7 @@ describe("CREATE TABLE identifier injection is neutralized", () => {
         expect(sql(MySQLTableQueryBuilder.getCreateTableQuery("t", boolHeaders)[0])).toContain("DEFAULT false");
         expect(sql(PostgresTableQueryBuilder.getCreateTableQuery("t", boolHeaders)[0])).toContain("DEFAULT false");
 
-        // Bare SQL expression defaults (incl. the compound ON UPDATE form) must not be quoted.
+        // SQL expression defaults, including the compound ON UPDATE form, must not be quoted.
         const tsHeaders: MetadataHeader = {
             created: { type: "datetime", default: "CURRENT_TIMESTAMP" },
             updated: { type: "datetime", default: "CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" },

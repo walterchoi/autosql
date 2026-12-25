@@ -2,9 +2,7 @@ import { compareMetaData } from "../src/helpers/metadata";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 import type { MetadataHeader } from "../src/config/types";
 
-// R11 (unit): a column added to an EXISTING table must be emitted as nullable — existing rows have
-// no value for it. A column that can back-fill (calculated timestamp, or explicit default) keeps
-// NOT NULL. See decisions.md D-A.
+// Existing rows have no value for an added column, so it is nullable unless a default or timestamp can back-fill it (R11, D-A).
 
 const col = (o: Partial<any> = {}) => ({ type: "varchar", allowNull: false, ...o });
 
@@ -17,7 +15,7 @@ describe("compareMetaData: new columns on an existing table (R11)", () => {
         } as any;
         const { changes } = compareMetaData(oldH, newH, MYSQL_CONFIG);
         expect(changes.addColumns.extra).toBeDefined();
-        expect(changes.addColumns.extra.allowNull).toBe(true); // forced nullable for existing rows
+        expect(changes.addColumns.extra.allowNull).toBe(true);
     });
 
     test("a new column with an explicit default keeps NOT NULL (it can back-fill)", () => {

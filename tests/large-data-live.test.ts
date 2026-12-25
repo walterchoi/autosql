@@ -2,10 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { makeRows, makeKeylessRows, LANGUAGE_SAMPLES } from "./utils/fakeData";
 
-// Larger-scale integration: insert a few thousand rows of mixed-type, multilingual data and
-// verify integrity (row count + exact round-trip of a sampled subset), that re-ingestion
-// upserts rather than appends, and that the surrogate path handles bulk keyless data. This is
-// the coverage the mocked `chunked-insert` unit test can't give. Requires `npm run db:up`.
+// The mocked `chunked-insert` unit test can't show that data survives at this scale.
 
 const N = 2000;
 const ROWS = makeRows(N);
@@ -54,9 +51,8 @@ Object.values(DB_CONFIG).forEach((config) => {
         });
 
         test("every script round-trips exactly (sampled across the dataset)", async () => {
-            // First full language cycle (all scripts) + a spread across the table.
             const sampleIdx = [
-                ...LANGUAGE_SAMPLES.map((_, i) => i), // 0..len-1: one row per language
+                ...LANGUAGE_SAMPLES.map((_, i) => i),
                 250, 999, 1000, 1500, N - 1,
             ];
             for (const i of sampleIdx) {
@@ -67,16 +63,15 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("re-ingesting the same rows upserts (count unchanged)", async () => {
             const res = await db.autoSQL(TABLE, ROWS);
             expect(res.success).toBe(true);
-            expect(await count(ref)).toBe(N); // upsert by id, not append
+            expect(await count(ref)).toBe(N);
         });
 
         test("updated values are reflected on re-ingest", async () => {
-            // Edit `score` (a fixed-width int) on the full dataset: schema-stable, so this
-            // exercises pure upsert value propagation without triggering an ALTER.
+            // `score` is a fixed-width int, so editing it exercises the upsert without triggering an ALTER.
             const edited = ROWS.map((r, i) => (i < 5 ? { ...r, score: 555 } : r));
             const res = await db.autoSQL(TABLE, edited);
             expect(res.success).toBe(true);
-            expect(await count(ref)).toBe(N); // still no new rows
+            expect(await count(ref)).toBe(N);
             const r = await db.runQuery({ query: `SELECT ${qi("score")} AS s FROM ${ref} WHERE ${qi("id")} = ${ROWS[0].id}`, params: [] });
             expect(Number(Object.values(r.results![0])[0])).toBe(555);
         });
@@ -94,7 +89,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 });
                 const row = r.results![0] as Record<string, any>;
                 expect(Number(row.c)).toBe(500);
-                expect(Number(row.d)).toBe(500); // every row got a distinct surrogate id
+                expect(Number(row.d)).toBe(500);
             } finally {
                 await sdb.closeConnection();
             }

@@ -1,9 +1,5 @@
-// The floor for one upsert: bare drivers issuing only the statements autosql's documented default needs
-// (introspect → clone staging → INSERT the rows in `insertStack` batches, in a transaction → merge, in a
-// transaction → drop staging), with every statement and parameter prebuilt outside the timer. No
-// inference, conversion or conflict check. Whatever autosql takes beyond this is its own overhead.
-//
-//   node bench/floor.js --dialect pgsql --rows 1000 --samples 100 [--shape unique|plain] [--dist dist]
+// The floor for one upsert: only the essential statements, prebuilt, on a bare driver. Anything above it is autosql's overhead.
+// node bench/floor.js --dialect pgsql --rows 1000 --samples 100 [--shape unique|plain] [--dist dist]
 const path = require("path");
 const { CONFIGS, makeOrders, percentile } = require("./common");
 const arg = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); return i === -1 ? fallback : process.argv[i + 1]; };
@@ -17,7 +13,7 @@ const TABLE = "bench_floor";
     const must = (r) => { if (!r.success) throw new Error(r.error); return r; };
     must(await db.runQuery(db.dropTableQuery(TABLE)));
     const rows = makeOrders(n, arg("shape", "unique"));
-    // Record the statements a real upsert sends, then replay just the essential ones on the raw driver.
+    // Record what a real upsert sends, so the floor replays the same statements.
     must(await db.autoSQL(TABLE, rows, undefined, ["id"]));
     const recorded = [];
     const runTransaction = db.runTransaction.bind(db);
@@ -34,7 +30,7 @@ const TABLE = "bench_floor";
     const introspect = db.getTableMetaDataQuery("test_schema", TABLE);
     if (!clone || !merge || inserts.length !== Math.ceil(n / 100)) throw new Error("could not identify the essential statements");
 
-    // Raw driver calls: one pinned connection, so there is no pool checkout either.
+    // One pinned connection, so pool checkout isn't measured.
     let send, begin, commit;
     if (dialect === "pgsql") {
         const c = await db.connection.connect();

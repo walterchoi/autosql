@@ -1,12 +1,5 @@
-// End-to-end load benchmark for one compiled build, in one fresh process.
-//
-//   node bench/load.js --dist dist --dialect pgsql --rows 1000 --samples 100 [--mode upsert|create]
-//                      [--shape unique|plain] [--existing 100000] [--bulk] [--direct] [--label before]
-//
-// --existing N re-sends the last --rows rows of an N-row table: a small incremental page into a big table.
-//
-// To compare builds, compile each one (`npx tsc --outDir <dir>`) and alternate runs of the two.
-// Prints one JSON line. `coldMs` is the process's first load, module loading excluded (`requireMs`).
+// node bench/load.js --dist dist --dialect pgsql --rows 1000 --samples 100 [--mode upsert|create] [--shape unique|plain]
+// [--existing N] [--bulk] [--direct] [--label x]; --existing re-sends the last --rows rows of an N-row table.
 const path = require("path");
 const { CONFIGS, makeOrders, percentile } = require("./common");
 

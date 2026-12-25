@@ -1,8 +1,5 @@
-// When sampling is enabled, unique/pseudounique flags are derived from the sample only.
-// A column unique across the sample but duplicated in the unsampled remainder must be
-// demoted, otherwise it gets a UNIQUE constraint (and possibly the primary key) that fails
-// on insert of the full data. Shuffle is mocked to the identity so the sample is a
-// deterministic prefix and the duplicate can be placed squarely in the remainder.
+// A column unique only in the sample would get a UNIQUE constraint that the full data violates.
+// Shuffle is mocked so the sample is always the first rows.
 jest.mock("../src/helpers/utilities", () => {
     const actual = jest.requireActual("../src/helpers/utilities");
     return { ...actual, shuffleArray: (arr: any[]) => arr };
@@ -11,19 +8,19 @@ jest.mock("../src/helpers/utilities", () => {
 import { getDataHeaders } from "../src/helpers/metadata";
 import type { DatabaseConfig } from "../src/config/types";
 
-// sampleSize = max(round(100 * 0.1), 10) = 10 → rows 0-9 sampled, 10-99 are the remainder.
+// sampleSize = max(round(100 * 0.1), 10) = 10, so rows 0-9 are the sample.
 const config = { sqlDialect: "mysql", sampling: 0.1, samplingMinimum: 10 } as DatabaseConfig;
 
 describe("unique flag re-validation under sampling", () => {
     test("a column unique in the sample but duplicated in the remainder is demoted", async () => {
         const data = Array.from({ length: 100 }, (_, i) => ({ code: `c${i}` }));
-        // Duplicate row 0's value in the remainder (index 50 ≥ sampleSize).
+        // Row 50 is outside the sample.
         data[50].code = "c0";
 
         const meta = await getDataHeaders(data, config);
 
         expect(meta.code.unique).not.toBe(true);
-        // 99 distinct / 100 rows = 99% ≥ pseudoUnique threshold → still pseudounique.
+        // 99 distinct in 100 rows is still above the pseudounique threshold.
         expect(meta.code.pseudounique).toBe(true);
     });
 
@@ -35,7 +32,7 @@ describe("unique flag re-validation under sampling", () => {
 
     test("a duplicate confined to the sample is still caught (baseline)", async () => {
         const data = Array.from({ length: 100 }, (_, i) => ({ code: `c${i}` }));
-        data[5].code = "c0"; // duplicate within the first 10 (the sample)
+        data[5].code = "c0"; // row 5 is inside the sample
         const meta = await getDataHeaders(data, config);
         expect(meta.code.unique).not.toBe(true);
     });

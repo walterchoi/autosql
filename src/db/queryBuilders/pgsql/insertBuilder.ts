@@ -17,13 +17,13 @@ const HISTORY_HOOKS: HistoryHooks = {
     placeholder: (n) => `$${n}`,
 };
 
-// A namespace of related query builders, not a data constant — see no-extraneous-class.
+// A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const PostgresInsertQueryBuilder = {
     getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, databaseConfig?: DatabaseConfig, inputInsertType?: "UPDATE" | "INSERT"): QueryInput {
         const schemaPrefix = databaseConfig?.schema ? `${q(databaseConfig.schema)}.` : "";
         const { table, rows, header, insertType } = resolveStatementInput(tableOrInput, data, metaData, databaseConfig, inputInsertType);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- isInput only checks "table" in v; a malformed InsertInput-shaped object without data still reaches here with rows undefined.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a malformed InsertInput can lack data
         if (!rows || rows.length === 0) throw new Error(`No data provided for insert into table "${table}"`);
 
         const columns = insertColumns(header, databaseConfig);

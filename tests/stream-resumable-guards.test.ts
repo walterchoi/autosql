@@ -5,8 +5,6 @@ import {
     isAutosqlStreamTable,
 } from "../src/helpers/streamHelpers";
 
-// Guards and naming for resumable (session-keyed) stream staging. No DB needed.
-
 function makeMockDb(listedTables: string[], dropCalls: string[], stagingColumns: string[] = []) {
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
@@ -41,8 +39,8 @@ describe("resumable stream staging naming", () => {
         const a = buildResumableStagingTableName("users", "autosql_stream__", "conn-1");
         const b = buildResumableStagingTableName("users", "autosql_stream__", "conn-1");
         const c = buildResumableStagingTableName("users", "autosql_stream__", "conn-2");
-        expect(a).toBe(b);       // same key on a later run resolves to the same table
-        expect(a).not.toBe(c);   // different sessions never collide
+        expect(a).toBe(b);
+        expect(a).not.toBe(c);
     });
 
     test("the session key is hashed, so a caller-owned string can't shape the identifier", () => {
@@ -54,7 +52,6 @@ describe("resumable stream staging naming", () => {
         const name = buildResumableStagingTableName("users", "autosql_stream__", "conn-1");
         expect(isResumableStreamTable(name, "users", "autosql_stream__")).toBe(true);
         expect(isAutosqlStreamTable(name, "users", "autosql_stream__")).toBe(false);
-        // and a per-run table is not mistaken for a resumable one
         expect(isResumableStreamTable("autosql_stream__users__deadbeef", "users", "autosql_stream__")).toBe(false);
     });
 });
@@ -70,9 +67,9 @@ describe("resumable stream staging guards", () => {
         await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
 
         const dropped = dropCalls.join(" | ");
-        expect(dropped).toContain("deadbeef");       // genuine crash leftover
+        expect(dropped).toContain("deadbeef");       // leftover from a crashed run
         expect(dropped).not.toContain(resumable);    // the table a resume will adopt
-        expect(dropped).not.toContain(other);        // ANOTHER session's in-progress load, same target
+        expect(dropped).not.toContain(other);        // another session's load in progress on the same target
     });
 
     test("an empty sessionKey is rejected rather than shared between callers", async () => {
@@ -83,7 +80,7 @@ describe("resumable stream staging guards", () => {
     });
 
     test("adopted is false when no staging table exists yet, true when it does", async () => {
-        const db1 = makeMockDb([], [], []); // information_schema.columns returns nothing
+        const db1 = makeMockDb([], [], []); // an empty list means the staging table does not exist
         const fresh: any = await new AutoSQLHandler(db1).openStream("users", undefined, undefined, { sessionKey: "k" });
         expect(fresh.adopted).toBe(false);
         expect(fresh.resumable).toBe(true);
@@ -115,10 +112,10 @@ describe("resumable stream staging guards", () => {
 
         await handle.suspend();
 
-        expect(dropCalls.join(" ")).not.toMatch(/DROP TABLE/i); // nothing discarded
-        // No longer held as a live stream, so a later cleanup pass isn't blocked by stale state.
+        expect(dropCalls.join(" ")).not.toMatch(/DROP TABLE/i);
+        // A stale entry here would stop a later cleanup from dropping the table.
         expect((handler as any).activeStreamStagingTables.size).toBe(0);
-        // Spent: writing after suspend is a caller bug, not a silent no-op.
+        // Writing after suspend is a caller bug and must not be a silent no-op.
         await expect(handle.write([{ id: 1 }])).rejects.toThrow(/after end\(\)\/abort\(\)/i);
     });
 });

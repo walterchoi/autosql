@@ -1,11 +1,6 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// db.preview(table, data, …) is a DRY RUN: it returns what an autoSQL load WOULD do (inferred schema,
-// create/alter decision, exact DDL, blocked changes) WITHOUT writing. The load-bearing assertions here
-// are the integrity ones — after a preview, a new table still does not exist and an existing table's
-// columns are byte-identical.
-
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect === "pgsql" || config.sqlDialect === "mysql")
     .forEach((config) => {
@@ -46,7 +41,6 @@ Object.values(DB_CONFIG)
                     expect(p.tables[0].ddl.some((q) => /CREATE TABLE/i.test(q))).toBe(true);
                     expect(Object.keys(p.tables[0].inferredSchema)).toEqual(expect.arrayContaining(["id", "name"]));
                     expect(p.rowCount).toBe(2);
-                    // Integrity: the table was NOT created.
                     expect(await columns()).toHaveLength(0);
                 } finally { await db.closeConnection(); }
             });
@@ -64,7 +58,6 @@ Object.values(DB_CONFIG)
                     expect(p.tables[0].changes).not.toBeNull();
                     expect(Object.keys(p.tables[0].changes!.addColumns)).toContain("extra");
                     expect(p.tables[0].ddl.some((q) => /ALTER TABLE/i.test(q))).toBe(true);
-                    // Integrity: no column was actually added.
                     expect(await columns()).toEqual(before);
                     expect(await columns()).not.toContain("extra");
                 } finally { await db.closeConnection(); }
@@ -81,8 +74,7 @@ Object.values(DB_CONFIG)
             });
 
             test("reports the effective numberFormat and flags blocked changes", async () => {
-                // A column present in the table but absent from the data would be dropped — blocked
-                // unless deleteColumns is set.
+                // Dropping a column that is missing from the data is blocked unless deleteColumns is set.
                 await admin.runQuery({ query: `CREATE TABLE ${ref} (${qi("id")} INT PRIMARY KEY, ${qi("obsolete")} INT)`, params: [] });
                 const db = Database.create({ ...baseConfig, numberFormat: "EU" });
                 await db.establishConnection();
@@ -90,7 +82,6 @@ Object.values(DB_CONFIG)
                     const p = await db.preview(TABLE, [{ id: 1 }]);
                     expect(p.numberFormat).toEqual({ thousands: ".", decimal: "," });
                     expect(p.tables[0].blockedChanges.some((w) => /obsolete/i.test(w) && /deleteColumns/i.test(w))).toBe(true);
-                    // Integrity: the column is still there.
                     expect(await columns()).toContain("obsolete");
                 } finally { await db.closeConnection(); }
             });

@@ -1,12 +1,10 @@
 import { sanitizeString, getInsertValues } from "../src/helpers/utilities";
 import type { MetadataHeader, DatabaseConfig } from "../src/config/types";
 
-// Opt-in `sanitizeInvalidChars` removes characters a SQL text column cannot store — NUL
-// bytes (which hard-fail Postgres) and unpaired UTF-16 surrogates — while leaving
-// well-formed text (including emoji and non-ASCII scripts) untouched.
+// A SQL text column cannot store NUL bytes (they hard-fail Postgres) or unpaired UTF-16 surrogates.
 
-const NUL = String.fromCharCode(0);      // U+0000
-const FFFD = String.fromCharCode(0xfffd); // U+FFFD replacement character
+const NUL = String.fromCharCode(0);
+const FFFD = String.fromCharCode(0xfffd); // replacement character
 
 describe("sanitizeString", () => {
     test("strips NUL bytes", () => {
@@ -22,7 +20,7 @@ describe("sanitizeString", () => {
     });
 
     test("preserves valid emoji (paired surrogates)", () => {
-        const thumbsUp = "👍"; // 👍
+        const thumbsUp = "👍";
         expect(sanitizeString(`ok ${thumbsUp}!`)).toBe(`ok ${thumbsUp}!`);
     });
 

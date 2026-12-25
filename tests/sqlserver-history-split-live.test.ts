@@ -2,12 +2,7 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// Spec-2 slice 2 — VERIFICATION (no build): row-level history (addHistory) and split tables (autoSplit)
-// were implemented for SQL Server but had no live coverage (⚠️ in the matrix). The shared
-// history-incremental-live / split tests filter SQL Server out (D-F caution). This runs the same
-// assertions against the live azure-sql-edge `sqlserver` service to promote ⚠️ → ✅.
-// NOTE: the atomic history+degradation combo guard is deliberately NOT touched here — that requires
-// rejectedRowsTable (slice 4) and a loadStrategy routing change, so it stays as-is (see spec-1 §5.b).
+// The shared history and split tests do not cover SQL Server.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
@@ -50,10 +45,10 @@ describe("SQL Server row-level history (live, spec-2 slice 2)", () => {
             expect((await db.autoSQL(TABLE, [{ id: 2, val: 25 }])).success).toBe(true);
             expect(await valOf(2)).toBe(25);
 
-            expect(await count(histRef)).toBe(1); // exactly one before-image
+            expect(await count(histRef)).toBe(1);
             const hist = await admin.runQuery({ query: `SELECT ${qi("id")} AS id, ${qi("val")} AS val FROM ${histRef}`, params: [] });
             expect(Number((hist.results![0] as any).id)).toBe(2);
-            expect(Number((hist.results![0] as any).val)).toBe(20); // the BEFORE value
+            expect(Number((hist.results![0] as any).val)).toBe(20);
         } finally { await db.closeConnection(); }
     });
 
@@ -71,7 +66,7 @@ describe("SQL Server row-level history (live, spec-2 slice 2)", () => {
 describe("SQL Server split tables (live, spec-2 slice 2)", () => {
     const TABLE = "ss_split_live";
     const baseConfig = { ...CONFIG, addTimestamps: false, autoSplit: true };
-    // MAX_COLUMN_COUNT is 100, so a >100-column table must partition. Build a wide keyed row.
+    // MAX_COLUMN_COUNT is 100, so a wider table must be partitioned.
     const wideRow = (id: number): Record<string, any> => {
         const r: Record<string, any> = { id };
         for (let i = 0; i < 120; i++) r["c" + i] = "v" + (i % 7);
@@ -97,11 +92,10 @@ describe("SQL Server split tables (live, spec-2 slice 2)", () => {
     test("a wide table partitions into __part_N tables that all share the primary key", async () => {
         const db = Database.create(baseConfig); await db.establishConnection();
         try {
-            // 121 columns incl. PK, MAX_COLUMN_COUNT 100 → must split across multiple partition tables.
             expect((await db.autoSQL(TABLE, [wideRow(1), wideRow(2)])).success).toBe(true);
             const parts = await partTables();
-            expect(parts.length).toBeGreaterThanOrEqual(2); // actually split
-            // Every partition carries the id PK so they can be re-joined.
+            expect(parts.length).toBeGreaterThanOrEqual(2);
+            // Every partition needs the id key so the parts can be joined again.
             for (const p of parts) {
                 const cols = await admin.runQuery({ query: `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = @p0 AND TABLE_NAME = @p1`, params: ["test_schema", p] });
                 const names = (cols.results || []).map((r: any) => (r.COLUMN_NAME ?? r.column_name));

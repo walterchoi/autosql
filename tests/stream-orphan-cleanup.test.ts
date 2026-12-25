@@ -1,8 +1,6 @@
 import { AutoSQLHandler } from "../src/db/autosql";
 
-// A concurrent stream to the same table produces a staging table matching the same
-// `${prefix}${table}__` pattern the orphan cleanup scans for. Cleanup must not drop the
-// staging table of a stream that is currently open on this instance.
+// A live stream's staging table matches the same name pattern as an orphan, so cleanup must not drop it.
 
 function makeMockDb(listedTables: string[], dropCalls: string[]) {
     return {
@@ -37,22 +35,19 @@ describe("stream orphan cleanup", () => {
         const db = makeMockDb(listedTables, dropCalls);
         const handler = new AutoSQLHandler(db);
 
-        // Open a stream — registers its staging table as active.
         const handle = await handler.openStream("users");
         const liveName = (handle as any).stagingTable as string;
 
-        // Simulate the DB now listing both the live stream's table and a genuine orphan
-        // (a leftover from a previous crashed run).
+        // "deadbeef" stands for a leftover from a crashed run.
         listedTables.push(liveName, "autosql_stream__users__deadbeef");
         dropCalls.length = 0;
 
         await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
 
         const dropped = dropCalls.join(" | ");
-        expect(dropped).toContain("deadbeef"); // genuine orphan is dropped
-        expect(dropped).not.toContain(liveName); // live stream's staging is preserved
+        expect(dropped).toContain("deadbeef");
+        expect(dropped).not.toContain(liveName);
 
-        // After the stream ends, its table is no longer protected.
         await handle.abort();
         dropCalls.length = 0;
         listedTables.length = 0;

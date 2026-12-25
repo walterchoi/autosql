@@ -1,10 +1,8 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// R12 (live): a new column that arrives with no data yet (all null) must not error and must not be
-// mis-typed. It is deferred — created, correctly typed, when a later batch carries data. This also
-// covers R13: an integer column added via ALTER on Postgres must not carry a display width
-// (`smallint(3)` is a syntax error there).
+// A column with no data yet is deferred until a later batch gives it a type (R12).
+// Postgres also rejects a display width such as `smallint(3)` in the later ALTER (R13).
 
 Object.values(DB_CONFIG).forEach((config) => {
     const qi = (n: string) => escapeIdentifier(n, config.sqlDialect);
@@ -39,13 +37,10 @@ Object.values(DB_CONFIG).forEach((config) => {
         test("an all-null new column is deferred, then created with the correct type when data arrives", async () => {
             expect((await db.autoSQL(TABLE, [{ id: 1000, name: "a" }, { id: 1001, name: "b" }])).success).toBe(true);
 
-            // `notes` arrives entirely null → deferred (not created, no error, no guessed type).
             const r2 = await db.autoSQL(TABLE, [{ id: 1000, name: "a", notes: null }, { id: 1002, name: "c", notes: null }]);
-            expect(r2.success).toBe(true); // pre-fix (MySQL): syntax error (varchar with no length)
-            expect(await notesType()).toBe("(absent)"); // deferred, not materialised as varchar
+            expect(r2.success).toBe(true); // MySQL rejects a guessed varchar with no length
+            expect(await notesType()).toBe("(absent)");
 
-            // A later batch carries integer data → the column is created as an integer, not varchar
-            // (R13: on Postgres the ALTER must render a bare `smallint`, no display width).
             const r3 = await db.autoSQL(TABLE, [{ id: 1000, name: "a", notes: 500 }, { id: 1003, name: "d", notes: 600 }]);
             expect(r3.success).toBe(true);
             expect(await notesType()).toBe("smallint");

@@ -2,12 +2,7 @@ import { buildMergeFromStreamQuery } from "../src/helpers/streamHelpers";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import type { MetadataHeader, DatabaseConfig, supportedDialects } from "../src/config/types";
 
-// Characterization test, written BEFORE collapsing mysqlCast/pgCast/sqlserverCast (identical
-// control flow over different type lists and cast syntax) into one table-driven function
-// (lint-and-dedup audit, Tier 2). Locks down the exact per-column CAST clause each dialect emits
-// today for one representative column of each type family. insertType "INSERT" with no primary
-// key keeps every dialect's query shape to a plain `INSERT ... SELECT <casts> FROM <staging>`, so
-// the SELECT list can be asserted directly without the merge/upsert clauses around it.
+// INSERT with no primary key avoids the upsert clauses, so the SELECT list can be asserted directly.
 describe("buildMergeFromStreamQuery — per-dialect CAST clauses (pre-dedup characterization)", () => {
     const q = (col: string, dialect: supportedDialects) => escapeIdentifier(col, dialect);
 

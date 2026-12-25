@@ -1,13 +1,10 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// End-to-end verification of the reported pain: 4-byte emoji and non-ASCII scripts must
-// round-trip through insert + read-back intact (this exercises the pinned connection charset),
-// and with `sanitizeInvalidChars` a value containing bytes the DB cannot store (NUL, lone
-// surrogate) must insert cleaned instead of throwing. Requires `npm run db:up`.
+// 4-byte emoji only survive with the right connection charset,
+// and Postgres rejects NUL outright unless `sanitizeInvalidChars` strips it.
 
 const NUL = String.fromCharCode(0);
-// id is 100 (outside the boolean 0/1 range) so it is inferred as an integer, not boolean.
 const ID = 100;
 const EMOJI_ROW = { id: ID, note: "Hello 😀 世界 café Ñoño Привет 🚀" };
 
@@ -41,7 +38,7 @@ Object.values(DB_CONFIG).forEach((config) => {
 
         test("emoji and non-ASCII scripts round-trip intact", async () => {
             const res = await db.autoSQL(T_EMOJI, [EMOJI_ROW]);
-            expect(res.success).toBe(true); // pre-fix MySQL: "Incorrect string value: '\\xF0\\x9F...'"
+            expect(res.success).toBe(true); // a 3-byte connection charset fails here with "Incorrect string value"
             expect(await readNote(refEmoji)).toBe(EMOJI_ROW.note);
         });
 
@@ -50,9 +47,9 @@ Object.values(DB_CONFIG).forEach((config) => {
             await sdb.establishConnection();
             try {
                 const res = await sdb.autoSQL(T_SANITIZE, [{ id: ID, note: `clean${NUL}ed \uD800end` }]);
-                expect(res.success).toBe(true); // pre-fix Postgres: "invalid byte sequence" / NUL error
+                expect(res.success).toBe(true); // Postgres rejects an unsanitized NUL as an invalid byte sequence
                 const stored = await readNote(refSan);
-                expect(stored).not.toContain(NUL);   // NUL stripped
+                expect(stored).not.toContain(NUL);
                 expect(stored.startsWith("cleaned ")).toBe(true);
             } finally {
                 await sdb.closeConnection();

@@ -7,14 +7,13 @@ import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../src/db/config/pgsqlConfig";
 import type { ColumnDefinition, DatabaseConfig, DataRow, MetadataHeader } from "../src/config/types";
 
-// The shortcuts on the per-value path (skip repeats, skip regexes, skip byte measuring, memoised dates,
-// integer-coded key search) must be invisible in the output. Each test aims at one shortcut's edge.
+// The per-value shortcuts must never change the output. Each test aims at the edge of one shortcut.
 
 const CONFIG: DatabaseConfig = { sqlDialect: "pgsql" };
 
 describe("getDataHeaders", () => {
     test("repeated values still count toward uniqueness ratios", async () => {
-        // 100 distinct of 1000 → categorical (10%); 950 of 1000 → pseudounique; neither unique.
+        // 100 distinct of 1000 is categorical (10%), 950 of 1000 is pseudounique, and neither is unique.
         const rows = Array.from({ length: 1000 }, (_, i) => ({ cat: `c${i % 100}`, near: `n${i % 950}`, uniq: `u${i}` }));
         const h = await getDataHeaders(rows, CONFIG);
         expect(h.cat).toMatchObject({ unique: false, pseudounique: false, categorical: true });

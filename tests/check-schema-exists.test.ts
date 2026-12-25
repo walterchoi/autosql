@@ -1,9 +1,6 @@
 import { Database } from "../src/db/database";
 
-// F10: checkSchemaExists must distinguish "the schema is absent" from "we could NOT
-// determine existence" (connectivity/auth). Previously any failure was masked as
-// { schema: false }, which would mislead a caller into creating a schema that already
-// exists or skipping one that does. White-box: stub runQuery, no live DB needed.
+// Reporting a connection or auth failure as "schema absent" would mislead a caller into creating or skipping it (F10).
 
 const CONFIG = { sqlDialect: "pgsql" as const, host: "localhost", user: "u", password: "p", database: "d" };
 

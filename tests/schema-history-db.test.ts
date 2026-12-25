@@ -2,10 +2,7 @@ import { DB_CONFIG, Database } from "./utils/testConfig";
 import { bootstrapSchemaHistoryTable, recordMigrationStart, recordMigrationSuccess } from "../src/helpers/schemaHistory";
 import type { MetadataHeader } from "../src/config/types";
 
-// Real-DB proof that recordMigrationStart returns a usable id. On MySQL the id came from a
-// separate `SELECT LAST_INSERT_ID()` runQuery that ran on a *different* pooled connection
-// (LAST_INSERT_ID is connection-scoped), so the id could be 0 and the history row was left
-// stuck at 'pending' with no drift baseline. It now runs in one connection-pinned transaction.
+// LAST_INSERT_ID() is connection-scoped: read on another connection it can be 0, leaving the row stuck at 'pending'.
 
 const TABLE = "schema_history_id_test";
 const PREV: MetadataHeader = { id: { type: "int" } };

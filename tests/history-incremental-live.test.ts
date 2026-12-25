@@ -1,17 +1,9 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
 
-// A2 live proof: row-level history must capture a before-image ONLY for rows the batch actually
-// changes — not for every row already in the table. The bug: the before-image query LEFT JOINed the
-// full target table against the staged batch with only a column-diff filter, so on an incremental
-// load every table row NOT in the batch (t2 all NULL → `col <=> NULL` TRUE) was recorded as a
-// "change" — unbounded history growth proportional to table size, not batch size. Fix: INNER JOIN.
-//
-// This test was impossible to fail before only because every prior history test staged the WHOLE
-// table; here we seed 3 rows and stage 1, so the buggy code would write 3 history rows and the fixed
-// code writes exactly 1.
+// A LEFT JOIN from the target would record every row missing from the batch as changed,
+// so history would grow with table size. Seeding 3 rows and staging 1 exposes that (A2).
 
-// SQL Server history is deferred (D-F); exercise the dialects that support it.
 Object.values(DB_CONFIG)
     .filter((config) => config.sqlDialect !== "sqlserver")
     .forEach((config) => {
@@ -66,7 +58,6 @@ Object.values(DB_CONFIG)
                 const db = Database.create(baseConfig);
                 await db.establishConnection();
                 try {
-                    // Seed: create the table + 3 rows. First load has no pre-existing rows, so no history.
                     const seed = await db.autoSQL(TABLE, [
                         { id: 1, val: 10 },
                         { id: 2, val: 20 },
@@ -74,25 +65,24 @@ Object.values(DB_CONFIG)
                     ]);
                     expect(seed.success).toBe(true);
 
-                    // Clear history to get a deterministic baseline regardless of seed behaviour.
+                    // Cleared so the count doesn't depend on what the seed load recorded.
                     await admin.runQuery({ query: `DELETE FROM ${histRef}`, params: [] });
                     expect(await count(histRef)).toBe(0);
 
-                    // Incremental batch: change ONLY id=2 (20 → 25). ids 1 and 3 are untouched and are
-                    // NOT in this batch — they must not be historised.
+                    // Only id=2 changes. Ids 1 and 3 are not in the batch, so they must get no history.
                     const inc = await db.autoSQL(TABLE, [{ id: 2, val: 25 }]);
                     expect(inc.success).toBe(true);
 
-                    expect(await valOf(2)).toBe(25); // the update applied
+                    expect(await valOf(2)).toBe(25);
 
-                    // The teeth: exactly one before-image (id=2, old val 20). The LEFT JOIN bug wrote 3.
+                    // A LEFT JOIN would write 3 here.
                     expect(await count(histRef)).toBe(1);
                     const hist = await admin.runQuery({
                         query: `SELECT ${qi("id")} AS id, ${qi("val")} AS val FROM ${histRef}`,
                         params: [],
                     });
                     expect(Number((hist.results![0] as any).id)).toBe(2);
-                    expect(Number((hist.results![0] as any).val)).toBe(20); // the BEFORE value
+                    expect(Number((hist.results![0] as any).val)).toBe(20); // the value before the update
                 } finally {
                     await db.closeConnection();
                 }
@@ -106,7 +96,6 @@ Object.values(DB_CONFIG)
                     expect(seed.success).toBe(true);
                     await admin.runQuery({ query: `DELETE FROM ${histRef}`, params: [] });
 
-                    // Same values → nothing changes → no before-image (INNER JOIN matches, diff is empty).
                     const again = await db.autoSQL(TABLE, [{ id: 1, val: 10 }, { id: 2, val: 20 }]);
                     expect(again.success).toBe(true);
                     expect(await count(histRef)).toBe(0);

@@ -43,8 +43,7 @@ describe("compareMetaData", () => {
     });
 
     test("Treats ambiguous renames (multiple columns with identical definitions) as drop+add", () => {
-        // col_a and col_b are both dropped; new_x and new_y both have the same definition.
-        // Cannot determine which is a rename of which, so both should be drop+add.
+        // With two identical definitions on each side there is no telling which is a rename of which, so both are drop+add.
         const oldMetaData: MetadataHeader = {
             col_a: { type: "varchar", length: 50, allowNull: false },
             col_b: { type: "varchar", length: 50, allowNull: false }
@@ -61,8 +60,7 @@ describe("compareMetaData", () => {
     });
 
     test("Renames unambiguous column even when another column has same definition on one side only", () => {
-        // col_a dropped, new_x added — both have definition A. col_b also has definition A but is retained.
-        // Only one dropped col matches one added col → unambiguous rename.
+        // Only one dropped column matches one added column, so the rename is unambiguous even though col_b looks the same.
         const oldMetaData: MetadataHeader = {
             col_a: { type: "int", length: 11, allowNull: false },
             col_b: { type: "int", length: 11, allowNull: false }
@@ -235,11 +233,10 @@ Object.values(DB_CONFIG).forEach((config) => {
             };
 
             const newMetaData: MetadataHeader = {
-                id: { type: "int", length: 11, allowNull: false } // Primary key removed
+                id: { type: "int", length: 11, allowNull: false }
             };
-            // THIS ONE
             const { changes: result } = compareMetaData(oldMetaData, newMetaData, dialectConfig);
-            expect(result.primaryKeyChanges).toEqual([]); // Ensures `id` is still primary
+            expect(result.primaryKeyChanges).toEqual([]); // `id` stays primary
         });
 
         test("Detects renamed primary key and updates accordingly", () => {
@@ -256,13 +253,8 @@ Object.values(DB_CONFIG).forEach((config) => {
             expect(result.renameColumns).toEqual([{ oldName: "id", newName: "uuid" }]);
         });
 
-        // `email` doesn't exist on the live table yet, so it's a brand-new column — R11 forces it
-        // nullable (existing rows have no value for it), and a PK column must be NOT NULL on every
-        // dialect. Widening onto it this same run would either fail the whole ALTER (existing rows
-        // violate the constraint) or, if the table happens to be empty, succeed but leave a live PK on
-        // a column that's nullable the moment a real NULL shows up. So this is deliberately NOT a
-        // detected change — it's deferred to a later run, once `email` is an established NOT NULL
-        // column (see "Widens onto an already-existing non-null column").
+        // A new column is forced nullable (R11) but a primary key must be NOT NULL,
+        // so widening onto `email` waits for a run where it already exists as NOT NULL.
         test("Does not widen onto a column that is new this run (would be forced nullable)", () => {
             const oldMetaData: MetadataHeader = {
                 id: { type: "int", length: 11, allowNull: false, primary: true }
@@ -291,10 +283,7 @@ Object.values(DB_CONFIG).forEach((config) => {
             const { changes: result, updatedMetaData } = compareMetaData(oldMetaData, newMetaData, dialectConfig);
             expect(result.primaryKeyChanges).toEqual(["id", "email"]);
             expect(result.primaryKeyExistedBefore).toBe(true);
-            // compareMetaData itself leaves `updatedMetaData` as-is (it doesn't know whether
-            // `updatePrimaryKey` is on) — the dialect layer flips the flag via
-            // `applyPendingPrimaryKeyFlags`, only when the ALTER actually runs. See
-            // pk-widen-keyless.test.ts for that gated behaviour end-to-end.
+            // compareMetaData can't see `updatePrimaryKey`, so the dialect layer sets the flag, and only when the ALTER runs.
             expect(updatedMetaData.email.primary).toBeFalsy();
         });
 
@@ -404,8 +393,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
               }
               const { changes: result } = compareMetaData(oldMetaData, newMetaData, dialectConfig);
-              // R11: a column added to an existing table is emitted nullable (existing rows have no
-              // value for it), even though it was inferred NOT NULL.
+              // Existing rows have no value for an added column, so it is nullable even when inferred NOT NULL (R11).
               expect(result.addColumns.email).toEqual({ ...newMetaData.email, allowNull: true })
               expect(result.modifyColumns).toEqual({})
               expect(result.primaryKeyChanges).toEqual([])

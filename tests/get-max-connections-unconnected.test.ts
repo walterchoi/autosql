@@ -1,9 +1,6 @@
 import { Database } from "../src/db/database";
 
-// getMaxConnections' fallback chain for when `this.connection` is genuinely absent — the exact
-// case the no-explicit-any work flagged as the reason these use a structural type instead of the
-// driver's own (possibly overconfident) one. Every existing test calls this AFTER
-// establishConnection(), so the "fields genuinely absent" branch was never exercised.
+// The pool fields don't exist before establishConnection(), whatever the driver's own types say.
 
 describe("getMaxConnections before establishConnection() — connection is null", () => {
     test("mysql falls back to 5", () => {
