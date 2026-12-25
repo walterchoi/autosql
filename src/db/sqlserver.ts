@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { Database, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
+import type { MssqlModule, MssqlPool, MssqlTransaction, MssqlType } from "./mssqlTypes";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
 import type { QueryInput, QueryWithParams, ColumnDefinition, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
 import { SQL_SERVER_CONFIG } from "./config/sqlServerConfig";
@@ -16,17 +17,9 @@ import { SchemaLockTimeoutError } from "../errors";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 
-// mssql ships no TypeScript types at all (no "types"/"typings" field, no .d.ts, no @types/mssql
-// package) — same "optional peer dependency, lazily require()'d" reasoning as the
-// no-require-imports exceptions for this driver, just one level up: there's nothing to import even
-// as a type. Used for the module namespace, connection/transaction/request objects it hands back,
-// and anything else that's genuinely the mssql driver's own untypeable shape.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type MssqlDriver = any;
-
 // Map an autosql local column type to the mssql bulk-copy type object (used to build the typed sql.Table
 // for request.bulk). `sql` is the mssql module. Anything unrecognised → NVARCHAR(MAX) (staging is text).
-function sqlServerBulkType(sql: MssqlDriver, meta: ColumnDefinition): MssqlDriver {
+function sqlServerBulkType(sql: MssqlModule, meta: ColumnDefinition): MssqlType {
     const t = (meta.type || "").toLowerCase();
     const len = typeof meta.length === "number" ? meta.length : undefined;
     const dec = typeof meta.decimal === "number" ? meta.decimal : undefined;
@@ -112,18 +105,23 @@ const REPEATABLE_STAGING_STATEMENTS = [
  * Parameters are named `@p0, @p1, ...` (zero-indexed, params-array order), matching the builders.
  */
 export class SqlServerDatabase extends Database {
-    // `declare` — no field is actually emitted here (the base class's constructor already sets
-    // `connection`); this only narrows the TYPE this subclass sees it as, back from the base's
-    // `unknown` to the (untypeable) mssql driver shape, so the many uncasted `this.connection.*`
-    // accesses below keep compiling.
-    protected declare connection: MssqlDriver;
-    private sql: MssqlDriver;
+    // `declare` emits no field (the base constructor sets `connection`); it only narrows the base's `unknown`.
+    protected declare connection: MssqlPool | null | undefined;
+    // Set by establishDatabaseConnection, before anything can reach a pool or a transaction.
+    private sql!: MssqlModule;
     private compatibilityLevel: Promise<number> | undefined;
-    private schemaLockTx: Map<string, MssqlDriver> = new Map();
+    private schemaLockTx: Map<string, MssqlTransaction> = new Map();
 
     constructor(config: DatabaseConfig) {
         super(config);
         this.autoSQLHandler = new AutoSQLHandler(this);
+    }
+
+    /** The live pool, connecting first when there isn't one. */
+    private async getPool(): Promise<MssqlPool> {
+        if (!this.connection) await this.establishConnection();
+        if (!this.connection) throw new Error("SQL Server connection was not established.");
+        return this.connection;
     }
 
     async establishDatabaseConnection(): Promise<void> {
@@ -131,7 +129,7 @@ export class SqlServerDatabase extends Database {
             // Lazy require, not a static import: mssql is an OPTIONAL peer dependency — a static
             // import would force every consumer to install all three drivers.
             // eslint-disable-next-line @typescript-eslint/no-require-imports
-            this.sql = require("mssql");
+            this.sql = require("mssql") as MssqlModule;
         } catch {
             throw new Error("Missing required dependency 'mssql'. Please install it to use SqlServerDatabase.");
         }
@@ -219,7 +217,7 @@ export class SqlServerDatabase extends Database {
         // TDS bulk-copy via mssql's `request.bulk` — same wire path as BULK INSERT, no server-side
         // file. Any failure here throws; bulkLoadStaging catches it and falls back to INSERT (spec-4 §3.5).
         const start = new Date();
-        if (!this.connection) await this.establishConnection();
+        const pool = await this.getPool();
         if (rows.length === 0) return { start, end: new Date(), duration: 0, success: true, affectedRows: 0 };
         if (!header) throw new Error("bulkLoadRows requires column metadata on SQL Server");
 
@@ -237,17 +235,17 @@ export class SqlServerDatabase extends Database {
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same unmapped-column case as above.
             tvp.rows.add(...row.map((v, i) => sqlServerBulkCoerce(v, header[columns[i]] || { type: "varchar" })));
         }
-        await new sql.Request(this.connection).bulk(tvp);
+        await new sql.Request(pool).bulk(tvp);
         const end = new Date();
         return { start, end, duration: end.getTime() - start.getTime(), success: true, affectedRows: rows.length };
     }
 
     // ---- Transaction hooks (mssql Transaction API) ----
 
-    protected async acquireConnection(): Promise<MssqlDriver> {
-        if (!this.connection) await this.establishConnection();
+    protected async acquireConnection(): Promise<MssqlTransaction> {
+        const pool = await this.getPool();
         // A not-yet-begun transaction. startTransaction() begins it; executeQuery binds requests to it.
-        return new this.sql.Transaction(this.connection);
+        return new this.sql.Transaction(pool);
     }
 
     public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
@@ -285,26 +283,26 @@ export class SqlServerDatabase extends Database {
                 && !/\b(insert|update|delete|merge|into|exec|execute|create|alter|drop|truncate)\b/i.test(query)));
     }
 
-    protected releaseConnection(_client: MssqlDriver): void {
+    protected releaseConnection(_client: MssqlTransaction): void {
         // mssql releases the underlying pooled connection on commit()/rollback(); nothing to do.
     }
 
-    protected destroyConnection(_client: MssqlDriver): void {
+    protected destroyConnection(_client: MssqlTransaction): void {
         // mssql transactions release their pooled connection on settle; there is no per-client handle to
         // destroy (A24). No-op — the pool manages connection health.
     }
 
-    public async startTransaction(client: MssqlDriver): Promise<void> {
+    public async startTransaction(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("startTransaction requires a pinned connection; use runTransaction().");
         await client.begin();
     }
 
-    public async commit(client: MssqlDriver): Promise<void> {
+    public async commit(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("commit requires a pinned connection; use runTransaction().");
         await client.commit();
     }
 
-    public async rollback(client: MssqlDriver): Promise<void> {
+    public async rollback(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("rollback requires a pinned connection; use runTransaction().");
         await client.rollback();
     }
@@ -322,10 +320,10 @@ export class SqlServerDatabase extends Database {
         if (!isValidSingleQuery(query)) {
             throw new Error("Each query in the transaction must be a single statement.");
         }
-        if (!this.connection) await this.establishConnection();
+        const pool = await this.getPool();
 
         // Syntax-check without executing (SET PARSEONLY validates the batch and returns nothing).
-        const request = this.connection.request();
+        const request = pool.request();
         try {
             await request.batch(`SET PARSEONLY ON; ${query}; SET PARSEONLY OFF;`);
             return { success: true };
@@ -348,14 +346,14 @@ export class SqlServerDatabase extends Database {
         return error;
     }
 
-    protected async executeQuery(queryOrParams: QueryInput, client?: MssqlDriver): Promise<{ rows: DataRow[]; affectedRows: number }> {
-        if (!this.connection) await this.establishConnection();
+    protected async executeQuery(queryOrParams: QueryInput, client?: MssqlTransaction): Promise<{ rows: DataRow[]; affectedRows: number }> {
+        const pool = await this.getPool();
 
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
         const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
 
         // Bind to the pinned transaction when running inside runTransaction; otherwise a pool request.
-        const request = client ? new this.sql.Request(client) : this.connection.request();
+        const request = client ? new this.sql.Request(client) : pool.request();
         // A string parameter is declared at its own length by default, so every batch of rows had a new
         // signature and SQL Server recompiled the statement each time. One fixed width reuses the plan.
         params.forEach((value: unknown, i: number) => {
@@ -374,7 +372,7 @@ export class SqlServerDatabase extends Database {
             const rows = result.recordset || [];
             const affectedRows = Array.isArray(result.rowsAffected)
                 ? result.rowsAffected.reduce((a: number, b: number) => a + b, 0)
-                : (result.rowsAffected ?? rows.length ?? 0);
+                : (result.rowsAffected ?? rows.length);
             return { rows, affectedRows };
         } catch (error) {
             throw this.normalizeError(error);
@@ -390,9 +388,9 @@ export class SqlServerDatabase extends Database {
     }
 
     public async acquireSchemaLock(table: string, timeoutSeconds: number): Promise<void> {
-        if (!this.connection) await this.establishConnection();
+        const pool = await this.getPool();
         const resource = this.getLockResource(table);
-        const tx = new this.sql.Transaction(this.connection);
+        const tx = new this.sql.Transaction(pool);
         await tx.begin();
         try {
             const request = new this.sql.Request(tx);
@@ -407,7 +405,7 @@ export class SqlServerDatabase extends Database {
                 "@LockOwner = 'Transaction', @LockTimeout = @timeout; " +
                 "SELECT @code AS code;"
             );
-            const code = Number(result?.recordset?.[0]?.code ?? 0);
+            const code = Number(result.recordset?.[0]?.code ?? 0);
             if (typeof code === "number" && code < 0) {
                 await tx.rollback().catch(() => {});
                 throw new SchemaLockTimeoutError(
@@ -506,8 +504,8 @@ export class SqlServerDatabase extends Database {
             const indexesToDrop = uniqueIndexesResult.results
                 .map((row) => normalizeResultKeys(row))
                 .filter((row) => row.columns)
-                .filter(({ columns }) => columns.split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name, "sqlserver")} ON ${schemaPrefix}${escapeIdentifier(table, "sqlserver")}`);
+                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
+                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "sqlserver")} ON ${schemaPrefix}${escapeIdentifier(table, "sqlserver")}`);
             if (indexesToDrop.length > 0) {
                 queries.push({ query: indexesToDrop.join("; ") + ";", params: [] });
             }
