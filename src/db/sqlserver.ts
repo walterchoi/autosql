@@ -12,7 +12,7 @@ import { SqlServerTableQueryBuilder } from "./queryBuilders/sqlserver/tableBuild
 import { SqlServerIndexQueryBuilder } from "./queryBuilders/sqlserver/indexBuilder";
 import { SqlServerInsertQueryBuilder } from "./queryBuilders/sqlserver/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { SchemaLockTimeoutError } from "../errors";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
@@ -407,20 +407,7 @@ export class SqlServerDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-            const schema = this.getConfig().schema;
-            const schemaPrefix = schema ? `${escapeIdentifier(schema, "sqlserver")}.` : "";
-            const indexesToDrop = uniqueIndexesResult.results
-                .map((row) => normalizeResultKeys(row))
-                .filter((row) => row.columns)
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "sqlserver")} ON ${schemaPrefix}${escapeIdentifier(table, "sqlserver")}`);
-            if (indexesToDrop.length > 0) {
-                queries.push({ query: indexesToDrop.join("; ") + ";", params: [] });
-            }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
 
         const alterQueries = SqlServerTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());

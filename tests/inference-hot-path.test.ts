@@ -38,7 +38,7 @@ describe("getDataHeaders", () => {
     test("byte length, not character length, decides key eligibility and text promotion", async () => {
         const cfg = { ...CONFIG, maxKeyLength: 100 };
         const long = await getDataHeaders([{ v: "a".repeat(60) }, { v: "語".repeat(50) }], cfg);
-        expect(long.v).toMatchObject({ length: 60, unique: false }); // 150 bytes > 100
+        expect(long.v).toMatchObject({ length: 60, unique: undefined }); // 150 bytes > 100
         const short = await getDataHeaders([{ v: "a".repeat(60) }, { v: "語".repeat(33) }], cfg);
         expect(short.v.unique).toBe(true); // 99 bytes
         const text = await getDataHeaders([{ v: "語".repeat(30000) }], CONFIG);

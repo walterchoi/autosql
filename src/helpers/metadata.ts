@@ -67,7 +67,7 @@ export function fillColumnDefaults(schema: MetadataHeader): MetadataHeader {
         const filled: ColumnDefinition = {
             length: 0,
             allowNull: false,
-            unique: false,
+            unique: undefined,
             index: false,
             pseudounique: false,
             primary: false,
@@ -291,7 +291,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         // Key limits are in bytes, so a 200-character multibyte (CJK/emoji) value can still exceed one.
         const keyByteLen = Math.max(metaData[column].length, metaDataInterim[column].byteLength);
         if(keyByteLen > (databaseConfig.maxKeyLength || DEFAULTS.maxKeyLength) && metaData[column].unique) {
-            metaData[column].unique = false
+            metaData[column].unique = undefined;
         }
         if(metaData[column].type === 'varchar' && metaData[column].length > (databaseConfig.maxVarcharLength || DEFAULTS.maxVarcharLength)) {
             metaData[column].type = 'text'
@@ -481,7 +481,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         // the key, or widen an explicit composite one.
         const explicitKey = (effectivePrimaryKey?.length ?? 0) > 0;
         if (validatedConfig.inferUnique === false || (validatedConfig.inferAdditionalUniques === false && explicitKey)) {
-            for (const column in metaData) metaData[column].unique = false;
+            for (const column in metaData) if (metaData[column].unique) metaData[column].unique = undefined;
         }
 
         return metaData;
@@ -533,6 +533,12 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
     const newPrimaryKeys: string[] = [];
     let primaryKeyChanges: string[] = [];
     const renamedPrimaryKeys: { oldName: string; newName: string }[] = [];
+
+    // A repeat in one column of a composite unique proves nothing about the combination.
+    const inCompositeUnique = (column: string): boolean => {
+        const name = oldHeaders[column].uniqueName;
+        return !!name && Object.keys(oldHeaders).some(other => other !== column && oldHeaders[other].uniqueName === name);
+    };
 
     for (const oldColumnName of Object.keys(oldHeaders)) {
         if (!newHeaders.hasOwnProperty(oldColumnName)) {
@@ -635,7 +641,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 modified = true;
             }
 
-            if (oldColumn.unique && !newColumn.unique) {
+            if (oldColumn.unique && newColumn.unique === false && !inCompositeUnique(columnName)) {
                 noLongerUnique.push(columnName);
             }
 

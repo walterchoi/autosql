@@ -9,6 +9,7 @@ export interface ColumnDefinition {
   type: string | null;
   length?: number;
   allowNull?: boolean;
+  /** False means duplicates were seen. Leave it unset when unknown, or a real constraint could be dropped. */
   unique?: boolean;
   /** From introspection, never guessed: MySQL names a unique after its column, so an invented name breaks `DROP INDEX`. */
   uniqueName?: string;
@@ -139,7 +140,7 @@ export interface DatabaseConfig {
       excludeKeyCandidates?: string[];
       /** Default 0 (always infer). Under about ten rows nearly every column looks unique. */
       minRowsForKeyInference?: number;
-      /** Default true. Set false when one batch can't prove uniqueness. Wins over `inferAdditionalUniques`. */
+      /** Default false: a column that is distinct in one load may repeat in the next. False wins over `inferAdditionalUniques`. */
       inferUnique?: boolean;
       /** Default true. Set false for composite keys: a stray `UNIQUE(id)` on MySQL lets an upsert overwrite another key's row. */
       inferAdditionalUniques?: boolean;

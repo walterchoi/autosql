@@ -5,7 +5,7 @@ import type * as mysql2 from "mysql2/promise";
 import { Database } from "./database";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
@@ -340,8 +340,6 @@ export class MySQLDatabase extends Database {
             alterTableChanges = alterTableChangesOrOldHeaders;
         }
         const queries: QueryInput[] = [];
-        const schema = this.getConfig().schema;
-        const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
 
         if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
 
@@ -352,26 +350,7 @@ export class MySQLDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-        
-            const uniqueIndexes = uniqueIndexesResult.results
-                .map(row => normalizeResultKeys(row))
-                .filter(row => row.columns);
-        
-            const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "mysql")}`);
-        
-            if (indexesToDrop.length > 0) {
-                queries.push({
-                    query: `ALTER TABLE ${schemaPrefix}${escapeIdentifier(table, "mysql")} ${indexesToDrop.join(", ")};`,
-                    params: []
-                });
-            }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
         
         const alterQueries = MySQLTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());

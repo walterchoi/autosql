@@ -220,7 +220,7 @@ export const PostgresTableQueryBuilder = {
                     CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS IS_NULLABLE,
                     CASE
                         WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisprimary) THEN 'PRIMARY'
-                        WHEN EXISTS (SELECT 1 FROM pg_constraint pc WHERE pc.conrelid = c.oid AND a.attnum = ANY(pc.conkey) AND pc.contype = 'u') THEN 'UNIQUE'
+                        WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisunique AND pi.indpred IS NULL) THEN 'UNIQUE'
                         WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND NOT pi.indisunique AND NOT pi.indisprimary) THEN 'INDEX'
                     END AS COLUMN_KEY,
                     (

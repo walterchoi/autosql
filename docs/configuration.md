@@ -43,8 +43,8 @@ const db = Database.create({
 - `pseudoUnique?: number` — % of values that must be unique to be considered pseudo-unique. Defaults to `0.9` (90%).
 - `categorical?: number` — % of values that must repeat to be considered categorical. Defaults to `0.2` (20%).
 - `autoIndexing?: boolean` — automatically add indexes on create/alter. Defaults to `true`.
-- `inferUnique?: boolean` — infer `UNIQUE` constraints from 100%-distinct columns at `CREATE TABLE`. Defaults to `true`. Turning it off doesn't affect primary-key, index, or pseudo-unique prediction.
-- `inferAdditionalUniques?: boolean` — also infer uniques beside an explicit `primaryKey`, and on an existing table. Defaults to `true`. Set `false` for composite keys such as `(tenant, id)`, where a stray `UNIQUE(id)` would let MySQL's upsert overwrite another tenant's row (uniques already on a table are kept either way). `inferUnique: false` wins over this.
+- `inferUnique?: boolean` — add a `UNIQUE` constraint at `CREATE TABLE` to every column whose values are all different. Defaults to `false` (`true` before 4.0), because values that differ in one load can repeat in the next. Primary-key and index prediction don't depend on it.
+- `inferAdditionalUniques?: boolean` — only matters with `inferUnique: true`: also infer uniques beside an explicit `primaryKey`, and on an existing table. Defaults to `true`. Set `false` for composite keys such as `(tenant, id)`, where a stray `UNIQUE(id)` would let MySQL's upsert overwrite another tenant's row (uniques already on a table are kept either way).
 - `decimalMaxLength?: number` — cap on inferred decimal scale. No hard default: a decimal keeps the full scale the data needs, up to the dialect's limit (MySQL 30, SQL Server 38, Postgres 16383), so precision is never silently lost. Values beyond a configured cap are rounded **with a warning** (or see `decimalToVarchar`).
 - `decimalToVarchar?: boolean` — when a decimal exceeds the scale cap, store the column as `varchar` (exact text) instead of rounding. Defaults to `false`.
 - `maxKeyLength?: number` — excludes columns longer than this from indexes/primary keys. Defaults to `255`.

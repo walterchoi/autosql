@@ -53,8 +53,9 @@ export const PostgresIndexQueryBuilder = {
 
     getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput {
         const schemaPrefix = schema ? `${q(schema)}.` : "";
+        // Only one of the two exists: a constraint owns its index, but CREATE UNIQUE INDEX makes no constraint.
         return {
-          query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP CONSTRAINT ${q(indexName)};`,
+          query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP CONSTRAINT IF EXISTS ${q(indexName)}; DROP INDEX IF EXISTS ${schemaPrefix}${q(indexName)};`,
           params: []
         };
     },
@@ -73,7 +74,7 @@ export const PostgresIndexQueryBuilder = {
             JOIN pg_namespace n ON n.oid = t.relnamespace
             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
             WHERE t.relname = $1
-            AND ix.indisunique = true
+            AND ix.indisunique = true AND NOT ix.indisprimary
         `;
 
         const params = [table];

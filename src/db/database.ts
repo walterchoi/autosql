@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
 import type { QueryInput, QueryWithParams, DatabaseConfig, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
-import { validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
+import { normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
@@ -96,6 +96,18 @@ export abstract class Database {
     public log(msg: string): void { this.config.logger?.log?.(msg); }
     public warn(msg: string): void { this.config.logger?.warn?.(msg); }
     public error(msg: string): void { this.config.logger?.error?.(msg); }
+
+    /** Only single-column uniques: a repeated value breaks those for certain, but not a composite one. */
+    protected async getDropDuplicatedUniquesQueries(table: string, columns: string[]): Promise<QueryInput[]> {
+        const result = await this.runQuery(this.getUniqueIndexesQuery(table));
+        if (!result.success || !result.results) {
+            throw new Error(`Failed to fetch unique indexes for table ${table}: ${result.error ?? "unknown error"}`);
+        }
+        return result.results
+            .map(row => normalizeResultKeys(row))
+            .filter(row => columns.includes(row.columns as string))
+            .map(row => this.getDropUniqueConstraintQuery(table, row.index_name as string));
+    }
 
     /** Otherwise a change held back by an opt-in flag that defaults to false would go unnoticed (R9). */
     protected warnBlockedSchemaChanges(table: string, changes: AlterTableChanges): void {

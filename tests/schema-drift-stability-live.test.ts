@@ -38,7 +38,11 @@ Object.values(DB_CONFIG)
                     await admin.runQuery({ query: `DROP TABLE IF EXISTS ${r}`, params: [] }).catch(() => {});
                 }
             }
-            beforeEach(async () => { await dropAll(); });
+            // An earlier run's baseline describes a table that no longer exists.
+            beforeEach(async () => {
+                await dropAll();
+                await admin.runQuery({ query: `DELETE FROM ${qi("test_schema")}.${qi("autosql_schema_history")} WHERE table_name = '${TABLE}'`, params: [] });
+            });
 
             test("re-ingesting unchanged data twice does NOT false-positive drift", async () => {
                 const db = Database.create(baseConfig);
@@ -60,8 +64,8 @@ Object.values(DB_CONFIG)
                 const db = Database.create(baseConfig);
                 await db.establishConnection();
                 try {
-                    const first = await db.autoSQL(TABLE, rows);
-                    expect(first.success).toBe(true);
+                    // Creating a table records no baseline yet, so drift only shows from the second load on.
+                    for (let i = 0; i < 2; i++) expect((await db.autoSQL(TABLE, rows)).success).toBe(true);
 
                     await admin.runQuery({ query: `ALTER TABLE ${ref} ADD ${qi("sneaky")} INT`, params: [] });
 

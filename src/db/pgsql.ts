@@ -13,7 +13,7 @@ import { PostgresTableQueryBuilder } from "./queryBuilders/pgsql/tableBuilder";
 import { PostgresIndexQueryBuilder } from "./queryBuilders/pgsql/indexBuilder";
 import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = PGSQL_CONFIG
@@ -348,26 +348,7 @@ export class PostgresDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-        
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-        
-            const uniqueIndexes = uniqueIndexesResult.results
-                .map(row => normalizeResultKeys(row))
-                .filter(row => row.columns);
-        
-            const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name as string, "pgsql")}`);
-        
-                if (indexesToDrop.length > 0) {
-                    queries.push({
-                        query: indexesToDrop.join("; ") + ";",
-                        params: []
-                    });
-                }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
         const alterQueries = PostgresTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);

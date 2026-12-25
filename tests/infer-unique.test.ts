@@ -3,11 +3,11 @@ import { getMetaData, getDataHeaders, compareMetaData, restrictInferredUniques }
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 
 // A stray UNIQUE(id) beside PRIMARY KEY (conn, id) makes MySQL's ON DUPLICATE KEY UPDATE overwrite another
-// connection's row. Both options default to true, and false opts out.
+// connection's row, so uniques are only inferred when asked for (since 4.0).
 
 const mk = (d: string, extra: Partial<DatabaseConfig> = {}) =>
     Database.create({ sqlDialect: d as any, host: "h", user: "u", password: "p", database: "d", schema: "s", ...extra }) as any;
-const cfg = (d: string, extra: Partial<DatabaseConfig> = {}): DatabaseConfig => ({ sqlDialect: d as any, ...extra });
+const cfg = (d: string, extra: Partial<DatabaseConfig> = {}): DatabaseConfig => ({ sqlDialect: d as any, inferUnique: true, ...extra });
 const createSql = (d: string, meta: MetadataHeader) => mk(d).getCreateTableQuery("t", meta).map((q: any) => q.query).join("\n");
 const uniques = (meta: MetadataHeader) => Object.keys(meta).filter(c => meta[c].unique);
 const primaries = (meta: MetadataHeader) => Object.keys(meta).filter(c => meta[c].primary).sort();
@@ -20,13 +20,19 @@ const ROWS = [
 ];
 
 describe.each(["mysql", "pgsql"])("inferUnique / inferAdditionalUniques on a new table (%s)", (d) => {
-    test("defaults with a primary key still infer uniques (unchanged)", async () => {
+    test("by default no uniques are inferred, with or without a key", async () => {
+        for (const key of [["conn", "id"], undefined]) {
+            expect(uniques(await getMetaData({ sqlDialect: d as any }, ROWS, key))).toEqual([]);
+        }
+    });
+
+    test("inferUnique: true with a primary key infers uniques", async () => {
         const meta = await getMetaData(cfg(d), ROWS, ["conn", "id"]);
         expect(uniques(meta)).toEqual(expect.arrayContaining(["id", "name", "code"]));
         expect(createSql(d, meta)).toMatch(/UNIQUE/i);
     });
 
-    test("defaults on a keyless table still infer uniques (unchanged)", async () => {
+    test("inferUnique: true on a keyless table infers uniques", async () => {
         const meta = await getMetaData(cfg(d), ROWS);
         expect(uniques(meta)).toEqual(expect.arrayContaining(["id", "name", "code"]));
         expect(primaries(meta)).toEqual(["id"]);
@@ -119,7 +125,7 @@ describe("restrictInferredUniques (existing table)", () => {
         expect(restrictInferredUniques(inferred, {}, cfg("mysql", NO_EXTRA))).toBe(inferred);
     });
 
-    test("no-op with defaults", () => {
+    test("no-op when additional uniques are allowed", () => {
         expect(restrictInferredUniques(inferred, current, cfg("mysql"))).toBe(inferred);
     });
 

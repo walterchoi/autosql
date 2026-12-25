@@ -4,6 +4,11 @@
 > If you run overlapping loads into one table, or use `bulkLoad` on MySQL or SQL Server, read the first three bug
 > fixes. Figures and method: `docs/performance.md`.
 
+### ⚠️ Behavior changes
+- **`inferUnique` now defaults to `false`.** autosql no longer adds a `UNIQUE` constraint to every column whose values
+  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row. The
+  primary key is chosen as before, and existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
+
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
   table rows × load rows: 1,000 rows into a 100,000-row MySQL table took 42 s and now takes 0.15 s.
@@ -27,6 +32,10 @@
   autosql sent the rows again without knowing whether the first try had been saved. Such a load now fails with
   `errorCode: 'AUTOSQL_COMMIT_UNKNOWN'`: check the table before you retry. The per-row fallback no longer re-sends these
   rows or lists them as rejected. Loads that update on a key still retry by themselves.
+- **`dropUniqueConstraints` could drop a constraint that nothing had broken**, on MySQL and SQL Server with
+  `inferUnique: false`. It also never worked on Postgres or on SQL Server constraints. Now only repeated values in a
+  single-column constraint cause a drop, and it works on all three. Loads into a table with a unique column no longer log
+  a false duplicate warning or a false `schemaHistory` entry.
 - **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
   host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
   NULL. **Data loaded this way may need reloading.** The server now converts the values itself.

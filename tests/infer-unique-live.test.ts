@@ -13,7 +13,7 @@ Object.values(DB_CONFIG)
             const TABLE = "infer_unique_test";
             const ref = `${qi("test_schema")}.${qi(TABLE)}`;
             const tempRef = `${qi("test_schema")}.${qi("temp_staging__" + TABLE)}`;
-            const defaultConfig = { ...config, schema: "test_schema", useWorkers: false, addTimestamps: false };
+            const defaultConfig = { ...config, schema: "test_schema", useWorkers: false, addTimestamps: false, inferUnique: true };
             const baseConfig = { ...defaultConfig, inferAdditionalUniques: false };
             let db: Database;
 
@@ -53,7 +53,7 @@ Object.values(DB_CONFIG)
                 expect((r.results ?? []).map((row: any) => row.c)).toEqual(["A", "B"]);
             });
 
-            test("defaults are unchanged: a primary key still gets inferred uniques beside it", async () => {
+            test("inferUnique: true gives a primary key inferred uniques beside it", async () => {
                 const dflt = Database.create(defaultConfig);
                 await dflt.establishConnection();
                 try {
@@ -87,7 +87,7 @@ Object.values(DB_CONFIG)
             });
 
             test("existing table: a unique already on the table is kept", async () => {
-                // A new keyless table still infers `email` as unique by default.
+                // inferAdditionalUniques: false still lets a new keyless table infer `email`.
                 expect((await db.autoSQL(TABLE, [{ id: 1, email: "a@x.io" }, { id: 2, email: "b@x.io" }])).success).toBe(true);
                 expect((await liveMeta()).email.unique).toBe(true);
                 const before = await uniqueConstraintCount();

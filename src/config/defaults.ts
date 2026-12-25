@@ -11,7 +11,7 @@ export const DEFAULTS = {
     preferCompositeKeys: false,
     extendHintWithUniqueId: false,
     minRowsForKeyInference: 0,
-    inferUnique: true,
+    inferUnique: false,
     inferAdditionalUniques: true,
     insertType: "UPDATE",
     insertStack: 100,
