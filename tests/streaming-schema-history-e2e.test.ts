@@ -1,3 +1,4 @@
+import { createStagingStamp } from "../src/helpers/stagingNames";
 import { AutoSQLHandler, AutoSQLStreamHandle } from "../src/db/autosql";
 import { computeChecksum, detectSchemaDrift, getSchemaAt } from "../src/helpers/schemaHistory";
 import { SchemaDriftError } from "../src/errors";
@@ -576,10 +577,11 @@ describe("orphan cleanup", () => {
     });
 
     test("valid orphan found → db.warn called + runTransaction DROP called", async () => {
+        const leftover = `autosql_stream__users__${createStagingStamp(Date.now() - 25 * 3600 * 1000)}`;
         const db = makeDb();
         (db.runQuery as jest.Mock).mockImplementation((q: { query: string; params?: any[] }) => {
             if (q.query.includes("information_schema.tables")) {
-                return Promise.resolve(ok({ results: [{ table_name: "autosql_stream__users__deadbeef" }] }));
+                return Promise.resolve(ok({ results: [{ table_name: leftover }] }));
             }
             return defaultRunQuery(q);
         });
@@ -588,7 +590,7 @@ describe("orphan cleanup", () => {
         expect(db.warn).toHaveBeenCalled();
         const calls = (db.runTransaction as jest.Mock).mock.calls as any[][];
         const queries = calls.flatMap((args) => args[0]).map((q: any) => q.query as string);
-        expect(queries.some((q) => q.includes("DROP TABLE") && q.includes("autosql_stream__users__deadbeef"))).toBe(true);
+        expect(queries.some((q) => q.includes("DROP TABLE") && q.includes(leftover))).toBe(true);
     });
 
     test("keepOrphanedStagingTables:true → information_schema NOT queried", async () => {

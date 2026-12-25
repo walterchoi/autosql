@@ -22,7 +22,7 @@ await stream.abort();
 
 ## How it works
 
-1. **`openStream(table, schema?, primaryKey?, opts?)`** — runs a connectivity check and cleans up any orphaned staging tables from previous crashed runs (configurable with `keepOrphanedStagingTables`). Pass `opts.sessionKey` for a staging table that survives between runs — see [Resuming a stream across runs](#resuming-a-stream-across-runs).
+1. **`openStream(table, schema?, primaryKey?, opts?)`** — runs a connectivity check and drops per-run staging tables over 24 hours old, left by crashed runs (configurable with `keepOrphanedStagingTables`). Pass `opts.sessionKey` for a staging table that survives between runs — see [Resuming a stream across runs](#resuming-a-stream-across-runs).
 2. **`write(chunk)`** — on the first call, creates an all-text (`LONGTEXT` / `TEXT`) staging table unique to this run. Each subsequent call appends rows to it.
 3. **`end()`** — reads all staged rows, infers the schema with `getMetaData`, applies any necessary DDL via `configureTables`, then issues a bulk `INSERT … SELECT` with dialect-specific type casts. If the bulk merge fails, a per-row fallback fires — failed rows trigger a schema widening pass before each retry round (up to `streamMaxRetries`). The staging table is then dropped in the `finally` block — except for a resumable stream whose rows did not reach the target, which keeps its table so the run can be retried.
 4. **`abort()`** — drops the staging table without merging. Safe to call even if `write()` was never called.
@@ -96,7 +96,7 @@ Other behaviour worth knowing:
   Widening respects **`safeMode`** — the existing switch for whether autosql performs DDL at all. With `safeMode: true` there is no DDL to widen with, so an unknown column is refused loudly rather than silently dropped. A per-run (keyless) stream also keeps the refusal: its column set came from its own first chunk moments earlier, so an unknown key there is a caller inconsistency, not source drift across runs.
 - ⚠ **Retrying `end()` is only safely idempotent under `insertType: 'UPDATE'` with a primary key**, where the merge upserts. Under `'INSERT'`, or with no primary key, a retry re-sends rows that the per-row fallback had already landed before failing, duplicating them in the target. If you can't guarantee a key, treat a failed `end()` as needing reconciliation rather than a blind retry.
 - **Inference sees every staged row.** `end()` re-reads the whole staging table, so types and lengths are inferred from the full accumulated dataset — not just the resumed run's chunk.
-- **Orphan cleanup leaves session-keyed tables alone**, including other session keys' tables for the same target. Only per-run staging tables are swept.
+- **Orphan cleanup leaves session-keyed tables alone**, including other session keys' tables for the same target. Only per-run staging tables over 24 hours old are swept.
 - ⚠ **One writer per session key.** autosql does not serialise writers; two concurrent streams sharing a key both append and duplicate rows at merge.
 - ⚠ **Lifetime is the caller's responsibility for now.** A table that survives between runs also survives a connection being deleted or a sync being abandoned, which is storage in your warehouse that nothing will reclaim. Call `abort()` when you retire a session. A built-in session registry and sweeper is planned.
 

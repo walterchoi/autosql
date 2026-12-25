@@ -83,11 +83,13 @@ describe("generateSafeConstraintName output is always escapable (C7 §1)", () =>
 // The base name fits, and only the derived staging name overflows.
 describe("derived staging names enforce the identifier limit (C7 §2)", () => {
     const mk = (d: "mysql" | "pgsql") => Database.create({ sqlDialect: d, host: "h", user: "u", password: "p", database: "db", schema: "s" });
-    test("mysql: a 55-char base (legal alone) overflows temp_staging__ (69>64) and throws", () => {
-        expect(() => mk("mysql").getCreateTempTableQuery("t".repeat(55))).toThrow(/exceeds the .* identifier limit/i);
+    test.each(["mysql", "pgsql"] as const)("%s: a long base is shortened to fit instead of failing the load", (d) => {
+        expect(() => mk(d).getCreateTempTableQuery("t".repeat(63))).not.toThrow();
+        expect(() => mk(d).getCreateTempTableQuery("é".repeat(31))).not.toThrow();
     });
-    test("pgsql: a 58-char base overflows the staging name (72>63 bytes) and throws", () => {
-        expect(() => mk("pgsql").getCreateTempTableQuery("t".repeat(58))).toThrow(/exceeds the .* identifier limit/i);
+    test("two long names sharing a start still get different staging tables", () => {
+        const staged = (t: string) => JSON.stringify(mk("pgsql").getCreateTempTableQuery(t)).match(/temp_staging__\w+/)![0];
+        expect(staged("t".repeat(60) + "a")).not.toBe(staged("t".repeat(60) + "b"));
     });
     test("pgsql: a 48-char base stays under the limit — no false reject", () => {
         expect(() => mk("pgsql").getCreateTempTableQuery("t".repeat(48))).not.toThrow();

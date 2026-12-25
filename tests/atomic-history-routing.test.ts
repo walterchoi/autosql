@@ -15,6 +15,7 @@ function stubPipeline(db: any) {
     h.staging.insertStagingTables = jest.fn().mockResolvedValue(undefined);
     h.staging.resolveConflicts = jest.fn().mockResolvedValue(undefined);
     h.staging.removeStagingTables = jest.fn().mockResolvedValue(undefined);
+    h.staging.sweepExpiredStagingTables = jest.fn().mockResolvedValue(undefined);
     h.staging.insertFromStagingTablesAtomic = jest.fn().mockResolvedValue([{ success: true }]);
     h.staging.insertFromStagingTables = jest.fn().mockResolvedValue([{ success: true }]);
     h.history.configureHistoryTables = jest.fn().mockResolvedValue([]);
@@ -29,8 +30,9 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
         const inp = input();
         await h.strategy.load({ insertInput: inp, table: "t", label: "test" });
 
-        expect(h.history.configureHistoryTables).toHaveBeenCalledWith(inp);
-        expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(inp, [], { perRowFallback: false });
+        const staged = [{ ...inp[0], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
+        expect(h.history.configureHistoryTables).toHaveBeenCalledWith(staged);
+        expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(staged, [], { perRowFallback: false });
         expect(h.history.insertHistory).not.toHaveBeenCalled();
         expect(h.staging.insertFromStagingTables).not.toHaveBeenCalled();
     });
@@ -41,8 +43,9 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
         const inp = input();
         await h.strategy.load({ insertInput: inp, table: "t", label: "test" });
 
-        expect(h.history.configureHistoryTables).toHaveBeenCalledWith(inp);
-        expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(inp, [], { perRowFallback: false });
+        const staged = [{ ...inp[0], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
+        expect(h.history.configureHistoryTables).toHaveBeenCalledWith(staged);
+        expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(staged, [], { perRowFallback: false });
         expect(h.history.insertHistory).not.toHaveBeenCalled();
     });
 });

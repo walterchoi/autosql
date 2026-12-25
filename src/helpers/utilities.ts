@@ -2,6 +2,7 @@ import { DEFAULTS, DEFAULT_LENGTHS, MYSQL_MAX_ROW_SIZE, POSTGRES_MAX_ROW_SIZE, M
 import type { DatabaseConfig, MetadataHeader, DialectConfig, AlterTableChanges, supportedDialects, SqlizeRule, QueryResult, DataRow, ColumnDefinition } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import crypto from 'crypto';
+import { fitTableName } from './stagingNames';
 export function isObject(val: unknown): boolean {
     return val !== null && typeof val === "object";
 }
@@ -959,7 +960,7 @@ export function getNextTableName(tableName: string): string {
 };
 
 export function getTempTableName(tableName: string, stagingPrefix = "temp_staging__"): string {
-    return tableName.startsWith(stagingPrefix) ? tableName : `${stagingPrefix}${tableName}`;
+    return tableName.startsWith(stagingPrefix) ? tableName : `${stagingPrefix}${fitTableName(tableName, stagingPrefix.length)}`;
 }
 
 export function getTrueTableName(tableName: string, stagingPrefix = "temp_staging__", historyTableSuffix = "__history"): string {

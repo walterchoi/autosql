@@ -160,9 +160,9 @@ Warnings about irrecoverable changes (dropped columns, nullable changes) are alw
 
 ## Table naming
 
-Change these only if your schema already has real tables using the default prefix/suffix — autosql identifies its own throwaway staging tables by `stagingPrefix` (they skip primary-key reconciliation and are dropped after each run), so don't name a real target table with it.
+Change these only if your schema already has real tables using the default prefix/suffix — autosql identifies its own throwaway staging tables by `stagingPrefix` (they skip primary-key reconciliation, and are dropped after each run or, if the load was killed, once they are 24 hours old), so don't name a real target table with it.
 
-- `stagingPrefix?: string` — prefix for auto-created staging tables. Defaults to `"temp_staging__"`.
+- `stagingPrefix?: string` — prefix for auto-created staging tables. Defaults to `"temp_staging__"`. A run id follows it, so overlapping loads never share a table.
 - `historyTableSuffix?: string` — suffix for auto-created history tables. Defaults to `"__history"`.
 
 ## Logging
@@ -183,7 +183,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 
 - `streamingStagingPrefix?: string` — prefix for per-run stream staging tables. Defaults to `"autosql_stream__"`.
 - `streamMaxRetries?: number` — max per-row widening retry rounds after a bulk merge failure. Defaults to `3`.
-- `keepOrphanedStagingTables?: boolean` — skip orphaned stream staging table cleanup on `openStream`. Defaults to `false`.
+- `keepOrphanedStagingTables?: boolean` — never drop staging tables left behind by killed loads and streams. Defaults to `false`: those over 24 hours old are dropped by the next load or stream into the same table. Turn it on if a load can run longer than 24 hours.
 
 ## TLS & SSH
 

@@ -1,5 +1,6 @@
 import { AutoSQLStreamHandle } from "../src/db/autosql";
-import { buildStreamStagingTableName, isAutosqlStreamTable, buildMergeFromStreamQuery } from "../src/helpers/streamHelpers";
+import { buildStreamStagingTableName, isExpiredStreamTable, buildMergeFromStreamQuery } from "../src/helpers/streamHelpers";
+import { createStagingStamp } from "../src/helpers/stagingNames";
 import type { MetadataHeader, DatabaseConfig, QueryWithParams } from "../src/config/types";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 
@@ -9,22 +10,15 @@ describe("stream staging table naming", () => {
             .toBe("autosql_stream__users__a1b2c3d4");
     });
 
-    test("isAutosqlStreamTable identifies correctly formed names", () => {
-        expect(isAutosqlStreamTable("autosql_stream__users__a1b2c3d4", "users", "autosql_stream__")).toBe(true);
-    });
-
-    test("isAutosqlStreamTable rejects wrong prefix", () => {
-        expect(isAutosqlStreamTable("other__users__a1b2c3d4", "users", "autosql_stream__")).toBe(false);
-    });
-
-    test("isAutosqlStreamTable rejects suffix that is not 8 hex chars", () => {
-        expect(isAutosqlStreamTable("autosql_stream__users__ZZZZZZZZ", "users", "autosql_stream__")).toBe(false);
-        expect(isAutosqlStreamTable("autosql_stream__users__a1b2c3", "users", "autosql_stream__")).toBe(false);
-        expect(isAutosqlStreamTable("autosql_stream__users__a1b2c3d4e5", "users", "autosql_stream__")).toBe(false);
-    });
-
-    test("isAutosqlStreamTable rejects wrong table name", () => {
-        expect(isAutosqlStreamTable("autosql_stream__orders__a1b2c3d4", "users", "autosql_stream__")).toBe(false);
+    test("isExpiredStreamTable rejects a wrong prefix, table, stamp or age", () => {
+        const now = Date.now(), stamp = createStagingStamp(now - 25 * 3600 * 1000);
+        const check = (name: string) => isExpiredStreamTable(name, "users", "autosql_stream__", now);
+        expect(check(`autosql_stream__users__${stamp}`)).toBe(true);
+        expect(check(`other__users__${stamp}`)).toBe(false);
+        expect(check(`autosql_stream__orders__${stamp}`)).toBe(false);
+        expect(check(`autosql_stream__users__${stamp}0`)).toBe(false);
+        expect(check("autosql_stream__users__a1b2c3d4")).toBe(false);
+        expect(check(`autosql_stream__users__${createStagingStamp(now)}`)).toBe(false);
     });
 });
 

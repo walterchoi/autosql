@@ -1,8 +1,9 @@
+import { createStagingStamp } from "../src/helpers/stagingNames";
 import { AutoSQLHandler } from "../src/db/autosql";
 import {
     buildResumableStagingTableName,
-    isResumableStreamTable,
-    isAutosqlStreamTable,
+    buildStreamStagingTableName,
+    isExpiredStreamTable,
 } from "../src/helpers/streamHelpers";
 
 function makeMockDb(listedTables: string[], dropCalls: string[], stagingColumns: string[] = []) {
@@ -48,11 +49,9 @@ describe("resumable stream staging naming", () => {
         expect(weird).toMatch(/^autosql_stream__users__rs_[0-9a-f]{8}$/);
     });
 
-    test("a resumable table is recognised as such, and NOT as a per-run orphan", () => {
+    test("a resumable table never counts as a leftover, however old", () => {
         const name = buildResumableStagingTableName("users", "autosql_stream__", "conn-1");
-        expect(isResumableStreamTable(name, "users", "autosql_stream__")).toBe(true);
-        expect(isAutosqlStreamTable(name, "users", "autosql_stream__")).toBe(false);
-        expect(isResumableStreamTable("autosql_stream__users__deadbeef", "users", "autosql_stream__")).toBe(false);
+        expect(isExpiredStreamTable(name, "users", "autosql_stream__", Date.now() + 1e12)).toBe(false);
     });
 });
 
@@ -61,13 +60,14 @@ describe("resumable stream staging guards", () => {
         const resumable = buildResumableStagingTableName("users", "autosql_stream__", "conn-1");
         const other = buildResumableStagingTableName("users", "autosql_stream__", "conn-2");
         const dropCalls: string[] = [];
-        const db = makeMockDb([resumable, other, "autosql_stream__users__deadbeef"], dropCalls);
+        const leftover = buildStreamStagingTableName("users", "autosql_stream__", createStagingStamp(Date.now() - 25 * 3600 * 1000));
+        const db = makeMockDb([resumable, other, leftover], dropCalls);
         const handler = new AutoSQLHandler(db);
 
         await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
 
         const dropped = dropCalls.join(" | ");
-        expect(dropped).toContain("deadbeef");       // leftover from a crashed run
+        expect(dropped).toContain(leftover);       // leftover from a crashed run
         expect(dropped).not.toContain(resumable);    // the table a resume will adopt
         expect(dropped).not.toContain(other);        // another session's load in progress on the same target
     });

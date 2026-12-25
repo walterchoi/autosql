@@ -236,7 +236,7 @@ export interface DatabaseConfig {
       rejectedRowsTable?: string;
       /** Default: same as `schema`. */
       rejectedRowsSchema?: string;
-      /** Default false: orphans are dropped when the next stream to the same table opens. */
+      /** Default false: leftovers over 24 hours old are dropped by the next load or stream into the same table. */
       keepOrphanedStagingTables?: boolean;
 
       /** Default `"temp_staging__"`. */

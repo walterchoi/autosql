@@ -23,8 +23,7 @@ import {
     generateRunId,
     buildStreamStagingTableName,
     buildResumableStagingTableName,
-    isAutosqlStreamTable,
-    isResumableStreamTable,
+    isExpiredStreamTable,
     buildStagingColumnsQuery,
     isStagingMetaColumn,
     buildDropStreamStagingTableQuery,
@@ -1087,30 +1086,28 @@ export class AutoSQLHandler {
     }
 
     async _cleanupOrphanedStreamTables(table: string, prefix: string): Promise<void> {
-        const config = this.db.getConfig();
-        const dialect = config.sqlDialect;
-        const schema = config.schema || config.database || '';
-        const pattern = `${prefix}${table}__%`;
-        const q = dialect === 'mysql'
-            ? { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE ?`, params: [schema, pattern] }
-            : dialect === 'sqlserver'
-            ? { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = @p0 AND table_name LIKE @p1`, params: [schema, pattern] }
-            : { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name LIKE $2`, params: [schema, pattern] };
+        // Session tables outlive their run, so isExpiredStreamTable never matches them.
+        await this.dropLeftoverTables(prefix, name =>
+            isExpiredStreamTable(name, table, prefix) && !this.activeStreamStagingTables.has(name));
+    }
 
-        const result = await this.db.runQuery(q);
+    /** Never throws: a leftover table must not fail the load that found it. */
+    async dropLeftoverTables(prefix: string, isLeftover: (name: string) => boolean): Promise<void> {
+        const config = this.db.getConfig();
+        const schema = config.schema || config.database || '';
+        const [p1, p2] = config.sqlDialect === 'mysql' ? ['?', '?'] : config.sqlDialect === 'sqlserver' ? ['@p0', '@p1'] : ['$1', '$2'];
+        const result = await this.db.runQuery({
+            query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ${p1} AND table_name LIKE ${p2}`,
+            params: [schema, `${prefix}%`]
+        });
         if (!result.success || !result.results?.length) return;
 
         for (const row of result.results) {
             const name = (row.table_name || row.TABLE_NAME) as string;
-            // Session tables outlive their run: dropping one would break a later resume or another key's load.
-            if (isResumableStreamTable(name, table, prefix)) continue;
-            if (!isAutosqlStreamTable(name, table, prefix)) continue;
-            if (this.activeStreamStagingTables.has(name)) continue; // a live stream on this instance, not an orphan
-            this.db.warn(`autoSQLStream: dropping orphaned stream staging table '${name}' from a previous crashed run.`);
-            const dropQ = buildDropStreamStagingTableQuery(name, config);
-            await this.db.runTransaction([dropQ]).catch((e: unknown) => {
-                this.db.error(`Failed to drop orphaned stream staging table '${name}': ${e instanceof Error ? e.message : String(e)}`);
-            });
+            if (!isLeftover(name)) continue;
+            this.db.warn(`autosql: dropping staging table '${name}', left behind by a load that stopped more than 24 hours ago.`);
+            const dropped = await this.db.runTransaction([buildDropStreamStagingTableQuery(name, config)]);
+            if (!dropped.success) this.db.error(`Failed to drop leftover staging table '${name}': ${dropped.error ?? "unknown error"}`);
         }
     }
 }

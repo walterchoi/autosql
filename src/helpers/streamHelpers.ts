@@ -1,25 +1,20 @@
 import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
 import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
+import { createStagingStamp, fitTableName, isExpiredStagingStamp } from './stagingNames';
 
 export function generateRunId(): string {
-    return crypto.randomBytes(4).toString('hex');
+    return createStagingStamp();
 }
 
 export function buildStreamStagingTableName(table: string, prefix: string, runId: string): string {
-    return `${prefix}${table}__${runId}`;
+    return `${prefix}${fitTableName(table, prefix.length + 2 + runId.length)}__${runId}`;
 }
 
-export function orphanPattern(table: string, prefix: string): string {
-    return `${prefix}${table}__%`;
-}
-
-/** The 8-hex suffix check stops cleanup from matching a user table that merely shares the prefix. */
-export function isAutosqlStreamTable(tableName: string, table: string, prefix: string): boolean {
-    const expected = `${prefix}${table}__`;
-    if (!tableName.startsWith(expected)) return false;
-    const suffix = tableName.slice(expected.length);
-    return /^[0-9a-f]{8}$/.test(suffix);
+/** Never matches a session table, which is meant to outlive its run, or a pre-4.0 name, which carries no time. */
+export function isExpiredStreamTable(name: string, table: string, prefix: string, now?: number): boolean {
+    const runId = name.slice(name.lastIndexOf('__') + 2);
+    return name === buildStreamStagingTableName(table, prefix, runId) && isExpiredStagingStamp(runId, now);
 }
 
 const RESUMABLE_MARKER = 'rs_';
@@ -28,13 +23,6 @@ const RESUMABLE_MARKER = 'rs_';
 export function buildResumableStagingTableName(table: string, prefix: string, sessionKey: string): string {
     const hash = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 8);
     return `${prefix}${table}__${RESUMABLE_MARKER}${hash}`;
-}
-
-/** Orphan cleanup skips these: outliving a run is normal. Explicit, so it survives isAutosqlStreamTable's regex changing. */
-export function isResumableStreamTable(tableName: string, table: string, prefix: string): boolean {
-    const expected = `${prefix}${table}__${RESUMABLE_MARKER}`;
-    if (!tableName.startsWith(expected)) return false;
-    return /^[0-9a-f]{8}$/.test(tableName.slice(expected.length));
 }
 
 /** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
@@ -210,22 +198,6 @@ export function buildDropStreamStagingTableQuery(
 ): QueryInput {
     const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, config.sqlDialect)}`;
     return { query: `DROP TABLE IF EXISTS ${tableRef}`, params: [] };
-}
-
-export function buildOrphanSearchQuery(
-    table: string,
-    prefix: string,
-    config: DatabaseConfig
-): QueryInput {
-    const schema = config.schema || config.database || '';
-    const pattern = orphanPattern(table, prefix);
-    const where = config.sqlDialect === 'mysql' ? '? AND table_name LIKE ?'
-        : config.sqlDialect === 'sqlserver' ? '@p0 AND table_name LIKE @p1'
-        : '$1 AND table_name LIKE $2';
-    return {
-        query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ${where}`,
-        params: [schema, pattern]
-    };
 }
 
 const MYSQL_NUMERIC = ['int', 'bigint', 'smallint', 'tinyint', 'mediumint'];

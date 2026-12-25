@@ -20,6 +20,7 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
             : jest.fn().mockResolvedValue(undefined),
         insertFromStagingTables: jest.fn().mockResolvedValue([{ success: true }]),
         removeStagingTables,
+        sweepExpiredStagingTables: jest.fn().mockResolvedValue(undefined),
     };
     const history: any = { insertHistory: jest.fn().mockResolvedValue(undefined) };
     const handler: any = {};
@@ -34,7 +35,8 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
         const { strategy, ctx, staging } = makeStrategy({ resolveConflictsThrows: boom });
 
         await expect(strategy.load(ctx)).rejects.toThrow("resolveConflicts boom");
-        expect(staging.removeStagingTables).toHaveBeenCalledWith(ctx.insertInput);
+        expect(staging.removeStagingTables).toHaveBeenCalledWith(staging.prepareStagingTables.mock.calls[0][0]);
+        expect(staging.sweepExpiredStagingTables).not.toHaveBeenCalled();
     });
 
     test("a cleanup failure on top of a load failure does NOT swallow the original error", async () => {
@@ -54,6 +56,18 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
         const { strategy, ctx, staging } = makeStrategy();
         const result = await strategy.load(ctx);
         expect(result).toEqual([{ success: true }]);
-        expect(staging.removeStagingTables).toHaveBeenCalledWith(ctx.insertInput);
+        expect(staging.removeStagingTables).toHaveBeenCalledWith(staging.prepareStagingTables.mock.calls[0][0]);
+        expect(staging.sweepExpiredStagingTables).toHaveBeenCalledTimes(1);
+    });
+
+    test("every load gets its own staging prefix, shared by all its tables", async () => {
+        const { strategy, staging } = makeStrategy();
+        const ctx: LoadContext = { insertInput: [{ table: "a" } as any, { table: "b" } as any], table: "a", label: "autoSQL" };
+        await strategy.load(ctx);
+        await strategy.load(ctx);
+        const [first, second] = staging.prepareStagingTables.mock.calls.map((c: any) => c[0].map((i: any) => i.stagingPrefix));
+        expect(first[0]).toBe(first[1]);
+        expect(first[0]).toMatch(/^temp_staging__[0-9a-z]{6}[0-9a-f]{6}__$/);
+        expect(second[0]).not.toBe(first[0]);
     });
 });

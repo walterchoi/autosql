@@ -1,7 +1,8 @@
-## [3.3.0] - 2026-12-25
+## [4.0.0] - Unreleased
 
-> **Performance, security and data-safety fixes.** One new option, no default changes in autosql itself. If you use
-> `bulkLoad` on MySQL or SQL Server, read the first two bug fixes. Figures and method: `docs/performance.md`.
+> **Performance, security and data-safety fixes.** Includes everything planned for 3.3.0, which was never published.
+> If you run overlapping loads into one table, or use `bulkLoad` on MySQL or SQL Server, read the first three bug
+> fixes. Figures and method: `docs/performance.md`.
 
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
@@ -14,6 +15,14 @@
 - **Cheaper introspection, type inference, value conversion and composite-key search.**
 
 ### 🐛 Bug Fixes
+- **Overlapping loads into one table could lose or duplicate rows and still report success.** They shared one staging
+  table. Each load now gets its own, named `temp_staging__<run id>__<table>`. Long table names are shortened to fit
+  instead of failing the load. SQL Server loads take about 10% longer (15-25 ms), because it plans each new table name
+  afresh.
+- **Opening a stream could drop another process's live stream** into the same table. Leftover staging tables from loads
+  and streams are now dropped only once they are 24 hours old, so a load that runs longer than that can lose its staging
+  table. Set `keepOrphanedStagingTables` to turn the cleanup off. Tables left by 3.x are never dropped automatically,
+  because an older version may still be using them.
 - **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
   host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
   NULL. **Data loaded this way may need reloading.** The server now converts the values itself.

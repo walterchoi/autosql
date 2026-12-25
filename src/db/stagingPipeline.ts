@@ -3,12 +3,14 @@ import type { Database } from "./database";
 import type { InsertInput, QueryResult, QueryInput, AlterTableChanges } from "../config/types";
 import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
+import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
 /** Holds the handler because table configuration and direct insert are worker-dispatched. */
 export class StagingPipeline {
     private handler: AutoSQLHandler;
     private db: Database;
+    private sweptTables = new Set<string>();
 
     constructor(handler: AutoSQLHandler, db: Database) {
         this.handler = handler;
@@ -20,9 +22,7 @@ export class StagingPipeline {
         const uniqueTables = Array.from(new Set(insertInput.map(input => input.table)));
 
         const stagingQueries: QueryInput[][] = uniqueTables.map(table => {
-            // A crashed run's leftover would make CREATE TABLE IF NOT EXISTS reuse its stale schema.
-            const tempTableName = getTempTableName(table, stagingPrefix);
-            return [this.db.getDropTableQuery(tempTableName), this.db.getCreateTempTableQuery(table, stagingPrefix)];
+            return [this.db.getCreateTempTableQuery(table, stagingPrefix)];
         });
         const allCreateResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingQueries);
 
@@ -108,6 +108,19 @@ export class StagingPipeline {
 
         throwIfFailedResults(allDropResults, "table drop queries")
         return allDropResults
+    }
+
+    /** Drops what killed loads left behind. Best-effort, and once per table, because it costs a catalog query. */
+    async sweepExpiredStagingTables(insertInput: InsertInput[]): Promise<void> {
+        const config = this.db.getConfig();
+        if (config.keepOrphanedStagingTables) return;
+        const prefix = config.stagingPrefix ?? DEFAULTS.stagingPrefix;
+        for (const table of new Set(insertInput.map(input => input.table))) {
+            const swept = JSON.stringify([config.schema ?? config.database ?? "", table]);
+            if (this.sweptTables.has(swept)) continue;
+            this.sweptTables.add(swept);
+            await this.handler.dropLeftoverTables(prefix, name => isExpiredLoadStagingTable(name, table, prefix));
+        }
     }
 
     async resolveConflicts(insertInput: InsertInput[]): Promise<void> {
