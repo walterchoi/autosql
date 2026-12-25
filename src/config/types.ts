@@ -328,6 +328,8 @@ export interface InsertInput {
   previousMetaData: AlterTableChanges | MetadataHeader | null,
   comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader },
   runQuery?: boolean,
+  /** Set by `preview()`: nothing may be written, not even the best-effort steps `runQuery: false` still runs. */
+  dryRun?: boolean,
   insertType?: "UPDATE" | "INSERT",
   stagingPrefix?: string,
   historyTableSuffix?: string

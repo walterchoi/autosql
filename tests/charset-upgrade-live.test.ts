@@ -45,7 +45,7 @@ const EMOJI = "party 🎉 中文 café";
     });
 
     afterAll(async () => {
-        for (const t of ["charset_baseline_test", "charset_upgrade_test"]) {
+        for (const t of ["charset_baseline_test", "charset_upgrade_test", "charset_preview_test"]) {
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref("temp_staging__" + t)}`, params: [] }).catch(() => {});
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref(t)}`, params: [] }).catch(() => {});
         }
@@ -58,6 +58,17 @@ const EMOJI = "party 🎉 中文 café";
         // Without upgradeCharset the column stays utf8mb3 and rejects the emoji.
         const res = await db.autoSQL(TABLE, [{ id: 1, name: EMOJI }]);
         expect(res.success).toBe(false);
+        expect(await columnCharset(TABLE, "name")).toBe("utf8mb3");
+    });
+
+    test("preview reports the conversion but does not run it", async () => {
+        const TABLE = "charset_preview_test";
+        await createLegacyTable(TABLE);
+        const previewDb = Database.create({ ...mysqlConfig!, schema: "test_schema", useWorkers: false, upgradeCharset: true });
+        await previewDb.establishConnection();
+        const preview = await previewDb.preview(TABLE, [{ id: 1, name: "x" }], undefined, ["id"]);
+        await previewDb.closeConnection();
+        expect(preview.tables[0].ddl.some(q => /CONVERT TO CHARACTER SET/.test(q))).toBe(true);
         expect(await columnCharset(TABLE, "name")).toBe("utf8mb3");
     });
 

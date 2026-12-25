@@ -2,6 +2,7 @@ import { buildCompensatingDDL } from "../src/helpers/compensatingDDL";
 import type { AlterTableChanges, MetadataHeader, QueryWithParams } from "../src/config/types";
 import { MYSQL_CONFIG } from "../src/db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../src/db/config/pgsqlConfig";
+import { SQL_SERVER_CONFIG } from "../src/db/config/sqlServerConfig";
 
 const asQWP = (q: any) => q as QueryWithParams;
 
@@ -18,7 +19,7 @@ const EMPTY_CHANGES: AlterTableChanges = {
 const EMPTY_META: MetadataHeader = {};
 
 describe("buildCompensatingDDL — MySQL", () => {
-    test("emits DROP COLUMN IF EXISTS for each added column", () => {
+    test("leaves added columns in place and says so: another writer may have added and filled them", () => {
         const changes: AlterTableChanges = {
             ...EMPTY_CHANGES,
             addColumns: {
@@ -27,11 +28,9 @@ describe("buildCompensatingDDL — MySQL", () => {
             },
         };
         const { queries, warnings } = buildCompensatingDDL("users", changes, EMPTY_META, MYSQL_CONFIG);
-        expect(warnings).toHaveLength(0);
-        expect(queries).toHaveLength(1);
-        expect(asQWP(queries[0]).query).toMatch(/DROP COLUMN IF EXISTS `phone`/);
-        expect(asQWP(queries[0]).query).toMatch(/DROP COLUMN IF EXISTS `notes`/);
-        expect(asQWP(queries[0]).query).toMatch(/ALTER TABLE `users`/);
+        expect(queries).toHaveLength(0);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/phone, notes.*left in place/);
     });
 
     test("emits MODIFY COLUMN back to previousType for modified columns", () => {
@@ -99,7 +98,7 @@ describe("buildCompensatingDDL — MySQL", () => {
     test("includes schema prefix in generated queries", () => {
         const changes: AlterTableChanges = {
             ...EMPTY_CHANGES,
-            addColumns: { status: { type: "varchar", length: 50 } },
+            modifyColumns: { status: { type: "varchar", previousType: "int", length: 50 } },
         };
         const { queries } = buildCompensatingDDL("orders", changes, EMPTY_META, MYSQL_CONFIG, "mydb");
         expect(asQWP(queries[0]).query).toMatch(/ALTER TABLE `mydb`\.`orders`/);
@@ -131,9 +130,8 @@ describe("buildCompensatingDDL — MySQL", () => {
             dropColumns: ["legacy"],
         };
         const { queries, warnings } = buildCompensatingDDL("events", changes, updatedMeta, MYSQL_CONFIG);
-        // rename + modify + drop of the added column
-        expect(queries.length).toBeGreaterThanOrEqual(3);
-        expect(warnings).toHaveLength(1); // from dropColumns, which is not reversed
+        expect(queries.map(q => /CHANGE|MODIFY/.exec(asQWP(q).query)?.[0])).toEqual(["CHANGE", "MODIFY"]);
+        expect(warnings).toHaveLength(2); // the dropped column and the added one, neither reversed
     });
 
     test("all generated queries have empty params array", () => {
@@ -152,6 +150,11 @@ describe("buildCompensatingDDL — MySQL", () => {
 });
 
 describe("buildCompensatingDDL — PostgreSQL", () => {
+    test("returns no queries for SQL Server either, whose DDL is also transactional", () => {
+        const changes: AlterTableChanges = { ...EMPTY_CHANGES, modifyColumns: { a: { type: "varchar", previousType: "int", length: 5 } } };
+        expect(buildCompensatingDDL("tbl", changes, EMPTY_META, SQL_SERVER_CONFIG).queries).toHaveLength(0);
+    });
+
     test("returns no queries for PostgreSQL (transactional DDL handles rollback)", () => {
         const changes: AlterTableChanges = {
             ...EMPTY_CHANGES,

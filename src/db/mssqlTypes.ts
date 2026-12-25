@@ -27,7 +27,7 @@ export interface MssqlTransaction {
 export interface MssqlTable {
     create: boolean;
     columns: { add(name: string, type: MssqlType, options: { nullable: boolean }): unknown };
-    rows: { add(...values: (string | number | boolean | Date | null)[]): unknown };
+    rows: { add(...values: (string | null)[]): unknown };
 }
 
 export interface MssqlPool {
@@ -44,13 +44,5 @@ export interface MssqlModule {
     Table: new (name: string) => MssqlTable;
     MAX: number;
     Int: MssqlType;
-    BigInt: MssqlType;
-    SmallInt: MssqlType;
-    Float: MssqlType;
-    Bit: MssqlType;
-    Date: MssqlType;
-    Time: MssqlType;
-    DateTime2: MssqlType;
-    Decimal(precision: number, scale: number): MssqlType;
     NVarChar(length: number): MssqlType;
 }
