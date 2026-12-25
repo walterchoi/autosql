@@ -84,6 +84,7 @@ export class MySQLDatabase extends Database {
                 // `ssl: false` == omitting it (plaintext/driver default); only truthy `ssl` is threaded.
                 // mysql2 rejects `ssl: true`, so normalise it to `{}`.
                 ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
+                ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
                 ...(this.config.sshStream ? { stream: this.config.sshStream } : {})
             });
             return Promise.resolve();

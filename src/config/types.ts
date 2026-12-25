@@ -451,6 +451,12 @@ export interface DatabaseConfig {
         rejectUnauthorized?: boolean;
         servername?: string;
       };
+      /**
+       * MySQL only. Let `mysql2` 3.26+ fetch the server's RSA key over an unencrypted connection, which
+       * `caching_sha2_password` logins without TLS need. Unset = the driver's default (refused from 3.26).
+       * Prefer `ssl`; see docs/security.md.
+       */
+      allowPublicKeyRetrieval?: boolean;
 
       sshConfig?: SSHKeys;
       sshStream?: ClientChannel | null;

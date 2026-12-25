@@ -190,6 +190,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 Config fields are listed here; full behavior (including the least-privilege/BYOD guarantees) is in [Security & safe operation](security.md).
 
 - `ssl?: boolean | { ca?, cert?, key?, rejectUnauthorized?, servername? }` — TLS for the driver connection.
+- `allowPublicKeyRetrieval?: boolean` — MySQL only, for `caching_sha2_password` logins without TLS on `mysql2` 3.26+. See [Security](security.md#mysql-logins-without-tls).
 - `sshConfig?: SSHKeys`, `sshStream?: ClientChannel | null`, `sshClient?: SSHClient` — SSH tunnel.
 
 ## Metadata Format

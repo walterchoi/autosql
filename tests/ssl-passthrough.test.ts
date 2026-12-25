@@ -55,6 +55,22 @@ describe("ssl passthrough", () => {
         });
     });
 
+    // mysql2 3.26+ refuses to fetch the server's RSA key without TLS unless told to. Weakening that must be
+    // the caller's explicit choice, so an unset option must not reach the driver at all.
+    describe("MySQL allowPublicKeyRetrieval", () => {
+        const poolCfg = async (extra: object) => {
+            mysqlCreatePool.mockClear();
+            await (Database.create({ sqlDialect: "mysql", ...base, ...extra }) as any).establishDatabaseConnection();
+            return mysqlCreatePool.mock.calls[0][0];
+        };
+        test.each([true, false])("%s is passed through", async (value) => {
+            expect((await poolCfg({ allowPublicKeyRetrieval: value })).allowPublicKeyRetrieval).toBe(value);
+        });
+        test("omitted → left to the driver", async () => {
+            expect("allowPublicKeyRetrieval" in (await poolCfg({}))).toBe(false);
+        });
+    });
+
     // §5 — `ssl: false` is treated the same as omitting it (plaintext), NOT passed to the driver.
     describe("§5 ssl:false == omit (no ssl key)", () => {
         test("mysql: ssl:false → no ssl key", async () => {
