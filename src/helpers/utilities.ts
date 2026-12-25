@@ -892,9 +892,10 @@ function normalizeDateValue(strValue: string, columnType: string, sourceTimeZone
 }
 
 // A separate function because no-base-to-string rejects String() on an `unknown` narrowed in the same scope.
-// An object in a non-JSON column still becomes "[object Object]".
+// SQL Server's JSON columns read back as text, so objects arrive here from the second load on.
 function stringifyValue(value: unknown): string {
-    return String(value);
+    const text = Array.isArray(value) ? "[object Array]" : String(value);
+    return text.startsWith("[object ") && typeof value === "object" ? JSON.stringify(value) : text;
 }
 
 interface CompiledRule { regex: RegExp; replace: string }

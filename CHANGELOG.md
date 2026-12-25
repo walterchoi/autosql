@@ -92,6 +92,8 @@
 - **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
 - **JavaScript `Date` values failed to load.**
 - **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
+- **SQL Server stored nested objects as `[object Object]` from the second load on**, and so did any database for an object
+  going into a text column. **Such rows need reloading.** They are now stored as JSON, and one too long for its column fails.
 - **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
 - **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
 - **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because
