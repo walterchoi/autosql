@@ -81,6 +81,9 @@
   columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
   fraction, where `10:00:00.75` used to be rounded up to the next second.
 - **`'\N'` was read as null but stored as text.** It is now stored as null.
+- **A caller's `primaryKey` could gain an extra column.** `['day', 'campaign']` also took in `channel`, although the first two
+  were already unique, so a corrected `channel` was stored as a new row. Columns are now added only when they are needed.
+- **The load that added or widened a key with `updatePrimaryKey` didn't use it yet**, so it failed on rows already stored.
 - **`runAudit` stored MySQL times in the host's time zone**, not UTC, and its warning said a failed load had succeeded.
 - **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
 - **JavaScript `Date` values failed to load.**

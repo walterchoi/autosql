@@ -4,7 +4,7 @@ import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
+import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
 import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError } from "../errors";
@@ -496,6 +496,7 @@ export class AutoSQLHandler {
 
         if (currentMetaData) {
             initialComparedMetaData  = compareMetaData(currentMetaData, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
+            if (explicitKey) applyKeyChange(initialComparedMetaData, this.db.getConfig());
             changes = initialComparedMetaData .changes;
             mergedMetaData = initialComparedMetaData.updatedMetaData;
             this.db.updateTableMetadata(table, mergedMetaData, "metaData");

@@ -234,6 +234,10 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             );
 
             const isUnique = createUniquenessChecker(data ?? []);
+            // A caller's key that already works needs nothing added: an extra column would turn corrections into new rows.
+            if (!selectedPrimaryKey && hasRequiredHint && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
+                selectedPrimaryKey = [...requiredPrimaryKeys];
+            }
             if (!selectedPrimaryKey && data && data.length > 0) {
                 const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
                 for (let i = 1; i <= cap1; i++) {

@@ -38,3 +38,9 @@ describe("the guessed key of a new table", () => {
         expect((await keyOf(table, data.map(row => Object.fromEntries(Object.entries(row).reverse())))).split("+").sort().join("+")).toBe(expected);
     });
 });
+
+test("a caller's key that is already unique gets no extra column", async () => {
+    const data = rows(28, i => ({ day: `d${i % 14}`, campaign: `c${Math.floor(i / 14)}`, channel: i % 3 ? "web" : "app", clicks: i }));
+    const meta = await getMetaData({ sqlDialect: "mysql" }, data, ["day", "campaign"], "daily_ads");
+    expect(Object.keys(meta).filter(column => meta[column].primary)).toEqual(["day", "campaign"]);
+});

@@ -719,6 +719,11 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
     };
 }
 
+/** For the load that makes the change: it must merge on the key the table is about to have. */
+export function applyKeyChange(compared: { changes: AlterTableChanges; updatedMetaData: MetadataHeader }, config: DatabaseConfig): void {
+    if (config.updatePrimaryKey && !config.safeMode) applyPendingPrimaryKeyFlags(compared.updatedMetaData, compared.changes.primaryKeyChanges);
+}
+
 /** Mutates its input. Call ONLY when the PK ALTER is really being applied; `compareMetaData` explains why. */
 export function applyPendingPrimaryKeyFlags(metaData: MetadataHeader, primaryKeyChanges: string[]): MetadataHeader {
     for (const col of primaryKeyChanges) {
