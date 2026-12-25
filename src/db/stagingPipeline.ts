@@ -7,6 +7,7 @@ import { COMMIT_UNKNOWN } from "../errors";
 import { driverErrorCode } from "./database";
 import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
 import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
+import { keysOf } from "../helpers/chooseKey";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
@@ -340,6 +341,11 @@ export class StagingPipeline {
 
         for (let i = 0; i < allResults.length; i++) {
             if (allResults[i]?.success) continue;
+            // Without a key nothing is updated, so there is no history to keep in step with.
+            if (keysOf(insertInput[i].comparedMetaData?.updatedMetaData ?? insertInput[i].metaData).length === 0) {
+                allResults[i] = (await this.handler['degradation'].applyStagingPerRowFallback([insertInput[i]], [allResults[i]]))[0];
+                continue;
+            }
             allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], historyByTable.get(insertInput[i].table));
         }
         return allResults;

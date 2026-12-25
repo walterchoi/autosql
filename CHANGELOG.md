@@ -7,8 +7,8 @@
 
 ### ⚠️ Behavior changes
 - **`inferUnique` now defaults to `false`.** autosql no longer adds a `UNIQUE` constraint to every column whose values
-  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row. The
-  primary key is chosen as before, and existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
+  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row.
+  Existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
 - **A row only ever updates the row with its own primary key.** On MySQL, a new row that shared any other unique value with
   a stored row overwrote it. On Postgres, a load without a key silently dropped such rows. Both now fail with the
   database's duplicate-key error, or go to `rejectedRowsTable` if you set one, as SQL Server already did. **Loads that
@@ -30,9 +30,13 @@
   key later. Its driver returns `BIGINT` values as text (`'1'`). An existing key that is too small now fails with the steps
   to widen it.
 - **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
-- **The guessed key of a new table is better.** `id` or the table's own id (`order_id` or `orderId` in `orders`) wins, whatever
-  the column order. An amount, quantity or time is never the key by itself. A later load uses the table's key instead of
-  guessing again, and warns if it updates rows on a guessed key that seems to identify something else. Existing keys stay.
+- **A new table gets a guessed key only if a column surely identifies a row:** `id`, the table's own id (`order_id` or
+  `orderId` in `orders`), or `uuid`/`guid`. An owner's id (`account_id`, `tenant_id`) joins it, and so does an id with one
+  value throughout the first load. Other guesses, such as `customer_id` in `orders` or `date` + `campaign`, overwrote
+  rows. **Such a table now has no key: a corrected or re-sent row is added beside the old one**, and `warnings` suggests
+  the key to pass. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
+- **`autoSplit` refuses a table without a key**, because its parts couldn't be joined again. History is skipped for one, with
+  a warning, where it used to fail the load.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.

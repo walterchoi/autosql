@@ -1,6 +1,7 @@
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { isStrongKey } from "./keyNames";
+import { chooseKey, keysOf, withKey } from "./chooseKey";
+import { isOwnerId, isStrongKey } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
 
@@ -9,7 +10,14 @@ const SQL_SERVER_KEY_CHARACTERS = 450;
 
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like. */
 export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string): MetadataHeader {
-    if (!existing) return fitNewTable(inferred, data, config, primaryKey ?? config.primaryKey);
+    const given = primaryKey ?? config.primaryKey ?? [];
+    // Asking for combinations accepts the guess as it is.
+    const trustGuess = given.length > 0 || config.preferCompositeKeys === true;
+    if (!existing) {
+        const key = trustGuess ? keysOf(inferred) : chooseKey(inferred, data, config, table);
+        if (key.length === 0) warnKeyless(keysOf(inferred), config, table);
+        return fitNewTable(withKey(inferred, key), data, config, given);
+    }
 
     for (const [column, order] of Object.entries(config.columnDateOrders ?? {})) {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the table may lack the column
@@ -22,16 +30,32 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         }
     }
     const kept = keepBlankColumns(inferred, data, existing, config);
-    const keys = Object.keys(existing).filter(column => existing[column].primary);
-    if (keys.length === 0 || (primaryKey ?? config.primaryKey)?.length) return kept;
+    if (given.length > 0) return kept;
+    const keys = keysOf(existing);
+    if (keys.length === 0 && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
 
+    const empty = keys.filter(key => !existing[key].autoIncrement && data.some(row => (row[key] ?? null) === null));
+    if (empty.length > 0) {
+        config.logger?.warn?.(`${empty.map(key => `"${key}"`).join(" and ")} ${empty.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but some rows have no value for it, and a key can't be empty. If it doesn't identify a row, create the table again with the right primaryKey.`);
+    }
     // dwh_created_at marks a table autosql made, whose key it may have guessed.
-    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && !keys.some(key => existing[key].autoIncrement || isStrongKey(key, table))) {
+    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && keys.length > 0 && !keys.some(key => existing[key].autoIncrement || isStrongKey(key, table))) {
         config.logger?.warn?.(`Rows with the same ${keys.join(" + ")} replace each other in '${table ?? "this table"}'. If you didn't choose that key, autosql guessed it, and nothing in its name says it identifies a row. Pass primaryKey to confirm or correct it.`);
     }
     // One load can't show that the table's key is wrong, so it isn't guessed again.
-    if (config.updatePrimaryKey) return kept;
-    return Object.fromEntries(Object.entries(kept).map(([column, definition]) => [column, { ...definition, primary: keys.includes(column) }]));
+    // Nor is a missing key added: stored rows may already repeat it.
+    if (!config.updatePrimaryKey || keys.length === 0) return withKey(kept, keys);
+    if (trustGuess) return kept;
+    const found = chooseKey(kept, data, config, table, true);
+    return withKey(kept, [...keys, ...found.filter(column => isOwnerId(column, table) || !keys.some(key => isStrongKey(key, table)))]);
+}
+
+function warnKeyless(suggested: string[], config: DatabaseConfig, table?: string): void {
+    if (config.autoIndexing === false || config.surrogateKey || config.insertType === "INSERT") return;
+    const advice = suggested.length > 0
+        ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}`
+        : "If you know which columns identify a row, pass them as primaryKey";
+    config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row is stored beside the old one. ${advice}, with updatePrimaryKey: true once the table exists.`);
 }
 
 const looksDecimal = (data: DataRow[], column: string) =>

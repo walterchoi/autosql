@@ -19,6 +19,7 @@ import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { fitToTable } from "../helpers/fitToTable";
+import { keysOf } from "../helpers/chooseKey";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -245,9 +246,9 @@ export class AutoSQLHandler {
                 const { currentMetaData, tableExists: exists } = await this.fetchTableMetadata(table);
                 tableExists = exists;
 
+                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig(), undefined, table);
                 // The surrogate key must match the existing table, which is only known at this point.
                 updatedMetadata = applySurrogateKey(updatedMetadata, currentMetaData, this.db.getConfig());
-                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig());
 
                 if (currentMetaData) {
                     const { changes, updatedMetaData: mergedMetadata } = compareMetaData(
@@ -263,7 +264,7 @@ export class AutoSQLHandler {
             }
             else if(isMetadataHeader(currentMetaDataOrTableChanges)) {
                 this.db.log("Comparing metadata for changes...");
-                if (inferredHere) newMetaData = restrictInferredUniques(newMetaData, currentMetaDataOrTableChanges, this.db.getConfig());
+                if (inferredHere) newMetaData = fitToTable(restrictInferredUniques(newMetaData, currentMetaDataOrTableChanges, this.db.getConfig()), data ?? [], currentMetaDataOrTableChanges, this.db.getConfig(), undefined, table);
                 const { changes, updatedMetaData: mergedMetadata } = compareMetaData(currentMetaDataOrTableChanges, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
                 tableChanges = changes;
                 updatedMetadata = mergedMetadata;
@@ -381,12 +382,13 @@ export class AutoSQLHandler {
             }
             const newGroupedByTable = organizeSplitTable(table, metaData, parsedSplitMetadata, this.db.getDialectConfig())
             const newGroupedData = organizeSplitData(data, newGroupedByTable)
+            const keys = keysOf(metaData);
             const transformedData = await Promise.all(
                 Object.keys(newGroupedByTable).map(async (tableName) => {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, undefined, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
+                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table);
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -496,7 +498,7 @@ export class AutoSQLHandler {
 
         if (currentMetaData) {
             initialComparedMetaData  = compareMetaData(currentMetaData, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
-            if (explicitKey) applyKeyChange(initialComparedMetaData, this.db.getConfig());
+            applyKeyChange(initialComparedMetaData, this.db.getConfig());
             changes = initialComparedMetaData .changes;
             mergedMetaData = initialComparedMetaData.updatedMetaData;
             this.db.updateTableMetadata(table, mergedMetaData, "metaData");
@@ -525,6 +527,7 @@ export class AutoSQLHandler {
             const exceedsColumnLimit = columnCount >= MAX_COLUMN_COUNT;
     
             if (exceedsLimit || exceedsColumnLimit) {
+                if (keysOf(mergedMetaData).length === 0) throw new Error(`'${table}' is too wide for one table, and autoSplit needs a primary key to join its parts again. No column surely identifies a row, so pass primaryKey.`);
                 return this.splitTableData(table, data, mergedMetaData);
             }
         }
@@ -751,6 +754,7 @@ export class AutoSQLHandler {
         }
       
         for (const [nestedTable, nestedRows] of Object.entries(nestedMap)) {
+            if (primaryMap[nestedTable].length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
             const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, primaryMap[nestedTable]);
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {

@@ -1,0 +1,144 @@
+import { Database } from "../utils/testConfig";
+import type { DatabaseConfig, DataRow } from "../../src/config/types";
+import { KEY_SHAPES, rows, type KeyShape } from "../fixtures/keyShapes";
+import { HELD_OUT_SHAPES, KNOWN_GAPS } from "../fixtures/keyShapesHeldOut";
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const text = (value: unknown) => value instanceof Date ? `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
+    : value === null || value === undefined ? "" : String(value).replace(/^(\d{4}-\d{2}-\d{2})[T ]00:00:00.*$/, "$1");
+
+/** Rows that should be stored but aren't, and stored rows that shouldn't be there. */
+function compare(expected: DataRow[], stored: DataRow[], columns: string[]): { lost: number; extra: number } {
+    const counts = new Map<string, number>();
+    const id = (row: DataRow) => JSON.stringify(columns.map(c => text(row[c])));
+    for (const row of stored) counts.set(id(row), (counts.get(id(row)) ?? 0) + 1);
+    let lost = 0;
+    for (const row of expected) {
+        const left = counts.get(id(row)) ?? 0;
+        if (left === 0) lost++;
+        else counts.set(id(row), left - 1);
+    }
+    return { lost, extra: [...counts.values()].reduce((sum, n) => sum + n, 0) };
+}
+
+export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a key (${config.sqlDialect})`, () => {
+    const open: any[] = [];
+    const dropped = new Set<string>();
+    const connect = async (extra: Partial<DatabaseConfig> = {}) => {
+        const db: any = Database.create({ ...config, schema: "key_design", useWorkers: false, updatePrimaryKey: false, ...extra });
+        await db.establishConnection();
+        open.push(db);
+        return db;
+    };
+    let db: any;
+    const drop = async (...tables: string[]) => { for (const t of tables) { dropped.add(t); await db.runQuery(db.getDropTableQuery(t)); } };
+    const stored = async (table: string): Promise<DataRow[]> => {
+        const q = config.sqlDialect === "mysql" ? "`" : '"';
+        const r = await db.runQuery(`SELECT * FROM key_design.${q}${table}${q}`);
+        expect(r.error).toBeUndefined();
+        return r.results;
+    };
+    const key = async (table: string) => {
+        const meta = await db.getTableMetaData("key_design", table);
+        return Object.keys(meta).filter(c => meta[c].primary).sort().join("+");
+    };
+    const ok = (r: any) => { expect(r.error).toBeUndefined(); expect(r.success).toBe(true); return r; };
+
+    beforeAll(async () => { db = await connect(); await db.createSchema("key_design"); });
+    afterAll(async () => { await drop(...dropped); for (const d of open) await d.closeConnection(); });
+
+    const play = async (shape: KeyShape, loader = db) => {
+        await drop(shape.table);
+        ok(await loader.autoSQL(shape.table, shape.first));
+        ok(await loader.autoSQL(shape.table, shape.second));
+        const expected = [...shape.first.filter(a => !shape.second.some(b => shape.same(a, b))), ...shape.second];
+        const columns = [...new Set([...shape.first, ...shape.second].flatMap(Object.keys))];
+        return compare(expected, await stored(shape.table), columns);
+    };
+    test.each([...KEY_SHAPES, ...HELD_OUT_SHAPES].map(s => [s.name, s] as const))("no row is lost: %s", async (_name, shape) => {
+        expect((await play(shape)).lost).toBe(0);
+    });
+    test("no row is lost when key changes are allowed either", async () => {
+        const keyed = await connect({ updatePrimaryKey: true });
+        for (const shape of [...KEY_SHAPES, ...HELD_OUT_SHAPES]) expect([shape.name, (await play(shape, keyed)).lost]).toEqual([shape.name, 0]);
+    });
+    test.each(KEY_SHAPES.filter(s => ["order status changes", "amounts beside orderId", "customers move city"].includes(s.name)).map(s => [s.name, s] as const))("a strong key still updates: %s", async (_name, shape) => {
+        expect(await play(shape)).toEqual({ lost: 0, extra: 0 });
+    });
+    test.each(KNOWN_GAPS.map(s => [s.name, s] as const))("known gap, rows are still overwritten: %s", async (_name, shape) => {
+        expect((await play(shape)).lost).toBeGreaterThan(0);
+    });
+
+    const ads = (clicks: number) => rows(28, i => ({ date: `2026-01-${pad(1 + i % 14)}`, campaign: `c${Math.floor(i / 14)}`, channel: i % 3 ? "web" : "app", clicks: clicks + i }));
+
+    test("the advice in the warning works on the table it was given for", async () => {
+        await drop("daily_ads2");
+        const first = ok(await db.autoSQL("daily_ads2", ads(0)));
+        expect(first.keySource).toBe("none");
+        expect(first.warnings.join()).toMatch(/no primary key[\s\S]*pass primaryKey: \["campaign","date"\]|no primary key[\s\S]*pass primaryKey: \["date","campaign"\]/);
+        const keyed = await connect({ updatePrimaryKey: true });
+        ok(await keyed.autoSQL("daily_ads2", ads(100), undefined, ["date", "campaign"]));
+        expect(await key("daily_ads2")).toBe("campaign+date");
+        expect((await stored("daily_ads2")).map(r => Number(r.clicks)).sort((a, b) => a - b)).toEqual(ads(100).map(r => r.clicks).sort((a: number, b: number) => a - b));
+    });
+    test("a key passed without updatePrimaryKey adds rows and says so", async () => {
+        await drop("daily_ads3");
+        ok(await db.autoSQL("daily_ads3", ads(0)));
+        const r = ok(await db.autoSQL("daily_ads3", ads(100), undefined, ["date", "campaign"]));
+        expect(r.warnings.join()).toMatch(/updatePrimaryKey/);
+        expect((await stored("daily_ads3")).length).toBe(56);
+    });
+    test("an empty value in a key column is explained", async () => {
+        await drop("tasks");
+        ok(await db.autoSQL("tasks", [{ task_id: 1, parent_id: 7, title: "a" }]));
+        expect(await key("tasks")).toBe("parent_id+task_id");
+        const r = await db.autoSQL("tasks", [{ task_id: 2, parent_id: null, title: "b" }]);
+        expect(r.success).toBe(false);
+        expect(r.warnings.join()).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
+        expect((await stored("tasks")).length).toBe(1);
+    });
+    test.each(["chunked", "stream", "direct"])("a table without a key keeps every row: %s", async path => {
+        const table = `page_views_${path}`;
+        await drop(table);
+        const views = rows(30, i => ({ visitor: `v${i % 5}`, page: "home", n: i % 2 }));
+        for (let i = 0; i < 2; i++) {
+            if (path === "chunked") ok(await db.autoSQLChunked(table, (async function* () { yield views.slice(0, 10); yield views.slice(10); })()));
+            else if (path === "stream") { const s = await db.openStream(table); await s.write(views.slice(0, 10)); await s.write(views.slice(10)); ok(await s.end()); }
+            else ok(await (await connect({ useStagingInsert: false })).autoSQL(table, views));
+        }
+        expect(await key(table)).toBe("");
+        expect((await stored(table)).length).toBe(60);
+    });
+    test("history and rejected rows work on a table without a key", async () => {
+        await drop("visits", "visits__history", "rejects");
+        const h = await connect({ addHistory: true, historyTables: ["visits"], rejectedRowsTable: "rejects" });
+        for (let i = 0; i < 2; i++) {
+            const r = ok(await h.autoSQL("visits", rows(10, j => ({ visitor: `v${j % 3}`, n: 1 }))));
+            if (i === 1) expect(r.warnings.join()).toMatch(/History is not kept for 'visits'/);
+        }
+        expect((await stored("visits")).length).toBe(20);
+    });
+    test("a surrogate key takes over where nothing identifies a row", async () => {
+        await drop("sightings");
+        const s = await connect({ surrogateKey: true });
+        const r = ok(await s.autoSQL("sightings", rows(10, i => ({ bird_ref: `b${i}`, n: 1 }))));
+        ok(await s.autoSQL("sightings", rows(10, i => ({ bird_ref: `b${i}`, n: 2 }))));
+        expect(await key("sightings")).toBe("autosql_id");
+        expect(r.warnings).toEqual([]);
+        expect((await stored("sightings")).length).toBe(20);
+    });
+    test("splitting a table without a key fails before anything is written", async () => {
+        await drop("wide");
+        const s = await connect({ autoSplit: true });
+        const r = await s.autoSQL("wide", rows(5, i => Object.fromEntries(Array.from({ length: 120 }, (_, c) => [`c${c}`, `v${i % 2}`]))));
+        expect(r.success).toBe(false);
+        expect(r.error).toMatch(/autoSplit needs a primary key/);
+        expect(await db.getTableMetaData("key_design", "wide")).toBeNull();
+    });
+    test("nested rows without a parent key are reported", async () => {
+        await drop("baskets", "baskets_items");
+        const n = await connect({ addNested: true, nestedTables: ["baskets_items"] });
+        const r = ok(await n.autoSQL("baskets", rows(4, i => ({ shopper: `s${i % 2}`, items: [{ sku: `k${i}`, qty: 1 }] }))));
+        expect(r.warnings.join()).toMatch(/baskets_items' can't be linked/);
+    });
+});

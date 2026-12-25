@@ -85,7 +85,7 @@ function encodeColumn(data: DataRow[], column: string): EncodedColumn {
 }
 
 /** Matches `isCombinationUnique`, but encodes each column once so checking many column sets avoids a JSON tuple per row. */
-function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
+export function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
     const encoded = new Map<string, EncodedColumn | null>();
     const results = new Map<string, boolean>();
     const encode = (column: string): EncodedColumn | null => {

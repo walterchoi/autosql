@@ -4,6 +4,7 @@ import type { InsertInput, QueryResult, MetadataHeader, DataRow } from "../confi
 import { getInsertValues, tableChangesExist, throwIfFailedResults, createRowBinder } from "../helpers/utilities";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { headerForRow } from "../helpers/absentFields";
+import { keysOf, withKey } from "../helpers/chooseKey";
 import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
@@ -94,7 +95,9 @@ export class DegradationPolicy {
             if (pendingRows.length === 0) break;
 
             if (round < maxRetries) {
-                const failedMeta = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey, table), workingMeta, config);
+                const inferred = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey, table), workingMeta, config);
+                // The few rows left prove nothing about the key.
+                const failedMeta = primaryKey?.length ? inferred : withKey(inferred, keysOf(workingMeta));
                 // The failed rows may lack columns that the rest of the table, and autosql's own bookkeeping, still need.
                 const { changes, updatedMetaData: widened } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
                 const updatedMetaData = { ...workingMeta, ...widened };
