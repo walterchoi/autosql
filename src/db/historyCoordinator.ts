@@ -2,6 +2,7 @@ import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, MetadataHeader, QueryResult, AlterTableChanges } from "../config/types";
 import { getHistoryTableName, throwIfFailedResults } from "../helpers/utilities";
+import { writtenColumns } from "../helpers/mergeGroup";
 import {
     bootstrapSchemaHistoryTable,
     recordMigrationStart,
@@ -65,7 +66,10 @@ export class HistoryCoordinator {
                 cleanedMeta[col] = def;
               }
 
-              cleanedMeta["dwh_as_at"] = { type: "datetime", allowNull: false, primary: true };
+              // It is part of the key, so without fractions MySQL can't hold two changes to a row within a second.
+              const existingDigits = currentHistoryMetaData?.["dwh_as_at"]?.fractionDigits;
+              const fractionDigits = config.sqlDialect === "mysql" && !currentHistoryMetaData ? 6 : existingDigits;
+              cleanedMeta["dwh_as_at"] = { type: "datetime", allowNull: false, primary: true, fractionDigits };
 
               const automatedColumns = ['dwh_created_at', 'dwh_modified_at', 'dwh_loaded_at']
               for (const col in currentMetaData) {
@@ -81,6 +85,7 @@ export class HistoryCoordinator {
                 // The before-image query and the atomic path's table map must both resolve the same table names.
                 stagingPrefix: matchingInput?.stagingPrefix,
                 historyTableSuffix: matchingInput?.historyTableSuffix,
+                writtenColumns: matchingInput && writtenColumns(matchingInput, config),
               };
             })
         );

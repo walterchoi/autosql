@@ -1,6 +1,7 @@
 import { DEFAULTS } from "../config/defaults";
 import type { MetadataHeader, ColumnDefinition, DatabaseConfig, DataRow } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
+import { isIdName, isMeasure, isStrongKey } from "./keyNames";
 import { generateCombinations, isCombinationUnique } from "../helpers/utilities";
 
 function surrogateColumnDefinition(): ColumnDefinition {
@@ -128,10 +129,9 @@ export interface KeyInferenceOptions {
     extendHintWithUniqueId?: boolean;
     excludeKeyCandidates?: string[];
     minRowsForKeyInference?: number;
+    /** Tells an id of the table's own rows from an id that points elsewhere. */
+    table?: string;
 }
-
-/** Anchored so words ending in "id" (paid, void, grid) don't match. */
-const ID_LIKE_NAME = /(^id$|_id$)/i;
 
 export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
     // P4: uncapped, the search tries every column subset (O(2^N)) over all rows and hangs on a wide, key-less table.
@@ -176,7 +176,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             // Honour an explicit key even if long, text or decimal; skipping it would silently pick a different key or none.
             const isExplicitPrimaryKey = !!(primaryKey && primaryKey.includes(columnName));
 
-            if (!isExplicitPrimaryKey && isText) continue;
+            if (!isExplicitPrimaryKey && (isText || columnType === "json")) continue;
             if (!isExplicitPrimaryKey && columnLength >= maxKeyLength) continue;
             if (!isExplicitPrimaryKey && isDecimal) continue;
 
@@ -210,33 +210,11 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             // merely looks unique in this batch (a metric, a row-level id).
             const singleKeyFallback = (): string[] | null => {
                 if (potentialPrimaryKeys.length === 0) return null;
-                let idLikeKey: string | null = null;
-                let numericKey: string | null = null;
-                let shortestKey: string = potentialPrimaryKeys[0];
-
-                for (const key of potentialPrimaryKeys) {
-                  const type = headers[key].type ?? "";
-
-                  if (!idLikeKey && ID_LIKE_NAME.test(key)) {
-                    idLikeKey = key;
-                  }
-
-                  if (!numericKey && GROUPINGS.intGroup.includes(type)) {
-                    numericKey = key;
-                  }
-
-                  if (key.length < shortestKey.length) {
-                    shortestKey = key;
-                  }
-                }
-
-                return idLikeKey
-                  ? [idLikeKey]
-                  : numericKey
-                  ? [numericKey]
-                  : shortestKey
-                  ? [shortestKey]
-                  : null;
+                const candidates = potentialPrimaryKeys.filter(key => !isMeasure(key, headers[key]));
+                const key = candidates.find(name => isStrongKey(name, inferenceOptions?.table))
+                    ?? candidates.find(isIdName)
+                    ?? candidates.reduce<string | undefined>((best, name) => best === undefined || name.length < best.length ? name : best, undefined);
+                return key === undefined ? null : [key];
             };
 
             const hasRequiredHint = requiredPrimaryKeys.length > 0;
@@ -246,7 +224,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
 
             // Name-gated on purpose: a metric that happens to be unique must never join a hint.
             if (!selectedPrimaryKey && hasRequiredHint && inferenceOptions?.extendHintWithUniqueId === true) {
-                const idKey = potentialPrimaryKeys.find(key => ID_LIKE_NAME.test(key));
+                const idKey = potentialPrimaryKeys.find(isIdName);
                 if (idKey) selectedPrimaryKey = [...requiredPrimaryKeys, idKey];
             }
 
@@ -263,6 +241,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
         
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
+                        if (fullCombo.length === 1 && !hasRequiredHint && isMeasure(fullCombo[0], headers[fullCombo[0]])) continue;
                         if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;
@@ -282,6 +261,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
     
                     for (const combo of combinations) {
                         const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
+                        if (fullCombo.length === 1 && !hasRequiredHint && isMeasure(fullCombo[0], headers[fullCombo[0]])) continue;
                         if (isUnique(fullCombo)) {
                             selectedPrimaryKey = fullCombo;
                             foundUniqueCombination = true;

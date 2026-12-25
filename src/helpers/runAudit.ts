@@ -14,7 +14,6 @@ export interface RunAuditInput {
     phases?: { prepare?: number; configure?: number; load?: number };
     staged: boolean;
     bulkLoad: boolean;
-    error?: string;
     errorCode?: string;
 }
 
@@ -94,6 +93,8 @@ CREATE TABLE ${ref} (
     if (!res.success) throw new Error(res.error || 'run-audit bootstrap failed');
 }
 
+// The table outlives the load and is read more widely, and a database message can quote row values.
+const HIDDEN_ERROR = 'The load failed. Its message is in the load result; only the code is kept here.';
 const AUDIT_COLS = 'run_at, schema_name, table_name, success, rows_in, affected_rows, duration_ms, rows_per_second, prepare_ms, configure_ms, load_ms, staged, bulk_load, error, error_code';
 
 // run_at is the app's clock, not the DB's, like schemaHistory's applied_at.
@@ -103,10 +104,11 @@ async function insertRunAudit(db: Database, input: RunAuditInput): Promise<void>
     const dialect = config.sqlDialect;
     const schemaName = config.runAuditSchema || config.schema || null;
     const params = [
-        new Date(), schemaName, input.table, input.success,
+        // mysql2 would send a Date in the host's time zone, into a column that keeps none.
+        dialect === 'mysql' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : new Date(), schemaName, input.table, input.success,
         input.rows, input.affectedRows, input.durationMs, input.rowsPerSecond,
         input.phases?.prepare ?? null, input.phases?.configure ?? null, input.phases?.load ?? null,
-        input.staged, input.bulkLoad, input.error ?? null, input.errorCode ?? null,
+        input.staged, input.bulkLoad, input.success ? null : HIDDEN_ERROR, input.errorCode ?? null,
     ];
     const n = params.length;
     let placeholders: string;
@@ -124,6 +126,6 @@ export async function writeRunAudit(db: Database, input: RunAuditInput): Promise
         await bootstrapRunAuditTable(db);
         await insertRunAudit(db, input);
     } catch (e) {
-        db.warn(`runAudit: could not record the run for '${input.table}' (${e instanceof Error ? e.message : String(e)}); the load succeeded — only the audit row is missing.`);
+        db.warn(`runAudit: could not record the run for '${input.table}' (${e instanceof Error ? e.message : String(e)}); the load itself ${input.success ? "succeeded" : "had already failed"}, and only the audit row is missing.`);
     }
 }

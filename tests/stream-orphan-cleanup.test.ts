@@ -1,6 +1,9 @@
 import { AutoSQLHandler } from "../src/db/autosql";
+import { createStagingStamp, createLoadStagingPrefix, isExpiredLoadStagingTable } from "../src/helpers/stagingNames";
+import { buildStreamStagingTableName, buildResumableStagingTableName } from "../src/helpers/streamHelpers";
+import { getTempTableName } from "../src/helpers/utilities";
 
-// A live stream's staging table matches the same name pattern as an orphan, so cleanup must not drop it.
+// Another process's live stream looks just like a leftover, so only age can tell them apart.
 
 function makeMockDb(listedTables: string[], dropCalls: string[]) {
     return {
@@ -28,31 +31,53 @@ function makeMockDb(listedTables: string[], dropCalls: string[]) {
     } as any;
 }
 
+const DAY = 24 * 60 * 60 * 1000;
+const streamTable = (age: number) => buildStreamStagingTableName("users", "autosql_stream__", createStagingStamp(Date.now() - age));
+
 describe("stream orphan cleanup", () => {
-    test("does not drop the staging table of a live stream on the same instance", async () => {
-        const listedTables: string[] = [];
+    test("drops only this table's streams that are over 24 hours old", async () => {
+        const old = streamTable(DAY + 60_000);
+        const recent = streamTable(DAY - 60_000); // may be another process's live stream
         const dropCalls: string[] = [];
-        const db = makeMockDb(listedTables, dropCalls);
-        const handler = new AutoSQLHandler(db);
+        const db = makeMockDb([
+            old, recent,
+            "autosql_stream__users__deadbeef", // pre-4.0 name: no time, and an older version may be using it
+            buildResumableStagingTableName("users", "autosql_stream__", "conn-1"),
+            old.replace("users", "users2"),
+            "autosql_stream__users__customers1",
+        ], dropCalls);
+        await new AutoSQLHandler(db)._cleanupOrphanedStreamTables("users", "autosql_stream__");
+        expect(dropCalls).toHaveLength(1);
+        expect(dropCalls[0]).toContain(old);
+    });
 
+    test("never drops a stream this instance still has open, however old", async () => {
+        const listed: string[] = [];
+        const dropCalls: string[] = [];
+        const handler = new AutoSQLHandler(makeMockDb(listed, dropCalls));
         const handle = await handler.openStream("users");
-        const liveName = (handle as any).stagingTable as string;
-
-        // "deadbeef" stands for a leftover from a crashed run.
-        listedTables.push(liveName, "autosql_stream__users__deadbeef");
+        listed.push((handle as any).stagingTable as string);
         dropCalls.length = 0;
+        const later = jest.spyOn(Date, "now").mockReturnValue(Date.now() + 2 * DAY);
+        try {
+            await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
+            expect(dropCalls).toHaveLength(0);
+            handler.releaseStreamStaging(listed[0]);
+            await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
+            expect(dropCalls).toHaveLength(1);
+        } finally { later.mockRestore(); }
+    });
+});
 
-        await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
-
-        const dropped = dropCalls.join(" | ");
-        expect(dropped).toContain("deadbeef");
-        expect(dropped).not.toContain(liveName);
-
-        await handle.abort();
-        dropCalls.length = 0;
-        listedTables.length = 0;
-        listedTables.push(liveName);
-        await handler._cleanupOrphanedStreamTables("users", "autosql_stream__");
-        expect(dropCalls.join(" | ")).toContain(liveName);
+describe("load staging sweep", () => {
+    const at = (age: number, table = "users") => getTempTableName(table, createLoadStagingPrefix("temp_staging__", Date.now() - age));
+    test("recognises only expired staging tables of the same target", () => {
+        const long = "t".repeat(60);
+        expect(isExpiredLoadStagingTable(at(DAY + 60_000), "users", "temp_staging__")).toBe(true);
+        expect(isExpiredLoadStagingTable(at(DAY + 60_000, long), long, "temp_staging__")).toBe(true);
+        expect(isExpiredLoadStagingTable(at(DAY - 60_000), "users", "temp_staging__")).toBe(false);
+        expect(isExpiredLoadStagingTable(at(DAY + 60_000, "users2"), "users", "temp_staging__")).toBe(false);
+        expect(isExpiredLoadStagingTable("temp_staging__users", "users", "temp_staging__")).toBe(false);
+        expect(isExpiredLoadStagingTable("users", "users", "temp_staging__")).toBe(false);
     });
 });

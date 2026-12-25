@@ -87,8 +87,8 @@ describe("excludeKeyCandidates", () => {
 
     test("an excluded unique column is never picked as the single key (shortest-name tie broken by exclusion)", () => {
         const { headers, data } = withCiphertext();
-        // Integers are picked first, so `qty` wins when nothing is excluded.
-        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data))).toEqual(["qty"]);
+        // A quantity is never the key by itself, so `payload` wins when nothing is excluded.
+        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data))).toEqual(["payload"]);
         const result = predictIndexes(headers, undefined, undefined, data, undefined, undefined, { excludeKeyCandidates: ["qty", "payload"] });
         // With every unique column excluded, the composite search takes over using only the columns left.
         expect(primaryColumnsOf(result)).toEqual(["day", "region"]);
@@ -131,15 +131,15 @@ describe("minRowsForKeyInference", () => {
         data: [{ qty: 3, name: "a" }, { qty: 4, name: "b" }, { qty: 5, name: "c" }],
     });
 
-    test("default 0 keeps today's behaviour: a quantity is picked from three rows", () => {
+    test("by default three rows are enough to guess from, but a quantity is never the guess", () => {
         const { headers, data } = small();
-        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data))).toEqual(["qty"]);
+        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data))).toEqual(["name"]);
     });
 
     test("below the minimum no key is inferred, at the minimum it is", () => {
         const { headers, data } = small();
         expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data, undefined, undefined, { minRowsForKeyInference: 4 }))).toEqual([]);
-        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data, undefined, undefined, { minRowsForKeyInference: 3 }))).toEqual(["qty"]);
+        expect(primaryColumnsOf(predictIndexes(headers, undefined, undefined, data, undefined, undefined, { minRowsForKeyInference: 3 }))).toEqual(["name"]);
     });
 
     test("an explicit hint is still honoured below the minimum, and nothing is added to it", () => {

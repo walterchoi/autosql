@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
-import type { QueryInput, QueryWithParams, DatabaseConfig, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
-import { validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
+import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
+import { normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
+import { ABORTED, COMMIT_UNKNOWN, LoadAbortedError } from '../errors';
+import { LoadReport } from '../helpers/loadReport';
 
 // Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to.
 function caughtErrorMessage(e: unknown): string {
@@ -20,6 +22,20 @@ export function driverErrorCode(err: unknown): string | undefined {
     return undefined;
 }
 
+/** Anything unrecognised counts as a write: a wrong guess then fails a load instead of storing its rows twice. */
+function canReplay(query: QueryWithParams): boolean {
+    return query.replaySafe === true
+        || /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(query.query)
+        || !/\b(insert|merge|replace|update|delete|call|exec|execute)\b/i.test(query.query);
+}
+
+function commitUnknownMessage(cause: string): string {
+    return `The connection was lost before the database confirmed the write (${cause}), so the rows may or may not be stored. They were not sent again, because that could store them twice. Check the table before retrying.`;
+}
+
+/** Per key column: wraps an expression so that it compares the way the table's own column does. */
+export type KeyComparisons = Record<string, (expression: string) => string>;
+
 export type ArrayInsertBuilder = (rows: unknown[][]) => QueryInput | null;
 
 /** True when every cell is null or a string that survives JSON and array encoding unchanged. */
@@ -32,10 +48,16 @@ export abstract class Database {
     protected config: DatabaseConfig;
     public autoSQLHandler!: AutoSQLHandler;
     protected abstract getPermanentErrors(): Promise<string[]>;
+    /** Whether the server itself refused, which settles that nothing was committed. False when in doubt. */
+    protected abstract isServerRefusal(error: unknown): boolean;
     // Per operation, so concurrent calls with different schemas don't race on shared config.
     private schemaContext = new AsyncLocalStorage<string>();
     // Per operation, so one load's detected separators don't leak into another's.
     private separatorContext = new AsyncLocalStorage<{ thousands: string; decimal: string }>();
+
+    private reportContext = new AsyncLocalStorage<LoadReport>();
+    private signalContext = new AsyncLocalStorage<AbortSignal | undefined>();
+    private dateOrderContext = new AsyncLocalStorage<Record<string, DateOrder | null>>();
 
     constructor(config: DatabaseConfig) {
         this.config = validateConfig(config);
@@ -44,9 +66,14 @@ export abstract class Database {
     public getConfig() {
         const ctxSchema = this.schemaContext.getStore();
         const ctxSep = this.separatorContext.getStore();
-        if (ctxSchema === undefined && ctxSep === undefined) return this.config;
+        const columnDateOrders = this.dateOrderContext.getStore();
+        const report = this.reportContext.getStore();
+        if (ctxSchema === undefined && ctxSep === undefined && columnDateOrders === undefined && report === undefined) return this.config;
         const cfg = { ...this.config };
+        // Helpers warn through the config's logger, so the report has to listen there too.
+        if (report !== undefined) cfg.logger = { ...cfg.logger, warn: msg => { this.warn(msg); } };
         if (ctxSchema !== undefined) cfg.schema = ctxSchema;
+        if (columnDateOrders !== undefined) cfg.columnDateOrders = columnDateOrders;
         if (ctxSep !== undefined) {
             cfg.thousandsSeparator = ctxSep.thousands;
             cfg.decimalSeparator = ctxSep.decimal;
@@ -57,6 +84,56 @@ export abstract class Database {
     public runWithSchema<T>(schema: string | undefined, fn: () => T): T {
         if (!schema) return fn();
         return this.schemaContext.run(schema, fn);
+    }
+
+    public runWithReport<T>(fn: (report: LoadReport) => T): T {
+        const report = new LoadReport();
+        return this.reportContext.run(report, () => fn(report));
+    }
+
+    public getReport(): LoadReport | undefined { return this.reportContext.getStore(); }
+
+    public runWithSignal<T>(signal: AbortSignal | undefined, fn: () => T): T {
+        return this.signalContext.run(signal, fn);
+    }
+
+    /** Asks the server to stop the statement running on `client`. Closing the connection instead would leave the statement
+     * running, with its locks, until the server next writes to it. */
+    protected abstract interrupt(client: unknown): void;
+
+    /** On a connection of its own, and past the signal that caused it. */
+    protected cancelStatement(query: string): void {
+        void this.runWithSignal(undefined, () => this.runQuery({ query, params: [] }, 1));
+    }
+
+    private async abortable<T>(client: unknown, run: () => Promise<T>): Promise<T> {
+        const signal = this.signalContext.getStore();
+        if (!signal) return run();
+        if (signal.aborted) throw new LoadAbortedError();
+        const running = run();
+        return new Promise<T>((resolve, reject) => {
+            let fallback: NodeJS.Timeout | undefined;
+            const stop = () => {
+                this.interrupt(client);
+                // Without the right to cancel, or a free connection to do it on, closing this one is all that's left.
+                fallback = setTimeout(() => { this.destroyConnection(client); reject(new LoadAbortedError()); }, 2000);
+            };
+            signal.addEventListener("abort", stop, { once: true });
+            // MySQL's SLEEP, among others, returns normally when cancelled, so success isn't enough to go on.
+            running.then(value => { if (signal.aborted) reject(new LoadAbortedError()); else resolve(value); },
+                (error: unknown) => { reject(signal.aborted ? new LoadAbortedError() : error as Error); })
+                .finally(() => { clearTimeout(fallback); signal.removeEventListener("abort", stop); });
+        });
+    }
+
+    /** The database's own text can quote row values ("Duplicate entry 'ann@x.com'"). */
+    protected describe(error: unknown): string {
+        if (!this.config.redactErrors || error instanceof LoadAbortedError) return caughtErrorMessage(error);
+        return `Database error ${driverErrorCode(error) ?? "without a code"}. Its message is hidden because redactErrors is on.`;
+    }
+
+    public runWithDateOrders<T>(orders: Record<string, DateOrder | null>, fn: () => T): T {
+        return this.dateOrderContext.run(orders, fn);
     }
 
     public runWithSeparators<T>(separators: { thousands: string; decimal: string } | undefined, fn: () => T): T {
@@ -80,8 +157,23 @@ export abstract class Database {
     }
 
     public log(msg: string): void { this.config.logger?.log?.(msg); }
-    public warn(msg: string): void { this.config.logger?.warn?.(msg); }
+    public warn(msg: string): void {
+        this.reportContext.getStore()?.warn(msg);
+        this.config.logger?.warn?.(msg);
+    }
     public error(msg: string): void { this.config.logger?.error?.(msg); }
+
+    /** Only single-column uniques: a repeated value breaks those for certain, but not a composite one. */
+    protected async getDropDuplicatedUniquesQueries(table: string, columns: string[]): Promise<QueryInput[]> {
+        const result = await this.runQuery(this.getUniqueIndexesQuery(table));
+        if (!result.success || !result.results) {
+            throw new Error(`Failed to fetch unique indexes for table ${table}: ${result.error ?? "unknown error"}`);
+        }
+        return result.results
+            .map(row => normalizeResultKeys(row))
+            .filter(row => columns.includes(row.columns as string))
+            .map(row => this.getDropUniqueConstraintQuery(table, row.index_name as string));
+    }
 
     /** Otherwise a change held back by an opt-in flag that defaults to false would go unnoticed (R9). */
     protected warnBlockedSchemaChanges(table: string, changes: AlterTableChanges): void {
@@ -300,6 +392,9 @@ export abstract class Database {
         }
 
         while (attempts < maxAttempts) {
+            if (this.signalContext.getStore()?.aborted) {
+                return { start, end: new Date(), duration: 0, success: false, error: new LoadAbortedError().message, errorCode: ABORTED };
+            }
             try {
                 const { rows, affectedRows } = await this.executeQuery(query);
 
@@ -318,7 +413,7 @@ export abstract class Database {
                 const code = driverErrorCode(error);
                 if (code !== undefined && permanentErrors.includes(code)) {
                     end = new Date();
-                    return { start, end, duration: end.getTime() - start.getTime(), success: false, error: error instanceof Error ? error.message : String(error), errorCode: code };
+                    return { start, end, duration: end.getTime() - start.getTime(), success: false, error: this.describe(error), errorCode: code };
                 }
     
                 attempts++;
@@ -331,7 +426,7 @@ export abstract class Database {
         }
     
         end = new Date();
-        return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : caughtErrorMessage(_error), errorCode: driverErrorCode(_error) };
+        return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : this.describe(_error), errorCode: driverErrorCode(_error) };
     }
 
     /** A lone INSERT/UPDATE must not qualify: runTransaction retries, so without COMMIT it could apply twice (A15). */
@@ -350,7 +445,11 @@ export abstract class Database {
     /** Whether START to COMMIT can go to the server as one message. */
     protected canScriptTransaction(_queries: QueryWithParams[]): boolean { return false; }
 
-    protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
+    /** SQL to compare a stream's text keys with the table's. Only MySQL refuses to compare differing collations. */
+    public getKeyComparisons(_table: string, _keys: string[]): Promise<KeyComparisons> { return Promise.resolve({}); }
+
+    /** `committed: false` leaves the COMMIT to runTransaction. */
+    protected executeTransactionScript(_queries: QueryWithParams[], _client: unknown): Promise<{ rows: DataRow[]; affectedRows: number; committed: boolean }> {
         return Promise.reject(new Error("executeTransactionScript is not supported by this dialect."));
     }
 
@@ -378,30 +477,41 @@ export abstract class Database {
         const maxAttempts = containsDDL ? 1 : MAX_QUERY_ATTEMPTS;
         const autocommit = this.canAutocommit(queries);
         const scripted = !autocommit && this.canScriptTransaction(queries);
+        const replayable = queries.every(canReplay);
+        let commitUnknown = false;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             let client: unknown;
             let rollbackFailed = false;
             let results: DataRow[] = [];
             let totalAffectedRows = 0;
+            let commitSent = false;
             try {
                 // Inside the try: pool exhaustion or an acquire timeout must also become a QueryResult, not a rejection (A16).
                 client = await this.acquireConnection();
                 if (scripted) {
-                    ({ rows: results, affectedRows: totalAffectedRows } = await this.executeTransactionScript(queries, client));
+                    let committed: boolean;
+                    ({ rows: results, affectedRows: totalAffectedRows, committed } = await this.abortable(client, () => this.executeTransactionScript(queries, client)));
+                    if (!committed) {
+                        commitSent = true;
+                        await this.commit(client);
+                    }
                 } else {
                     if (!autocommit) await this.startTransaction(client);
 
                     for (const query of queries) {
                         if (!query.query.trim()) continue;
                         const { rows, affectedRows } = autocommit
-                            ? await this.executeAutocommit(query, client)
-                            : await this.executeQuery(query, client);
+                            ? await this.abortable(client, () => this.executeAutocommit(query, client))
+                            : await this.abortable(client, () => this.executeQuery(query, client));
                         results = results.concat(rows);
-                        totalAffectedRows += affectedRows || 0;
+                        if (!query.uncounted) totalAffectedRows += affectedRows || 0;
                     }
 
-                    if (!autocommit) await this.commit(client);
+                    if (!autocommit) {
+                        commitSent = true;
+                        await this.commit(client);
+                    }
                 }
                 end = new Date();
                 return {
@@ -413,7 +523,7 @@ export abstract class Database {
                     results
                 };
             } catch (error) {
-                this.error(`Transaction error (attempt ${attempt}/${maxAttempts}): ${error instanceof Error ? error.message : String(error)}`);
+                this.error(`Transaction error (attempt ${attempt}/${maxAttempts}): ${this.describe(error)}`);
                 if (client && !autocommit) {
                     try {
                         await this.rollback(client);
@@ -423,9 +533,13 @@ export abstract class Database {
                     }
                 }
 
+                const lostCommit = commitSent && !this.isServerRefusal(error);
+                // Sticky: a later attempt failing outright says nothing about whether the first one landed.
+                commitUnknown ||= lostCommit && !queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query));
                 const permanentErrors = await this.getPermanentErrors();
                 const code = driverErrorCode(error);
-                if ((code !== undefined && permanentErrors.includes(code)) || attempt >= maxAttempts) {
+                const permanent = !lostCommit && code !== undefined && (code === ABORTED || permanentErrors.includes(code));
+                if (permanent || (lostCommit && !replayable) || attempt >= maxAttempts) {
                     _error = error;
                     break;
                 }
@@ -445,9 +559,39 @@ export abstract class Database {
             end,
             duration: end.getTime() - start.getTime(),
             success: false,
-            error: _error === undefined ? undefined : caughtErrorMessage(_error),
-            errorCode: driverErrorCode(_error)
+            error: commitUnknown ? commitUnknownMessage(this.describe(_error)) : _error === undefined ? undefined : this.describe(_error),
+            errorCode: commitUnknown ? COMMIT_UNKNOWN : driverErrorCode(_error)
         };
+    }
+
+    /** For the per-row fallback: one attempt and no BEGIN/COMMIT, so a lost reply leaves the row's fate unknown. */
+    public async runWriteOnce(query: QueryWithParams): Promise<QueryResult> {
+        const start = new Date();
+        const failed = (error: string, errorCode?: string): QueryResult => {
+            const end = new Date();
+            return { start, end, duration: end.getTime() - start.getTime(), success: false, error, errorCode };
+        };
+        let client: unknown;
+        try {
+            client = await this.acquireConnection();
+        } catch (error) {
+            return failed(this.describe(error), driverErrorCode(error));
+        }
+        let lost = false;
+        try {
+            if (this.signalContext.getStore()?.aborted) throw new LoadAbortedError();
+            const { rows, affectedRows } = await this.executeAutocommit(query, client);
+            const end = new Date();
+            return { start, end, duration: end.getTime() - start.getTime(), affectedRows, success: true, results: rows };
+        } catch (error) {
+            lost = !(error instanceof LoadAbortedError) && !this.isServerRefusal(error);
+            return lost && !canReplay(query)
+                ? failed(commitUnknownMessage(this.describe(error)), COMMIT_UNKNOWN)
+                : failed(this.describe(error), driverErrorCode(error));
+        } finally {
+            if (lost) this.destroyConnection(client);
+            else this.releaseConnection(client);
+        }
     }
 
     public async runTransactionsWithConcurrency(queryGroups: QueryInput[][]): Promise<QueryResult[]> {

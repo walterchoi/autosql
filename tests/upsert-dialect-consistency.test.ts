@@ -12,7 +12,7 @@ describe("upsert with no updatable columns is consistent across dialects (A11)",
 
     test("MySQL emits a no-op self-update (skip), not a bare INSERT that errors", () => {
         const { query } = mk("mysql").getInsertStatementQuery("t", rows, header, "UPDATE");
-        expect(query).toMatch(/ON DUPLICATE KEY UPDATE `id` = `id`/);
+        expect(query).toMatch(/ON DUPLICATE KEY UPDATE `id` = IF\(`t`\.`id` <=> VALUES\(`id`\), `t`\.`id`, .+\)$/);
     });
 
     test("Postgres emits ON CONFLICT ... DO NOTHING (skip)", () => {

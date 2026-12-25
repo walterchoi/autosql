@@ -8,6 +8,7 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
     const db: any = {
         getConfig: () => ({ useStagingInsert: true, addHistory: false }),
         error: dbError,
+        runWithSignal: (_signal: any, fn: any) => fn(),
     };
     const removeStagingTables = overrides.removeStagingTablesThrows
         ? jest.fn().mockRejectedValue(overrides.removeStagingTablesThrows)
@@ -20,11 +21,12 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
             : jest.fn().mockResolvedValue(undefined),
         insertFromStagingTables: jest.fn().mockResolvedValue([{ success: true }]),
         removeStagingTables,
+        sweepExpiredStagingTables: jest.fn().mockResolvedValue(undefined),
     };
     const history: any = { insertHistory: jest.fn().mockResolvedValue(undefined) };
     const handler: any = {};
     const strategy = new RowStoreLoadStrategy(handler, db, staging, history);
-    const ctx: LoadContext = { insertInput: [{ table: "t" } as any], table: "t", label: "autoSQL" };
+    const ctx: LoadContext = { insertInput: [{ table: "t", data: [], metaData: {} } as any], table: "t", label: "autoSQL" };
     return { strategy, ctx, staging, dbError };
 }
 
@@ -34,7 +36,8 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
         const { strategy, ctx, staging } = makeStrategy({ resolveConflictsThrows: boom });
 
         await expect(strategy.load(ctx)).rejects.toThrow("resolveConflicts boom");
-        expect(staging.removeStagingTables).toHaveBeenCalledWith(ctx.insertInput);
+        expect(staging.removeStagingTables).toHaveBeenCalledWith(staging.prepareStagingTables.mock.calls[0][0]);
+        expect(staging.sweepExpiredStagingTables).not.toHaveBeenCalled();
     });
 
     test("a cleanup failure on top of a load failure does NOT swallow the original error", async () => {
@@ -54,6 +57,18 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
         const { strategy, ctx, staging } = makeStrategy();
         const result = await strategy.load(ctx);
         expect(result).toEqual([{ success: true }]);
-        expect(staging.removeStagingTables).toHaveBeenCalledWith(ctx.insertInput);
+        expect(staging.removeStagingTables).toHaveBeenCalledWith(staging.prepareStagingTables.mock.calls[0][0]);
+        expect(staging.sweepExpiredStagingTables).toHaveBeenCalledTimes(1);
+    });
+
+    test("every load gets its own staging prefix, shared by all its tables", async () => {
+        const { strategy, staging } = makeStrategy();
+        const ctx: LoadContext = { insertInput: [{ table: "a", data: [], metaData: {} } as any, { table: "b", data: [], metaData: {} } as any], table: "a", label: "autoSQL" };
+        await strategy.load(ctx);
+        await strategy.load(ctx);
+        const [first, second] = staging.prepareStagingTables.mock.calls.map((c: any) => c[0].map((i: any) => i.stagingPrefix));
+        expect(first[0]).toBe(first[1]);
+        expect(first[0]).toMatch(/^temp_staging__[0-9a-z]{6}[0-9a-f]{6}__$/);
+        expect(second[0]).not.toBe(first[0]);
     });
 });

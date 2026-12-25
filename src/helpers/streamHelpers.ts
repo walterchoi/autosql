@@ -1,40 +1,38 @@
 import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
 import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
+import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
+import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
+import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
+import { NULL_VALUES, sqlize } from './utilities';
+import type { KeyComparisons } from '../db/database';
+import { hasFraction } from './metadata';
+import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
+import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
+import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
+import { createStagingStamp, fitTableName, isExpiredStagingStamp } from './stagingNames';
 
 export function generateRunId(): string {
-    return crypto.randomBytes(4).toString('hex');
+    return createStagingStamp();
 }
 
 export function buildStreamStagingTableName(table: string, prefix: string, runId: string): string {
-    return `${prefix}${table}__${runId}`;
+    return `${prefix}${fitTableName(table, prefix.length + 2 + runId.length)}__${runId}`;
 }
 
-export function orphanPattern(table: string, prefix: string): string {
-    return `${prefix}${table}__%`;
+/** Never matches a session table, which is meant to outlive its run, or a pre-4.0 name, which carries no time. */
+export function isExpiredStreamTable(name: string, table: string, prefix: string, now?: number): boolean {
+    const runId = name.slice(name.lastIndexOf('__') + 2);
+    return name === buildStreamStagingTableName(table, prefix, runId) && isExpiredStagingStamp(runId, now);
 }
 
-/** The 8-hex suffix check stops cleanup from matching a user table that merely shares the prefix. */
-export function isAutosqlStreamTable(tableName: string, table: string, prefix: string): boolean {
-    const expected = `${prefix}${table}__`;
-    if (!tableName.startsWith(expected)) return false;
-    const suffix = tableName.slice(expected.length);
-    return /^[0-9a-f]{8}$/.test(suffix);
-}
-
+const DIALECT_CONFIGS = { mysql: MYSQL_CONFIG, pgsql: PGSQL_CONFIG, sqlserver: SQL_SERVER_CONFIG };
 const RESUMABLE_MARKER = 'rs_';
 
 /** A pure function of the key, so a later run finds the same table; hashed so the key can't break the identifier. */
 export function buildResumableStagingTableName(table: string, prefix: string, sessionKey: string): string {
     const hash = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 8);
     return `${prefix}${table}__${RESUMABLE_MARKER}${hash}`;
-}
-
-/** Orphan cleanup skips these: outliving a run is normal. Explicit, so it survives isAutosqlStreamTable's regex changing. */
-export function isResumableStreamTable(tableName: string, table: string, prefix: string): boolean {
-    const expected = `${prefix}${table}__${RESUMABLE_MARKER}`;
-    if (!tableName.startsWith(expected)) return false;
-    return /^[0-9a-f]{8}$/.test(tableName.slice(expected.length));
 }
 
 /** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
@@ -61,8 +59,10 @@ function schemaPrefixFor(config: DatabaseConfig): string {
 export const STAGING_CURSOR_COLUMN = '_autosql_cursor';
 export const STAGING_STAGED_AT_COLUMN = '_autosql_staged_at';
 export const STAGING_SEQ_COLUMN = '_autosql_seq';
+/** JSON names of the fields sent as null. Any other NULL cell is a field the row didn't have. */
+export const STAGING_NULLS_COLUMN = '_autosql_nulls';
 export const STAGING_COLUMN_PREFIX = '_autosql_';
-export const STAGING_META_COLUMNS = [STAGING_SEQ_COLUMN, STAGING_CURSOR_COLUMN, STAGING_STAGED_AT_COLUMN];
+export const STAGING_META_COLUMNS = [STAGING_SEQ_COLUMN, STAGING_CURSOR_COLUMN, STAGING_STAGED_AT_COLUMN, STAGING_NULLS_COLUMN];
 
 export function isStagingMetaColumn(column: string): boolean {
     return column.startsWith(STAGING_COLUMN_PREFIX);
@@ -90,7 +90,7 @@ export function buildCreateStreamStagingTableQuery(
         ? `${seq} BIGINT IDENTITY(1,1) PRIMARY KEY,\n  ${cursor} NVARCHAR(MAX) NULL,\n  ${stagedAt} DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()`
         : `${seq} BIGSERIAL PRIMARY KEY,\n  ${cursor} TEXT NULL,\n  ${stagedAt} TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP`;
 
-    const allDefs = `${metaDefs},\n  ${colDefs}`;
+    const allDefs = `${metaDefs},\n  ${qi(STAGING_NULLS_COLUMN, dialect)} ${colType} NULL,\n  ${colDefs}`;
     if (dialect === 'sqlserver') {
         // SQL Server has no CREATE TABLE IF NOT EXISTS.
         return { query: `IF OBJECT_ID(${escapeLiteral(tableRef, 'sqlserver')}, 'U') IS NULL CREATE TABLE ${tableRef} (\n  ${allDefs}\n);`, params: [] };
@@ -138,6 +138,7 @@ function stringifyUnknown(v: unknown): string {
 
 function streamCell(v: unknown): string | null {
     if (v === null || v === undefined) return null;
+    if (v instanceof Date) return v.toISOString();
     if (typeof v === "object") return JSON.stringify(v);
     return stringifyUnknown(v);
 }
@@ -147,13 +148,22 @@ export function buildInsertIntoStreamStagingQuery(
     columns: string[],
     rows: DataRow[],
     config: DatabaseConfig,
-    cursor?: string
+    cursor?: string,
+    recordNulls = false
 ): QueryInput {
     const dialect = config.sqlDialect;
     const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
     // seq and staged_at are DB-defaulted, so the cursor is the only one ever bound.
-    const insertColumns = cursor !== undefined ? [...columns, STAGING_CURSOR_COLUMN] : columns;
+    const insertColumns = [
+        ...columns,
+        ...(cursor !== undefined ? [STAGING_CURSOR_COLUMN] : []),
+        ...(recordNulls ? [STAGING_NULLS_COLUMN] : []),
+    ];
     const cellFor = (row: DataRow, col: string) => {
+        if (col === STAGING_NULLS_COLUMN) {
+            const nulls = columns.filter(c => row[c] === null);
+            return nulls.length > 0 ? JSON.stringify(nulls) : null;
+        }
         if (col !== STAGING_CURSOR_COLUMN) return streamCell(row[col]);
         if (cursor === undefined) throw new Error("buildInsertIntoStreamStagingQuery: STAGING_CURSOR_COLUMN requested with no cursor.");
         return cursor;
@@ -212,22 +222,6 @@ export function buildDropStreamStagingTableQuery(
     return { query: `DROP TABLE IF EXISTS ${tableRef}`, params: [] };
 }
 
-export function buildOrphanSearchQuery(
-    table: string,
-    prefix: string,
-    config: DatabaseConfig
-): QueryInput {
-    const schema = config.schema || config.database || '';
-    const pattern = orphanPattern(table, prefix);
-    const where = config.sqlDialect === 'mysql' ? '? AND table_name LIKE ?'
-        : config.sqlDialect === 'sqlserver' ? '@p0 AND table_name LIKE @p1'
-        : '$1 AND table_name LIKE $2';
-    return {
-        query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ${where}`,
-        params: [schema, pattern]
-    };
-}
-
 const MYSQL_NUMERIC = ['int', 'bigint', 'smallint', 'tinyint', 'mediumint'];
 const MYSQL_FLOAT   = ['float', 'double'];
 const MYSQL_DATE    = ['date'];
@@ -241,7 +235,8 @@ const PG_BIGINT  = ['bigint'];
 const PG_SMALL   = ['smallint', 'tinyint'];
 const PG_FLOAT   = ['float', 'double'];
 const PG_DATE    = ['date'];
-const PG_TS      = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
+const PG_TS      = ['datetime', 'timestamp'];
+const PG_TSTZ    = ['datetimetz', 'timestamptz'];
 const PG_TIME    = ['time'];
 const PG_BOOL    = ['boolean'];
 
@@ -251,7 +246,8 @@ const SS_BIGINT   = ['bigint'];
 const SS_SMALL    = ['smallint', 'tinyint'];
 const SS_FLOAT    = ['float', 'double'];
 const SS_DATE     = ['date'];
-const SS_DATETIME = ['datetime', 'datetimetz', 'timestamp', 'timestamptz'];
+const SS_DATETIME = ['datetime', 'timestamp'];
+const SS_OFFSET   = ['datetimetz', 'timestamptz'];
 const SS_TIME     = ['time'];
 const SS_BOOL     = ['boolean'];
 
@@ -284,6 +280,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
             { types: PG_SMALL, target: 'SMALLINT' },
             { types: PG_FLOAT, target: 'FLOAT' },
             { types: PG_TS, target: 'TIMESTAMP' },
+            { types: PG_TSTZ, target: 'TIMESTAMPTZ' }, // TIMESTAMP would ignore the offset
             { types: PG_DATE, target: 'DATE' },
             { types: PG_TIME, target: 'TIME' },
             { types: PG_BOOL, target: 'BOOLEAN' },
@@ -299,6 +296,7 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
             { types: SS_SMALL, target: 'SMALLINT' },
             { types: SS_FLOAT, target: 'FLOAT' },
             { types: SS_DATETIME, target: 'DATETIME2' },
+            { types: SS_OFFSET, target: 'DATETIMEOFFSET' }, // DATETIME2 would ignore the offset
             { types: SS_DATE, target: 'DATE' },
             { types: SS_TIME, target: 'TIME' },
             { types: SS_BOOL, target: 'BIT' },
@@ -306,9 +304,9 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
     },
 };
 
-function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number }): string {
+function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number; fractionDigits?: number }, expression?: string): string {
     const cfg = CAST_DIALECTS[dialect];
-    const q = qi(col, dialect);
+    const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
     if (t === 'decimal') {
         const len = assertSafeLength(colDef.length  ?? 10, 'length');
@@ -316,9 +314,27 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
         return cfg.wrap(q, cfg.decimalTarget(len, dec));
     }
     for (const group of cfg.groups) {
-        if (group.types.includes(t)) return cfg.wrap(q, group.target);
+        if (group.types.includes(t)) return cfg.wrap(q, dialect === 'mysql' && colDef.fractionDigits ? `${group.target}(${assertSafeLength(colDef.fractionDigits)})` : group.target);
     }
     return q;
+}
+
+/** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
+export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
+    // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
+    if (config.thousandsSeparator === '.') return true;
+    return Object.keys(metaData).some(column => {
+        const { type, fractionDigits } = metaData[column];
+        if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
+        if (config.columnDateOrders && column in config.columnDateOrders) return true;
+        const cutsFractions = config.sqlDialect === 'mysql' ? !fractionDigits : fractionDigits !== undefined;
+        return rows.some(row => {
+            const text: unknown = row[column];
+            if (typeof text !== 'string') return false;
+            return (cutsFractions && hasFraction(text)) || (type !== 'datetimetz' && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
+                || (!!config.sourceTimeZone && !/(Z|[+-]\d{2}:?\d{2})$/.test(text));
+        });
+    });
 }
 
 export function buildMergeFromStreamQuery(
@@ -327,10 +343,12 @@ export function buildMergeFromStreamQuery(
     metaData: MetadataHeader,
     insertType: 'UPDATE' | 'INSERT',
     config: DatabaseConfig,
-    dedupOnPrimaryKey?: boolean
+    dedupOnPrimaryKey?: boolean,
+    gaps?: { stagedColumns?: string[]; absentColumns?: string[]; comparisons?: KeyComparisons; nullTextColumns?: string[] }
 ): QueryInput {
     const dialect = config.sqlDialect;
     const schemaPrefix = schemaPrefixFor(config);
+    const replaySafe = isKeyedUpsert(insertType, metaData, config);
 
     const columns = Object.keys(metaData);
     const primaryKeys = columns.filter(c => metaData[c].primary);
@@ -341,28 +359,60 @@ export function buildMergeFromStreamQuery(
     // Postgres and SQL Server reject duplicate source keys, only MySQL tolerates them.
     const dedupKeys = Object.keys(metaData).filter(c => metaData[c].primary);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
-    const stagingRef = wantsDedup
+    const dedupedRef = wantsDedup
         ? `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
           + `${dedupKeys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
           + `) AS ${qi('_autosql_rn', dialect)} FROM ${rawStagingRef}) ${qi('_autosql_d', dialect)} `
-          + `WHERE ${qi('_autosql_rn', dialect)} = 1) ${qi('_autosql_s', dialect)}`
+          + `WHERE ${qi('_autosql_rn', dialect)} = 1)`
         : rawStagingRef;
+    const absent = replaySafe ? gaps?.absentColumns ?? [] : [];
+    const stored = (column: string) => qi(`_autosql_k${absent.indexOf(column)}`, dialect);
+    const s = qi('_autosql_s', dialect), t = qi('_autosql_t', dialect), x = qi('_autosql_x', dialect);
+    const like = (k: string, expression: string) => gaps?.comparisons && k in gaps.comparisons ? gaps.comparisons[k](expression) : expression;
+    const sameKey = (target: string, source: string) => dedupKeys.map(k =>
+        `${target}.${qi(k, dialect)} = ${like(k, castColumn(dialect, k, metaData[k], `${source}.${qi(k, dialect)}`))}`).join(' AND ');
+    // Locked, so another load can't change a stored value between this read and the merge. MySQL locks what it reads here.
+    const storedRows = dialect === 'pgsql'
+        ? `(SELECT ${x}.* FROM ${mainRef} ${x} JOIN ${dedupedRef} ${s} ON ${sameKey(x, s)} FOR UPDATE OF ${x}) ${t}`
+        : `${mainRef} ${t}${dialect === 'sqlserver' ? ' WITH (UPDLOCK, HOLDLOCK)' : ''}`;
+    const stagingRef = absent.length > 0
+        ? `(SELECT ${s}.*, ${absent.map(c => `${t}.${qi(c, dialect)} AS ${stored(c)}`).join(', ')} FROM ${dedupedRef} ${s} LEFT JOIN ${storedRows} ON ${sameKey(t, s)}) ${qi('_autosql_j', dialect)}`
+        : wantsDedup ? `${dedupedRef} ${s}` : rawStagingRef;
+    const isAbsent = (column: string) => {
+        const name = escapeLiteral(JSON.stringify(column), dialect), nulls = qi(STAGING_NULLS_COLUMN, dialect);
+        const position = dialect === 'mysql' ? `LOCATE(${name}, ${nulls})` : dialect === 'pgsql' ? `POSITION(${name} IN ${nulls})` : `CHARINDEX(${name}, ${nulls})`;
+        return `${qi(column, dialect)} IS NULL AND (${nulls} IS NULL OR ${position} = 0)`;
+    };
+    // Compared byte for byte: MySQL and SQL Server would otherwise also match the surname "Null", or text of only spaces.
+    const nullTextAsNull = (column: string): string => {
+        const cell = qi(column, dialect);
+        const matches = (config.nullValues ?? NULL_VALUES).map(text => {
+            const literal = escapeLiteral(text, dialect);
+            return dialect === 'mysql' ? `CAST(${cell} AS BINARY) = CAST(${literal} AS BINARY)`
+                : dialect === 'sqlserver' ? `(${cell} = N${literal} COLLATE Latin1_General_BIN2 AND DATALENGTH(${cell}) = ${text.length * 2})`
+                : `${cell} = ${literal}`;
+        });
+        return `CASE WHEN ${matches.join(' OR ')} THEN NULL ELSE ${cell} END`;
+    };
+    const valueOf = (column: string): string => {
+        // autosql's own columns aren't staged, so their value for this load goes in directly.
+        if (gaps?.stagedColumns && !gaps.stagedColumns.includes(column)) {
+            const value = sqlize(metaData[column].calculatedDefault ?? null, metaData[column].type, DIALECT_CONFIGS[dialect], config) as string | null;
+            return castColumn(dialect, column, metaData[column], value === null ? 'NULL' : escapeLiteral(value, dialect));
+        }
+        const cast = castColumn(dialect, column, metaData[column], gaps?.nullTextColumns?.includes(column) ? nullTextAsNull(column) : undefined);
+        return absent.includes(column) ? `CASE WHEN ${isAbsent(column)} THEN ${stored(column)} ELSE ${cast} END` : cast;
+    };
     const colList  = columns.map(c => qi(c, dialect)).join(', ');
 
     if (dialect === 'mysql') {
-        const castList = columns.map(c => castColumn('mysql', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
-        if (insertType === 'UPDATE') {
-            const updateCols = columns.filter(c => !primaryKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            if (updateCols.length > 0) {
-                const set = updateCols.map(c => `${qi(c, dialect)} = VALUES(${qi(c, dialect)})`).join(', ');
-                q += ` ON DUPLICATE KEY UPDATE ${set}`;
-            }
-        }
-        return { query: q, params: [] };
+        if (replaySafe) q += mysqlUpsertTail(table, columns, metaData);
+        return { query: q, params: [], replaySafe };
     } else if (dialect === 'sqlserver') {
-        const castList = columns.map(c => castColumn('sqlserver', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         // A surrogate or missing PK leaves nothing to match on, so append (§3.7).
         const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
         if (insertType === 'UPDATE' && mergeKeys.length > 0) {
@@ -374,24 +424,15 @@ export function buildMergeFromStreamQuery(
                 q += `WHEN MATCHED THEN UPDATE SET ${updateCols.map(c => `target.${qi(c, dialect)} = source.${qi(c, dialect)}`).join(', ')} `;
             }
             q += `WHEN NOT MATCHED THEN INSERT (${colList}) VALUES (${columns.map(c => `source.${qi(c, dialect)}`).join(', ')});`;
-            return { query: q, params: [] };
+            return { query: q, params: [], replaySafe };
         }
         return { query: `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef};`, params: [] };
     } else {
-        const castList = columns.map(c => castColumn('pgsql', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
-        if (insertType === 'UPDATE' && primaryKeys.length > 0) {
-            const updateCols = columns.filter(c => !primaryKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            const conflict = `ON CONFLICT (${primaryKeys.map(c => qi(c, dialect)).join(', ')})`;
-            if (updateCols.length > 0) {
-                const set = updateCols.map(c => `${qi(c, dialect)} = EXCLUDED.${qi(c, dialect)}`).join(', ');
-                q += ` ${conflict} DO UPDATE SET ${set}`;
-            } else {
-                q += ` ${conflict} DO NOTHING`;
-            }
-        }
-        return { query: q, params: [] };
+        if (replaySafe) q += pgsqlUpsertTail(columns, metaData);
+        return { query: q, params: [], replaySafe };
     }
 }
 

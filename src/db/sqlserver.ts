@@ -12,7 +12,7 @@ import { SqlServerTableQueryBuilder } from "./queryBuilders/sqlserver/tableBuild
 import { SqlServerIndexQueryBuilder } from "./queryBuilders/sqlserver/indexBuilder";
 import { SqlServerInsertQueryBuilder } from "./queryBuilders/sqlserver/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { SchemaLockTimeoutError } from "../errors";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
@@ -210,6 +210,11 @@ export class SqlServerDatabase extends Database {
         // mssql releases the pooled connection itself on commit()/rollback().
     }
 
+    private running = new WeakMap<object, { cancel: () => void }>();
+
+    // mssql refuses to roll back while a request runs, so that has to be cancelled first.
+    protected interrupt(client: MssqlTransaction): void { this.running.get(client)?.cancel(); }
+
     protected destroyConnection(_client: MssqlTransaction): void {
         // mssql exposes no per-client handle to destroy; the pool manages connection health (A24).
     }
@@ -235,6 +240,12 @@ export class SqlServerDatabase extends Database {
 
     protected getPermanentErrors(): Promise<string[]> {
         return Promise.resolve(SQL_SERVER_PERMANENT_ERRORS);
+    }
+
+    protected isServerRefusal(error: unknown): boolean {
+        // A commit error keeps the server's number on originalError. EABORT and ENOTBEGUN mean COMMIT was never sent.
+        const { number, code, originalError } = error as { number?: unknown; code?: unknown; originalError?: { number?: unknown } };
+        return typeof number === "number" || typeof originalError?.number === "number" || code === "EABORT" || code === "ENOTBEGUN";
     }
 
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
@@ -271,6 +282,7 @@ export class SqlServerDatabase extends Database {
         const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
 
         const request = client ? new this.sql.Request(client) : pool.request();
+        if (client) this.running.set(client, request as unknown as { cancel: () => void });
         // By default a string is declared at its own length, so each batch would recompile; one fixed width reuses the plan.
         params.forEach((value: unknown, i: number) => {
             if (value === null || value === undefined || (typeof value === "string" && value.length <= 4000)) {
@@ -401,22 +413,13 @@ export class SqlServerDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-            const schema = this.getConfig().schema;
-            const schemaPrefix = schema ? `${escapeIdentifier(schema, "sqlserver")}.` : "";
-            const indexesToDrop = uniqueIndexesResult.results
-                .map((row) => normalizeResultKeys(row))
-                .filter((row) => row.columns)
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "sqlserver")} ON ${schemaPrefix}${escapeIdentifier(table, "sqlserver")}`);
-            if (indexesToDrop.length > 0) {
-                queries.push({ query: indexesToDrop.join("; ") + ";", params: [] });
-            }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
 
+        const lockedKeys = Object.keys(alterTableChanges.modifyColumns).filter(column => alterTableChanges.modifyColumns[column].primary);
+        if (lockedKeys.length > 0 && !isStagingTable && !(alterPrimaryKey && alterTableChanges.primaryKeyChanges.length > 0)) {
+            throw new Error(SqlServerTableQueryBuilder.explainLockedKey(table, lockedKeys.map(column => ({ column, definition: alterTableChanges.modifyColumns[column] })), this.getConfig().schema));
+        }
         const alterQueries = SqlServerTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);
 

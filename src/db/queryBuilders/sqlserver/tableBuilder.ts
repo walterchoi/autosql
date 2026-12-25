@@ -4,6 +4,7 @@ import type { DialectConfig } from "../../../config/types";
 import { generateSafeConstraintName, getTempTableName } from "../../../helpers/utilities";
 import { escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
 import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
+import { columnsToRelax } from "../shared/insertBuilderShared";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
@@ -40,6 +41,40 @@ function renderColumnType(column: ColumnDefinition, cfg: DialectConfig): string 
     }
 
     return rendered;
+}
+
+// ALTER COLUMN needs the full type. Computed and identity columns match nothing: they are never missing from a load.
+const CURRENT_TYPE_AS_NULLABLE = `SELECT @type = TYPE_NAME(c.user_type_id) + CASE
+    WHEN ty.name IN (N'nvarchar', N'nchar') THEN N'(' + CASE c.max_length WHEN -1 THEN N'MAX' ELSE CAST(c.max_length / 2 AS NVARCHAR(10)) END + N')'
+    WHEN ty.name IN (N'varchar', N'char', N'varbinary', N'binary') THEN N'(' + CASE c.max_length WHEN -1 THEN N'MAX' ELSE CAST(c.max_length AS NVARCHAR(10)) END + N')'
+    WHEN ty.name IN (N'decimal', N'numeric') THEN N'(' + CAST(c.precision AS NVARCHAR(10)) + N',' + CAST(c.scale AS NVARCHAR(10)) + N')'
+    WHEN ty.name IN (N'datetime2', N'time', N'datetimeoffset') THEN N'(' + CAST(c.scale AS NVARCHAR(10)) + N')'
+    ELSE N'' END + ISNULL(N' COLLATE ' + c.collation_name, N'') + N' NULL'
+FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+WHERE c.object_id = OBJECT_ID(@t) AND c.name = @col AND c.is_computed = 0 AND c.is_identity = 0;`;
+
+// The ALTER fails while an index depends on the column (error 5074), so single-column indexes are dropped and
+// recreated in the same batch. Composite indexes are left alone and still fail (spec-4 §3.6).
+function alterColumnQuery(qualified: string, columnName: string, setType: string): QueryInput {
+    return {
+        query:
+`DECLARE @t NVARCHAR(512) = ${lit(qualified)}, @col SYSNAME = ${lit(columnName)}, @type NVARCHAR(300);
+${setType}
+DECLARE @objs TABLE (nm SYSNAME, is_uq BIT, is_uqc BIT);
+INSERT INTO @objs
+SELECT i.name, i.is_unique, i.is_unique_constraint
+FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+WHERE i.object_id = OBJECT_ID(@t) AND c.name = @col AND i.is_primary_key = 0 AND @type IS NOT NULL
+  AND (SELECT COUNT(*) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id) = 1;
+DECLARE @sql NVARCHAR(MAX) = N'';
+SELECT @sql = @sql + CASE WHEN is_uqc = 1 THEN N'ALTER TABLE ' + @t + N' DROP CONSTRAINT ' + QUOTENAME(nm) + N';' ELSE N'DROP INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N';' END FROM @objs;
+IF @type IS NOT NULL SET @sql = @sql + N'ALTER TABLE ' + @t + N' ALTER COLUMN ' + QUOTENAME(@col) + N' ' + @type + N';';
+SELECT @sql = @sql + CASE WHEN is_uqc = 1 THEN N'ALTER TABLE ' + @t + N' ADD CONSTRAINT ' + QUOTENAME(nm) + N' UNIQUE (' + QUOTENAME(@col) + N');' WHEN is_uq = 1 THEN N'CREATE UNIQUE INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N' (' + QUOTENAME(@col) + N');' ELSE N'CREATE INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N' (' + QUOTENAME(@col) + N');' END FROM @objs;
+EXEC (@sql);`,
+        params: []
+    };
 }
 
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
@@ -145,9 +180,7 @@ export const SqlServerTableQueryBuilder = {
         }
 
         // SQL Server can't combine ALTER COLUMNs, so each column gets its own statement.
-        const handledNullable = new Set<string>();
         for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
-            handledNullable.add(columnName);
             const wantsNull = column.allowNull || changes.nullableColumns.includes(columnName);
 
             let serverType: string;
@@ -164,31 +197,9 @@ export const SqlServerTableQueryBuilder = {
             // Default changes are deliberately not emitted: `ALTER COLUMN ... SET DEFAULT` is invalid in SQL Server.
             const nullability = wantsNull ? "NULL" : "NOT NULL";
 
-            // A type change fails while an index depends on the column (error 5074), so single-column indexes are dropped
-            // and recreated in one batch. Composite indexes are left alone and still fail (spec-4 §3.6).
             const isTypeChange = !!(column.type && column.previousType && column.type !== column.previousType);
             if (isTypeChange) {
-                const qcol = q(columnName);
-                queries.push({
-                    query:
-`DECLARE @t NVARCHAR(512) = ${lit(qualified)};
-DECLARE @objs TABLE (nm SYSNAME, is_uq BIT, is_uqc BIT);
-INSERT INTO @objs
-SELECT i.name, i.is_unique, i.is_unique_constraint
-FROM sys.indexes i
-JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE i.object_id = OBJECT_ID(@t) AND c.name = ${lit(columnName)} AND i.is_primary_key = 0
-  AND (SELECT COUNT(*) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id) = 1;
-DECLARE @drop NVARCHAR(MAX) = N'';
-SELECT @drop = @drop + CASE WHEN is_uqc = 1 THEN N'ALTER TABLE ' + @t + N' DROP CONSTRAINT ' + QUOTENAME(nm) + N';' ELSE N'DROP INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N';' END FROM @objs;
-IF LEN(@drop) > 0 EXEC (@drop);
-ALTER TABLE ${qualified} ALTER COLUMN ${qcol} ${serverType} ${nullability};
-DECLARE @cre NVARCHAR(MAX) = N'';
-SELECT @cre = @cre + CASE WHEN is_uqc = 1 THEN N'ALTER TABLE ' + @t + N' ADD CONSTRAINT ' + QUOTENAME(nm) + N' UNIQUE (${qcol});' WHEN is_uq = 1 THEN N'CREATE UNIQUE INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N' (${qcol});' ELSE N'CREATE INDEX ' + QUOTENAME(nm) + N' ON ' + @t + N' (${qcol});' END FROM @objs;
-IF LEN(@cre) > 0 EXEC (@cre);`,
-                    params: []
-                });
+                queries.push(alterColumnQuery(qualified, columnName, `SET @type = ${lit(`${serverType} ${nullability}`)};`));
             } else {
                 queries.push({
                     query: `ALTER TABLE ${qualified} ALTER COLUMN ${q(columnName)} ${serverType} ${nullability};`,
@@ -197,19 +208,9 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
             }
         }
 
-        changes.nullableColumns.forEach(columnName => {
-            if (handledNullable.has(columnName)) return;
-            const meta = changes.modifyColumns[columnName];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- nullableColumns can name a column not in modifyColumns
-            const typeSource = meta?.type || meta?.previousType;
-            if (!typeSource) return; // ALTER COLUMN requires a type
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- meta can be undefined, as above
-            const serverType = renderColumnType({ ...(meta || { type: typeSource }), type: typeSource }, DIALECT_CONFIG);
-            queries.push({
-                query: `ALTER TABLE ${qualified} ALTER COLUMN ${q(columnName)} ${serverType} NULL;`,
-                params: []
-            });
-        });
+        for (const columnName of columnsToRelax(changes, databaseConfig)) {
+            queries.push(alterColumnQuery(qualified, columnName, CURRENT_TYPE_AS_NULLABLE));
+        }
 
         if (databaseConfig?.deleteColumns && changes.dropColumns.length > 0) {
             const dropCols = changes.dropColumns.map(c => q(c)).join(", ");
@@ -217,6 +218,16 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
         }
 
         return queries;
+    },
+
+    explainLockedKey(table: string, columns: { column: string; definition: ColumnDefinition }[], schema?: string): string {
+        const qualified = `${schema ? `${q(schema)}.` : ""}${q(table)}`;
+        return [
+            `SQL Server can't change the type of a primary key column, and ${columns.map(c => q(c.column)).join(", ")} in ${qualified} is too small for this load. Run these steps, then load again:`,
+            `  ALTER TABLE ${qualified} DROP CONSTRAINT <primary key name>;`,
+            ...columns.map(c => `  ALTER TABLE ${qualified} ALTER COLUMN ${q(c.column)} ${renderColumnType(c.definition, DIALECT_CONFIG)} NOT NULL;`),
+            `  ALTER TABLE ${qualified} ADD PRIMARY KEY (<the same key columns>);`,
+        ].join("\n");
     },
 
     getDropTableQuery(table: string, schema?: string): QueryInput {
@@ -253,6 +264,7 @@ IF LEN(@cre) > 0 EXEC (@cre);`,
                     c.COLUMN_NAME,
                     c.DATA_TYPE,
                     c.COLUMN_DEFAULT,
+                    c.DATETIME_PRECISION AS FRACTION_DIGITS,
                     CASE
                         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NOT NULL THEN CONCAT(c.NUMERIC_PRECISION, ',', c.NUMERIC_SCALE)
                         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NULL THEN CAST(c.NUMERIC_PRECISION AS VARCHAR)

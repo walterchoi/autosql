@@ -9,6 +9,7 @@ export interface ColumnDefinition {
   type: string | null;
   length?: number;
   allowNull?: boolean;
+  /** False means duplicates were seen. Leave it unset when unknown, or a real constraint could be dropped. */
   unique?: boolean;
   /** From introspection, never guessed: MySQL names a unique after its column, so an invented name breaks `DROP INDEX`. */
   uniqueName?: string;
@@ -23,6 +24,8 @@ export interface ColumnDefinition {
   /** DDL expression from the catalog. Kept out of `default`, which is bound as a row value and would store its text (A3). */
   ddlDefault?: string | null;
   decimal?: number;
+  /** Fractional second digits, when the column has fewer or more than the dialect's default (MySQL 0, others all). */
+  fractionDigits?: number;
   calculated?: boolean;
   updatedCalculated?: boolean;
   calculatedDefault?: string | number | bigint | boolean | null;
@@ -43,9 +46,12 @@ export interface AutoSQLOptions {
   /** Default `'driver'` leaves it to the database. `'error'` fails with `NullKeyError` before any DDL or write.
    * Cannot see a blank that the caller hashed or encrypted first. */
   onNullKey?: 'driver' | 'error';
+  signal?: AbortSignal;
 }
 
 export interface OpenStreamOptions {
+  /** Covers every `write()` and `end()`. */
+  signal?: AbortSignal;
   /** Identifies the load session, not one run: a run id would give each retry a fresh table and restart the load.
    * One writer per key: autosql does not serialise them. See docs/streaming.md. */
   sessionKey?: string;
@@ -72,6 +78,7 @@ export interface TablePreview {
 
 /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
 export interface AutoSQLPreview {
+  warnings: string[];
   /** More than one entry when `autoSplit` or nested extraction applies. */
   tables: TablePreview[];
   /** Omitted when the default heuristic applies. */
@@ -79,6 +86,8 @@ export interface AutoSQLPreview {
   rowCount: number;
 }
 
+export type KeySource = "caller" | "table" | "inferred" | "none";
+export type DateOrder = "DMY" | "MDY";
 export type supportedDialects = "mysql" | "pgsql" | "sqlserver";
 
 export interface AlterTableChanges {
@@ -139,7 +148,7 @@ export interface DatabaseConfig {
       excludeKeyCandidates?: string[];
       /** Default 0 (always infer). Under about ten rows nearly every column looks unique. */
       minRowsForKeyInference?: number;
-      /** Default true. Set false when one batch can't prove uniqueness. Wins over `inferAdditionalUniques`. */
+      /** Default false: a column that is distinct in one load may repeat in the next. False wins over `inferAdditionalUniques`. */
       inferUnique?: boolean;
       /** Default true. Set false for composite keys: a stray `UNIQUE(id)` on MySQL lets an upsert overwrite another key's row. */
       inferAdditionalUniques?: boolean;
@@ -175,7 +184,20 @@ export interface DatabaseConfig {
       historyTables?: string[];
       addNested?: boolean;
       nestedTables?: string[];
+      /** Default false: null clears the stored value. True leaves out a column that is null in every row of the load. */
       excludeBlankColumns?: boolean;
+      /** For dates such as 03/04/2026. Unset, the order is worked out from the load, and text is kept if nothing settles it. */
+      dateOrder?: DateOrder;
+      /** Text that means null. Default `['', 'null', '\\N']`. `[]` stores text exactly as sent. */
+      nullValues?: string[];
+      /** `'error'` fails a load whose keys differ only in ways the database ignores (ABC and abc). Needs staging. */
+      onKeyCollision?: "database" | "error";
+      /** Default false. True keeps the database's own messages, which can quote row values, out of results and logs. */
+      redactErrors?: boolean;
+      /** Internal: the order worked out for each column of the current load. Null means nothing settled it. */
+      columnDateOrders?: Record<string, DateOrder | null>;
+      /** Default `'keep'`: a field missing from a row keeps the stored value when the row updates. `'null'` clears it. */
+      absentFields?: "keep" | "null";
 
       /** Default false because it mutates data: strips NUL bytes and unpaired surrogates, which Postgres rejects. */
       sanitizeInvalidChars?: boolean;
@@ -236,7 +258,7 @@ export interface DatabaseConfig {
       rejectedRowsTable?: string;
       /** Default: same as `schema`. */
       rejectedRowsSchema?: string;
-      /** Default false: orphans are dropped when the next stream to the same table opens. */
+      /** Default false: leftovers over 24 hours old are dropped by the next load or stream into the same table. */
       keepOrphanedStagingTables?: boolean;
 
       /** Default `"temp_staging__"`. */
@@ -289,7 +311,14 @@ export interface SSHKeys {
 }
 
 export type QueryInput = string | QueryWithParams;
-export type QueryWithParams = { query: string; params?: unknown[] };
+export type QueryWithParams = {
+  query: string;
+  params?: unknown[];
+  /** Set only when running it twice stores the same rows as once, so it can run again after a lost COMMIT reply. */
+  replaySafe?: boolean;
+  /** Leaves its rows out of `affectedRows`. */
+  uncounted?: boolean;
+};
 
 export interface TranslateMap {
     serverToLocal: Record<string, string>;
@@ -326,7 +355,11 @@ export interface InsertInput {
   data: DataRow[],
   metaData: MetadataHeader,
   previousMetaData: AlterTableChanges | MetadataHeader | null,
-  comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader },
+  comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader, untouched?: MetadataHeader },
+  /** Columns that some rows lack and must keep. Staging marks which rows. */
+  absentColumns?: string[],
+  /** History input only: the columns the load writes. */
+  writtenColumns?: string[],
   runQuery?: boolean,
   /** Set by `preview()`: nothing may be written, not even the best-effort steps `runQuery: false` still runs. */
   dryRun?: boolean,
@@ -336,6 +369,12 @@ export interface InsertInput {
 }
 
 export interface QueryResult {
+    /** Loads only. Everything a logger's `warn` would have been told. */
+    warnings?: string[];
+    /** Loads only: rows written to `rejectedRowsTable` instead of the target. */
+    rejectedRows?: number;
+    /** Loads only: who chose the primary key. */
+    keySource?: KeySource;
     start: Date; 
     end: Date; 
     duration: number;

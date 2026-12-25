@@ -2,6 +2,9 @@ import { DEFAULTS, DEFAULT_LENGTHS, MYSQL_MAX_ROW_SIZE, POSTGRES_MAX_ROW_SIZE, M
 import type { DatabaseConfig, MetadataHeader, DialectConfig, AlterTableChanges, supportedDialects, SqlizeRule, QueryResult, DataRow, ColumnDefinition } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import crypto from 'crypto';
+import { fitTableName } from './stagingNames';
+import { toIsoDate } from './dateOrder';
+import { COMMIT_UNKNOWN } from '../errors';
 export function isObject(val: unknown): boolean {
     return val !== null && typeof val === "object";
 }
@@ -39,7 +42,7 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             maxVarcharLength: DEFAULTS.maxVarcharLength,
             autoSplit: DEFAULTS.autoSplit,
             insertStack: DEFAULTS.insertStack,
-            insertType: DEFAULTS.insertType as "UPDATE" | "INSERT",
+            insertType: DEFAULTS.insertType,
             safeMode: DEFAULTS.safeMode,
             deleteColumns: DEFAULTS.deleteColumns,
             useWorkers: DEFAULTS.useWorkers,
@@ -51,9 +54,12 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             decimalToVarchar: DEFAULTS.decimalToVarchar,
             addNested: DEFAULTS.addNested,
             excludeBlankColumns: DEFAULTS.excludeBlankColumns,
+            absentFields: DEFAULTS.absentFields,
             stagingPrefix: DEFAULTS.stagingPrefix,
             historyTableSuffix: DEFAULTS.historyTableSuffix,
             sanitizeInvalidChars: DEFAULTS.sanitizeInvalidChars,
+            redactErrors: DEFAULTS.redactErrors,
+            onKeyCollision: DEFAULTS.onKeyCollision,
             bulkLoad: DEFAULTS.bulkLoad,
             upgradeCharset: DEFAULTS.upgradeCharset,
             surrogateKey: DEFAULTS.surrogateKey,
@@ -85,6 +91,9 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
         }
         if (merged.categorical !== undefined && (merged.categorical <= 0 || merged.categorical >= 1)) {
             throw new Error("categorical must be between 0 (exclusive) and 1 (exclusive).");
+        }
+        if (merged.onKeyCollision === "error" && !merged.useStagingInsert) {
+            throw new Error("onKeyCollision: 'error' requires useStagingInsert to be enabled.");
         }
         if (merged.addHistory && !merged.useStagingInsert) {
             throw new Error("addHistory requires useStagingInsert to be enabled.");
@@ -367,6 +376,13 @@ export function parseDatabaseLength(lengthStr?: string): { length?: number; deci
     return { length, decimal };
 }
 
+/** Undefined at the dialect's default, which keeps the metadata of ordinary columns as it was. */
+function declaredFractionDigits(reported: unknown, type: string, dialect?: supportedDialects): number | undefined {
+    if (!dialect || reported === null || reported === undefined || !["datetime", "datetimetz"].includes(type)) return undefined;
+    const digits = Number(reported);
+    return digits === FRACTION_DIGITS[dialect] ? undefined : digits;
+}
+
 export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectConfig ): MetadataHeader | Record<string, MetadataHeader> | null {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- plain-JS callers can pass null/undefined.
     if (!rows || rows.length === 0) return null;
@@ -431,6 +447,7 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
             index: columnKey === "INDEX",
             autoIncrement: autoIncrement,
             decimal: lengthInfo.decimal ?? undefined,
+            fractionDigits: declaredFractionDigits(normalizedRow["fraction_digits"], dataType, dialectConfig?.dialect),
             // Not `default`: getInsertValues would bind the DDL expression string as a row value and corrupt stored data (A3).
             ddlDefault: normalizedRow["column_default"] as ColumnDefinition["ddlDefault"],
         };
@@ -481,6 +498,19 @@ export function tableChangesExist(alterTableChanges: AlterTableChanges): boolean
     } else {
         return false
     }
+}
+
+/** Null when nothing in the table changes. A change held back by its opt-in flag isn't a migration. */
+export function appliedChanges(changes: AlterTableChanges, previous: MetadataHeader | null, created: MetadataHeader, config: DatabaseConfig): AlterTableChanges | null {
+    // Recorded so that drift can be detected from the first load on.
+    if (!previous) return { ...changes, addColumns: created };
+    const applied: AlterTableChanges = {
+        ...changes,
+        dropColumns: config.deleteColumns ? changes.dropColumns : [],
+        noLongerUnique: config.dropUniqueConstraints ? changes.noLongerUnique : [],
+        primaryKeyChanges: config.updatePrimaryKey ? changes.primaryKeyChanges : [],
+    };
+    return tableChangesExist(applied) ? applied : null;
 }
 
 export function isMetadataHeader(input: unknown): input is MetadataHeader {
@@ -735,8 +765,9 @@ export function createRowBinder(metaData: MetadataHeader, dialectConfig?: Dialec
     // Omit the generated surrogate: Postgres rejects NULL into a BIGSERIAL. Not gated on autoIncrement alone, as callers may
     // upsert a real AUTO_INCREMENT PK. Insert builders use the same gate, keeping columns and params aligned.
     const excludeAutoIncrement = databaseConfig?.surrogateKey === true;
-    const convert = (value: unknown, meta: ColumnDefinition): unknown => {
-      const out = sqlizeValues && dialectConfig ? sqlize(value, meta.type, dialectConfig, databaseConfig) : value;
+    const convert = (value: unknown, meta: ColumnDefinition, column: string): unknown => {
+      if (sqlizeValues && meta.type !== null && meta.type !== "time" && GROUPINGS.dateGroup.includes(meta.type)) value = toIsoDate(value, column, databaseConfig);
+      const out = sqlizeValues && dialectConfig ? sqlize(value, meta.type, dialectConfig, databaseConfig, meta.fractionDigits) : value;
       // About what a column can store, not escaping: the driver still binds parameters.
       return sanitize && typeof out === "string" ? sanitizeString(out) : out;
     };
@@ -760,10 +791,10 @@ export function createRowBinder(metaData: MetadataHeader, dialectConfig?: Dialec
             value = null;
         }
       }
-      if (memo === null || typeof value !== "string") return convert(value, meta);
+      if (memo === null || typeof value !== "string") return convert(value, meta, column);
       let out = memo.get(value);
       if (out === undefined) {
-        out = convert(value, meta);
+        out = convert(value, meta, column);
         if (memo.size >= DATE_MEMO_LIMIT) memo.clear();
         memo.set(value, out);
       }
@@ -796,13 +827,12 @@ function tzOffsetMinutes(utcMs: number, timeZone: string): number {
 
 // Two passes so a wall-clock near a DST change resolves to one deterministic instant. Precision is milliseconds.
 function zonedWallClockToUtcIso(Y: string, Mo: string, D: string, h: string, mi: string, se: string, frac: string | undefined, timeZone: string): string {
-    const ms = frac ? Math.round(parseFloat(frac) * 1000) : 0;
-    const naiveUtc = Date.UTC(+Y, +Mo - 1, +D, +h, +mi, +se, ms);
+    const naiveUtc = Date.UTC(+Y, +Mo - 1, +D, +h, +mi, +se);
     const off1 = tzOffsetMinutes(naiveUtc, timeZone);
     let utc = naiveUtc - off1 * 60000;
     const off2 = tzOffsetMinutes(utc, timeZone);
     if (off2 !== off1) utc = naiveUtc - off2 * 60000;
-    return new Date(utc).toISOString();
+    return `${new Date(utc).toISOString().slice(0, 19)}${frac ?? ""}Z`;
 }
 
 /** A1: never pass a zoneless value to `new Date()`. It parses in the host zone and silently shifts the time, which UTC-only
@@ -830,7 +860,9 @@ function normalizeDateValue(strValue: string, columnType: string, sourceTimeZone
             return s;
         }
         const d = new Date(s);
-        if (!isNaN(d.getTime())) return d.toISOString();
+        // toISOString stops at milliseconds, and an offset never changes the fraction.
+        const fraction = /:\d{2}(\.\d+)/.exec(s)?.[1] ?? "";
+        if (!isNaN(d.getTime())) return `${d.toISOString().slice(0, 19)}${fraction}Z`;
         // Unparseable despite its zone marker: fall through to textual handling.
     }
 
@@ -882,12 +914,23 @@ function compiledRules(rules: SqlizeRule[], type: string): CompiledRule[] {
     return compiled;
 }
 
-export function sqlize(value: unknown, columnType: string | null, dialectConfig: DialectConfig, databaseConfig?: DatabaseConfig ): unknown {
+export const NULL_VALUES = ["", "null", "\\N"];
+
+export function isNullValue(value: unknown, config?: DatabaseConfig): boolean {
+    return value === null || value === undefined || (typeof value === "string" && (config?.nullValues ?? NULL_VALUES).includes(value));
+}
+
+/** What a column without a declared precision keeps. The rest is cut, because the server would round it up. */
+const FRACTION_DIGITS = { mysql: 0, pgsql: 6, sqlserver: 7 };
+
+export function sqlize(value: unknown, columnType: string | null, dialectConfig: DialectConfig, databaseConfig?: DatabaseConfig, fractionDigits?: number): unknown {
     try {
-        if (value === null) return null;
+        if (value === null || isNullValue(value, databaseConfig)) return null;
         if(!columnType) {return value};
 
         const type = columnType.toLowerCase();
+        // String(date) is local time in a format no database reads.
+        if (value instanceof Date && type !== "json") value = value.toISOString();
         if (type === "json") {
             try {
                 if (typeof value === "string") {
@@ -903,7 +946,7 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
                     return JSON.stringify({ value });
                 }
             } catch (err) {
-                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${JSON.stringify({ value, error: err instanceof Error ? err.message : String(err) })}`);
+                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${err instanceof Error ? err.message : String(err)}`);
                 return null;
             }
         }
@@ -937,8 +980,16 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
         for (const rule of compiledRules(dialectConfig.sqlize, type)) {
             strValue = strValue.replace(rule.regex, rule.replace);
         }
+        if (isDateLike) {
+            const digits = fractionDigits ?? FRACTION_DIGITS[dialectConfig.dialect];
+            strValue = strValue.replace(/(:\d{2})\.(\d+)/, (_, seconds: string, fraction: string) => {
+                const kept = fraction.slice(0, digits);
+                return /[1-9]/.test(kept) ? `${seconds}.${kept}` : seconds;
+            });
+        }
 
-        if(strValue === '' || strValue === 'null') {
+        // Text can hold these exactly; no other type can.
+        if (!GROUPINGS.textGroup.includes(type) && (strValue === '' || strValue === 'null')) {
             return null
         }
 
@@ -959,7 +1010,7 @@ export function getNextTableName(tableName: string): string {
 };
 
 export function getTempTableName(tableName: string, stagingPrefix = "temp_staging__"): string {
-    return tableName.startsWith(stagingPrefix) ? tableName : `${stagingPrefix}${tableName}`;
+    return tableName.startsWith(stagingPrefix) ? tableName : `${stagingPrefix}${fitTableName(tableName, stagingPrefix.length)}`;
 }
 
 export function getTrueTableName(tableName: string, stagingPrefix = "temp_staging__", historyTableSuffix = "__history"): string {
@@ -1064,7 +1115,7 @@ export function throwIfFailedResults(results: QueryResult[], action = "operation
 
       // Lets a top-level catch report the driver error code as QueryResult.errorCode.
       const err = new Error(message) as Error & { code?: string };
-      const withCode = failed.find(r => r.errorCode);
+      const withCode = failed.find(r => r.errorCode === COMMIT_UNKNOWN) ?? failed.find(r => r.errorCode);
       if (withCode?.errorCode) err.code = withCode.errorCode;
       throw err;
     }

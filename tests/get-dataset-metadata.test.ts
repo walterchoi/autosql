@@ -47,7 +47,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
             };
 
-            const metadata = await getMetaData(config, jsonData);
+            const metadata = await getMetaData({ ...config, inferUnique: true }, jsonData);
             expect(metadata).toEqual(expectedMetadata);
         });
         
@@ -93,7 +93,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
             };
 
-            const metadata = await getMetaData(config, jsonData);
+            const metadata = await getMetaData({ ...config, inferUnique: true }, jsonData);
             expect(metadata).toMatchObject(expectedMetadata);
         });
 
@@ -142,7 +142,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
             };
 
-            const metadata = await getMetaData(config, jsonData);
+            const metadata = await getMetaData({ ...config, inferUnique: true }, jsonData);
             expect(metadata).toMatchObject(expectedMetadata);
         });
 
@@ -180,7 +180,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
             };
 
-            const metadata = await getMetaData(config, jsonData);
+            const metadata = await getMetaData({ ...config, inferUnique: true }, jsonData);
             expect(metadata).toEqual(expectedMetadata);
         });
     });

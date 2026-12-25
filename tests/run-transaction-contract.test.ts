@@ -16,6 +16,32 @@ describe("runTransaction never rejects (A16)", () => {
     }, 15000);
 });
 
+describe("a lost COMMIT reply stays unknown until a retry succeeds", () => {
+    const UPSERT = { query: "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO NOTHING", params: [1], replaySafe: true };
+    const makeDb = (acquire: jest.Mock) => {
+        const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", port: 5432, user: "x", password: "x", database: "x" });
+        db.connection = {};
+        db.acquireConnection = acquire;
+        db.releaseConnection = db.destroyConnection = jest.fn();
+        db.executeQuery = jest.fn().mockResolvedValue({ rows: [], affectedRows: 1 });
+        db.commit = jest.fn().mockRejectedValueOnce(new Error("socket hang up")).mockResolvedValue(undefined);
+        return db;
+    };
+
+    test("failing to reconnect must not turn it into a plain failure", async () => {
+        const db = makeDb(jest.fn().mockResolvedValueOnce({}).mockRejectedValue(new Error("connect ECONNREFUSED")));
+        const r = await db.runTransaction([UPSERT]);
+        expect([r.success, r.errorCode]).toEqual([false, "AUTOSQL_COMMIT_UNKNOWN"]);
+    }, 15000);
+
+    test("one unsafe write in the group stops the whole group from running again", async () => {
+        const db = makeDb(jest.fn().mockResolvedValue({}));
+        const r = await db.runTransaction([UPSERT, { query: "INSERT INTO log (id) VALUES (1)", params: [1] }]);
+        expect([r.success, r.errorCode]).toEqual([false, "AUTOSQL_COMMIT_UNKNOWN"]);
+        expect(db.commit).toHaveBeenCalledTimes(1);
+    });
+});
+
 // Retrying a non-idempotent statement after an ambiguous failure can duplicate rows, so callers can pass 1 attempt (A15).
 describe("runQuery honours a per-call attempts override (A15)", () => {
     const makeDb = () => {

@@ -3,30 +3,34 @@ import type { PostgresDatabase } from "./pgsql";
 import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
-import type { InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, overlaySchema, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
+import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
+import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
-import { DuplicateKeyError, NullKeyError } from "../errors";
+import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
 import { HistoryCoordinator } from "./historyCoordinator";
 import { DegradationPolicy } from "./degradationPolicy";
 import { StagingPipeline } from "./stagingPipeline";
 import { RowStoreLoadStrategy } from "./loadStrategy";
-import { parseDatabaseMetaData, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
+import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
-import { ensureTimestamps } from "../helpers/timestamps";
+import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
+import { resolveDateOrders } from "../helpers/dateOrder";
+import { fitToTable } from "../helpers/fitToTable";
+import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
 import {
     generateRunId,
     buildStreamStagingTableName,
     buildResumableStagingTableName,
-    isAutosqlStreamTable,
-    isResumableStreamTable,
+    isExpiredStreamTable,
     buildStagingColumnsQuery,
     isStagingMetaColumn,
+    buildAddStreamStagingColumnsQuery,
+    STAGING_NULLS_COLUMN,
     buildDropStreamStagingTableQuery,
 } from '../helpers/streamHelpers';
 import { AutoSQLStreamHandle } from "./autoSQLStreamHandle";
@@ -85,14 +89,14 @@ export class AutoSQLHandler {
     /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
     async preview(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<AutoSQLPreview> {
         const separators = this.resolveSeparatorConsensus(data);
-        return this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
+        const dateOrders = resolveDateOrders(data, this.db.getConfig());
+        return this.db.runWithReport(report => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
             const insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
             const config = this.db.getConfig();
             const numberFormat = (config.thousandsSeparator !== undefined && config.decimalSeparator !== undefined)
                 ? { thousands: config.thousandsSeparator, decimal: config.decimalSeparator }
                 : undefined;
 
-            // TODO: surface the per-column A24c ambiguity warning here. Needs a way to capture log output.
             const tables: TablePreview[] = [];
             for (const input of insertInput) {
                 const { currentMetaData, tableExists } = await this.fetchTableMetadata(input.table);
@@ -117,8 +121,8 @@ export class AutoSQLHandler {
                     blockedChanges: this.deriveBlockedChanges(changes, config),
                 });
             }
-            return { tables, numberFormat, rowCount: Array.isArray(data) ? data.length : 0 };
-        }));
+            return { tables, numberFormat, rowCount: Array.isArray(data) ? data.length : 0, warnings: report.summary().warnings };
+        }))));
     }
 
     // Same gates as warnBlockedSchemaChanges, so a preview flags what a load would refuse.
@@ -229,7 +233,7 @@ export class AutoSQLHandler {
             const inferredHere = !newMetaData;
             if(!newMetaData) {
                 if(!data || !isValidDataFormat(data)) {throw new Error('Invalid data format: Expected a non-empty array of objects.')}
-                newMetaData = await getMetaData(this.db.getConfig(), data);
+                newMetaData = await getMetaData(this.db.getConfig(), data, undefined, table);
                 updatedMetadata = newMetaData
                 this.db.updateTableMetadata(table, newMetaData, "metaData");
             }
@@ -243,7 +247,7 @@ export class AutoSQLHandler {
 
                 // The surrogate key must match the existing table, which is only known at this point.
                 updatedMetadata = applySurrogateKey(updatedMetadata, currentMetaData, this.db.getConfig());
-                if (inferredHere) updatedMetadata = restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig());
+                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig());
 
                 if (currentMetaData) {
                     const { changes, updatedMetaData: mergedMetadata } = compareMetaData(
@@ -380,13 +384,14 @@ export class AutoSQLHandler {
             const transformedData = await Promise.all(
                 Object.keys(newGroupedByTable).map(async (tableName) => {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
-                    const newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), newGroupedData[tableName] || []), parsedSplitMetadata[tableName], this.db.getConfig());
+                    const rows = newGroupedData[tableName] || [];
+                    const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
+                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, undefined, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
                         table: tableName,
-                        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- same missing entry as above
-                        data: newGroupedData[tableName] || [],
+                        data: rows,
                         metaData: newMetaData,
                         previousMetaData: parsedSplitMetadata[tableName],
                         mergedMetaData: mergedMetaData
@@ -441,13 +446,14 @@ export class AutoSQLHandler {
         const insertStack = insertType === "INSERT"
             ? Math.min(config.insertStack ?? DEFAULTS.insertStack, this.db.getMaxRowsPerInsert(Object.keys(effectiveMetaData).length))
             : config.insertStack;
-        const splitData: DataRow[][] = splitInsertData(data, { ...config, insertStack });
-        
-        const bindRow = createRowBinder(effectiveMetaData, this.db.getDialectConfig(), this.db.getConfig(), true);
-        const insertStatements: QueryInput[] = splitData.map((chunk) => {
-            const normalisedChunk = chunk.map(bindRow);
-            return this.db.getInsertStatementQuery(table, normalisedChunk, effectiveMetaData, insertType);
-          });
+        const prepared = prepareAbsentFields(data, effectiveMetaData, insertType, config);
+        const groups = prepared.absentColumns.length > 0 ? groupByAbsentFields(prepared.data, prepared.absentColumns) : [{ absent: [], rows: data }];
+        const insertStatements: QueryInput[] = groups.flatMap(({ absent, rows }) => {
+            const header = absent.length > 0 ? withoutColumns(effectiveMetaData, absent) : effectiveMetaData;
+            const bindRow = createRowBinder(header, this.db.getDialectConfig(), config, true);
+            return splitInsertData(rows, { ...config, insertStack })
+                .map(chunk => this.db.getInsertStatementQuery(table, chunk.map(bindRow), header, insertType));
+        });
 
         if (insertStatements.length > 0 && runQuery) {
             return this.db.runTransaction(insertStatements);
@@ -468,13 +474,18 @@ export class AutoSQLHandler {
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
                 newMetaData = provided;
             } else {
-                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
-                newMetaData = overlaySchema(inferred, provided);
+                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+                newMetaData = { ...fitToTable(inferred, data, currentMetaData, this.db.getConfig(), primaryKey, table), ...provided };
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
+            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+            newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
+        const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
+        const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
+        const report = this.db.getReport();
+        if (report) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
         // Sticky to the existing table, so re-ingestion stays idempotent.
         newMetaData = applySurrogateKey(newMetaData, currentMetaData, this.db.getConfig());
         this.db.updateTableMetadata(table, newMetaData, "metaData");
@@ -492,7 +503,7 @@ export class AutoSQLHandler {
 
         // After comparison, or re-ingests insert NULL. A dwh column new to the table must join addColumns or staging fails.
         const beforeTimestamps = new Set(Object.keys(mergedMetaData));
-        mergedMetaData = ensureTimestamps(this.db.getConfig(), mergedMetaData, new Date());
+        mergedMetaData = keepManagedColumns(ensureTimestamps(this.db.getConfig(), mergedMetaData, new Date()), currentMetaData);
         if (currentMetaData && initialComparedMetaData) {
             for (const col of Object.keys(mergedMetaData)) {
                 if (!beforeTimestamps.has(col) && !(col in currentMetaData)) {
@@ -758,10 +769,26 @@ export class AutoSQLHandler {
         return nestedInputs;
     } 
     
+    /** Adds what the load had to report, whether it succeeded or not. */
+    withReport(signal: AbortSignal | undefined, load: () => Promise<QueryResult>): Promise<QueryResult> {
+        return this.db.runWithSignal(signal, () => this.db.runWithReport(async report => {
+            const result = { ...await load(), ...report.summary() };
+            // Every failure after an abort is a consequence of it, whatever the statement in progress reported.
+            if (result.success || !signal?.aborted || result.errorCode === COMMIT_UNKNOWN) return result;
+            const { message, code } = new LoadAbortedError();
+            return { ...result, error: message, errorCode: code };
+        }));
+    }
+
     async autoSQL(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
+        return this.withReport(options?.signal, () => this.loadRows(table, data, schema, primaryKey, options));
+    }
+
+    private async loadRows(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
       // Resolved once, before inference, so staging, inserts and workers all parse numbers the same way.
       const separators = this.resolveSeparatorConsensus(data);
-      return this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
+      const dateOrders = Array.isArray(data) ? resolveDateOrders(data, this.db.getConfig()) : {};
+      return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
         const start = new Date();
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
@@ -796,15 +823,13 @@ export class AutoSQLHandler {
                         await this.history.detectDrift(table);
                     }
                     await this.history.bootstrap();
-                    const primary = insertInput[0];
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- insertInput can be empty
-                    if (primary?.comparedMetaData && tableChangesExist(primary.comparedMetaData.changes)) {
-                        historyId = await this.history.recordStart(
-                            table,
-                            (primary.previousMetaData && !Array.isArray(primary.previousMetaData) && 'addColumns' in primary.previousMetaData ? {} : primary.previousMetaData) as MetadataHeader | null || {},
-                            primary.comparedMetaData.changes
-                        );
-                    }
+                    const primary = insertInput.at(0);
+                     
+                    const compared = primary?.comparedMetaData;
+                    const previous = primary?.previousMetaData ?? null;
+                    const previousSchema = previous && !("addColumns" in previous) ? previous : {};
+                    const applied = compared && appliedChanges(compared.changes, previous && previousSchema, compared.updatedMetaData, config);
+                    if (applied) historyId = await this.history.recordStart(table, previousSchema, applied);
                 }
 
                 try {
@@ -817,7 +842,7 @@ export class AutoSQLHandler {
                             // Checksum the re-introspected table: the inferred schema would report false drift on type round trips (A6).
                             // A null introspection stores no baseline (A19).
                             const liveMeta = await this.db.getTableMetaData(config.schema || config.database || "", table);
-                            await this.history.recordSuccess(historyId, updatedMeta, liveMeta);
+                            await this.history.recordSuccess(historyId, { ...insertInput[0].comparedMetaData?.untouched, ...updatedMeta }, liveMeta);
                         }
                         else await this.history.recordRolledBack(historyId);
                     }
@@ -839,7 +864,10 @@ export class AutoSQLHandler {
             const allResults = insertResults.flatMap(res => res.results || []);
             const end = new Date();
             // Callers can pass this back as `existingSchema` to skip introspection on the next load.
-            const resolvedMetaData = insertInput[0]?.comparedMetaData?.updatedMetaData || insertInput[0]?.metaData;
+            const resolvedMetaData = {
+                ...(config.deleteColumns ? {} : insertInput[0]?.comparedMetaData?.untouched),
+                ...(insertInput[0]?.comparedMetaData?.updatedMetaData || insertInput[0]?.metaData)
+            };
 
             const durationMs = end.getTime() - start.getTime();
             const stats: QueryStats = {
@@ -864,11 +892,11 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
+            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, errorCode });
             const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
             return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode, ...(keyError && { keyError }) };
         }
-      }));
+      })));
     }
 
     /** Later chunks only change the table when a value doesn't fit or a column is new.
@@ -877,8 +905,13 @@ export class AutoSQLHandler {
         table: string,
         chunks: AsyncIterable<DataRow[]>,
         schema?: string,
-        primaryKey?: string[]
+        primaryKey?: string[],
+        options?: { signal?: AbortSignal }
     ): Promise<QueryResult> {
+        return this.withReport(options?.signal, () => this.loadChunks(table, chunks, schema, primaryKey));
+    }
+
+    private async loadChunks(table: string, chunks: AsyncIterable<DataRow[]>, schema?: string, primaryKey?: string[]): Promise<QueryResult> {
       return this.db.runWithSchema(schema, async () => {
         const start = new Date();
 
@@ -900,7 +933,9 @@ export class AutoSQLHandler {
             }
         };
 
-        return this.db.runWithSeparators(separators, async () => {
+        // Filled in chunk by chunk: once a column's order is settled, later chunks follow it.
+        const dateOrders: Record<string, DateOrder | null> = {};
+        return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, async () => {
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
         const lockTimeout = config.schemaLockTimeout ?? DEFAULTS.schemaLockTimeout;
@@ -916,6 +951,7 @@ export class AutoSQLHandler {
             for await (const chunk of remaining) {
                 if (chunk.length === 0) continue;
                 totalRows += chunk.length;
+                Object.assign(dateOrders, resolveDateOrders(chunk, config, dateOrders));
 
                 let chunkInsertInput: InsertInput[];
 
@@ -936,24 +972,23 @@ export class AutoSQLHandler {
                     lockedInsertInput = chunkInsertInput;
                 } else {
                     // The first chunk's types may not hold later values: ids 1..100 infer tinyint, then 128 overflows.
-                    // Compare only this chunk's columns, or managed columns would read as dropped.
                     const lockedMeta = lockedInsertInput[0].metaData;
+                    const tableMeta = { ...lockedInsertInput[0].comparedMetaData?.untouched, ...lockedMeta };
                     const tPrepare = perf();
-                    const inferred = await getMetaData(config, chunk, primaryKey);
+                    const inferred = fitToTable(await getMetaData(config, chunk, primaryKey, table), chunk, tableMeta, config, primaryKey, table);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
-                    const lockedDataOnly: MetadataHeader = {};
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a later chunk can add columns the locked schema lacks
-                    for (const col of Object.keys(inferred)) if (lockedMeta[col]) lockedDataOnly[col] = lockedMeta[col];
-                    const { changes } = compareMetaData(lockedDataOnly, inferred, this.db.getDialectConfig(), config.logger);
+                    const { changes, untouched } = compareMetaData(tableMeta, inferred, this.db.getDialectConfig(), config.logger);
 
                     // Keys are locked from the first chunk, so only widened or new columns may drive DDL here.
-                    const drift = Object.keys(changes.modifyColumns).length > 0 || Object.keys(changes.addColumns).length > 0;
+                    const drift = Object.keys(changes.modifyColumns).length > 0 || Object.keys(changes.addColumns).length > 0 || changes.nullableColumns.length > 0;
+                    let current = tableMeta;
                     if (drift) {
                         this.db.warn(`autoSQLChunked: schema drift in a later chunk for '${table}' — widening the table to fit.`);
                         // Overlaid on the full locked schema so managed columns are preserved.
-                        const widened: MetadataHeader = { ...lockedMeta, ...changes.modifyColumns, ...changes.addColumns };
-                        const driftInput: InsertInput = { ...lockedInsertInput[0], data: chunk, previousMetaData: lockedMeta, metaData: widened };
+                        const widened: MetadataHeader = { ...tableMeta, ...changes.modifyColumns, ...changes.addColumns };
+                        for (const col of changes.nullableColumns) widened[col] = { ...widened[col], allowNull: true };
+                        const driftInput: InsertInput = { ...lockedInsertInput[0], data: chunk, previousMetaData: tableMeta, metaData: widened };
                         if (useSchemaLock) await this.db.acquireSchemaLock(table, lockTimeout);
                         try {
                             const tConfigure = perf();
@@ -962,10 +997,17 @@ export class AutoSQLHandler {
                         } finally {
                             if (useSchemaLock) await this.db.releaseSchemaLock(table);
                         }
-                        lockedInsertInput = lockedInsertInput.map((inp, i) => i === 0 ? { ...inp, metaData: widened } : inp);
+                        current = widened;
+                    }
+                    if (drift || Object.keys(tableMeta).some(col => !(col in lockedMeta))) {
+                        lockedInsertInput = lockedInsertInput.map((inp, i) => i === 0 ? { ...inp, metaData: current, comparedMetaData: undefined } : inp);
                     }
 
-                    chunkInsertInput = lockedInsertInput.map(input => ({ ...input, data: chunk }));
+                    // With absentFields 'null', a field that an earlier chunk had is cleared, as it would be in one load.
+                    const absent = Object.keys(untouched).filter(col => config.absentFields !== "null" || !(col in lockedMeta));
+                    chunkInsertInput = lockedInsertInput.map((input, i) => i === 0 && absent.length > 0
+                        ? { ...input, data: chunk, metaData: withoutColumns(input.metaData, absent), comparedMetaData: undefined }
+                        : { ...input, data: chunk });
                 }
 
                 const tLoad = perf();
@@ -1006,18 +1048,19 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            await writeRunAudit(this.db, { table, success: false, rows: totalRows, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!this.db.getConfig().useStagingInsert, bulkLoad: !!this.db.getConfig().bulkLoad, error: error instanceof Error ? error.message : String(error), errorCode });
+            await writeRunAudit(this.db, { table, success: false, rows: totalRows, affectedRows: totalAffectedRows, durationMs, rowsPerSecond: 0, staged: !!this.db.getConfig().useStagingInsert, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
+            // Earlier chunks are already committed.
             return {
                 start,
                 end,
                 duration: durationMs,
-                affectedRows: 0,
+                affectedRows: totalAffectedRows,
                 success: false,
                 error: error instanceof Error ? error.message : String(error),
                 errorCode
             };
         }
-        });
+        }));
       });
     }
 
@@ -1062,55 +1105,57 @@ export class AutoSQLHandler {
         this.activeStreamStagingTables.add(stagingTable);
 
         // Null on the first run for a key, when the table doesn't exist yet.
-        const adoptedColumns = await this._probeStagingColumns(stagingTable);
+        const adopted = await this._probeStagingColumns(stagingTable);
 
         return new AutoSQLStreamHandle(
             this, this.db, table, stagingTable, schema, primaryKey,
-            { resumable: true, adoptedColumns },
+            { resumable: true, ...adopted },
             opts
         );
       });
     }
 
-    /** `null` if the table isn't there. */
-    async _probeStagingColumns(stagingTable: string): Promise<string[] | null> {
+    /** `adoptedColumns` is null if the table isn't there. */
+    async _probeStagingColumns(stagingTable: string): Promise<{ adoptedColumns: string[] | null; recordsNulls: boolean }> {
         const config = this.db.getConfig();
         const result = await this.db.runQuery(buildStagingColumnsQuery(stagingTable, config));
         if (!result.success) {
             throw new Error(`openStream: failed to inspect existing staging table '${stagingTable}': ${result.error ?? "unknown error"}`);
         }
-        if (!result.results?.length) return null;
+        if (!result.results?.length) return { adoptedColumns: null, recordsNulls: true };
+        const columns = result.results.map((r: DataRow) => (r.column_name ?? r.COLUMN_NAME) as string);
+        // A table staged by 3.x can't tell a null from a missing field, so its NULLs keep the stored value.
+        let recordsNulls = columns.includes(STAGING_NULLS_COLUMN);
+        if (!recordsNulls && !config.safeMode) {
+            recordsNulls = (await this.db.runTransaction([buildAddStreamStagingColumnsQuery(stagingTable, [STAGING_NULLS_COLUMN], config)])).success;
+        }
         // The handle tracks the caller's columns, and ours would look like data downstream.
-        return result.results
-            .map((r: DataRow) => (r.column_name ?? r.COLUMN_NAME) as string)
-            .filter((c: string) => !isStagingMetaColumn(c));
+        return { adoptedColumns: columns.filter((c: string) => !isStagingMetaColumn(c)), recordsNulls };
     }
 
     async _cleanupOrphanedStreamTables(table: string, prefix: string): Promise<void> {
-        const config = this.db.getConfig();
-        const dialect = config.sqlDialect;
-        const schema = config.schema || config.database || '';
-        const pattern = `${prefix}${table}__%`;
-        const q = dialect === 'mysql'
-            ? { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name LIKE ?`, params: [schema, pattern] }
-            : dialect === 'sqlserver'
-            ? { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = @p0 AND table_name LIKE @p1`, params: [schema, pattern] }
-            : { query: `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name LIKE $2`, params: [schema, pattern] };
+        // Session tables outlive their run, so isExpiredStreamTable never matches them.
+        await this.dropLeftoverTables(prefix, name =>
+            isExpiredStreamTable(name, table, prefix) && !this.activeStreamStagingTables.has(name));
+    }
 
-        const result = await this.db.runQuery(q);
+    /** Never throws: a leftover table must not fail the load that found it. */
+    async dropLeftoverTables(prefix: string, isLeftover: (name: string) => boolean): Promise<void> {
+        const config = this.db.getConfig();
+        const schema = config.schema || config.database || '';
+        const [p1, p2] = config.sqlDialect === 'mysql' ? ['?', '?'] : config.sqlDialect === 'sqlserver' ? ['@p0', '@p1'] : ['$1', '$2'];
+        const result = await this.db.runQuery({
+            query: `SELECT table_name FROM information_schema.tables WHERE table_schema = ${p1} AND table_name LIKE ${p2}`,
+            params: [schema, `${prefix}%`]
+        });
         if (!result.success || !result.results?.length) return;
 
         for (const row of result.results) {
             const name = (row.table_name || row.TABLE_NAME) as string;
-            // Session tables outlive their run: dropping one would break a later resume or another key's load.
-            if (isResumableStreamTable(name, table, prefix)) continue;
-            if (!isAutosqlStreamTable(name, table, prefix)) continue;
-            if (this.activeStreamStagingTables.has(name)) continue; // a live stream on this instance, not an orphan
-            this.db.warn(`autoSQLStream: dropping orphaned stream staging table '${name}' from a previous crashed run.`);
-            const dropQ = buildDropStreamStagingTableQuery(name, config);
-            await this.db.runTransaction([dropQ]).catch((e: unknown) => {
-                this.db.error(`Failed to drop orphaned stream staging table '${name}': ${e instanceof Error ? e.message : String(e)}`);
-            });
+            if (!isLeftover(name)) continue;
+            this.db.warn(`autosql: dropping staging table '${name}', left behind by a load that stopped more than 24 hours ago.`);
+            const dropped = await this.db.runTransaction([buildDropStreamStagingTableQuery(name, config)]);
+            if (!dropped.success) this.db.error(`Failed to drop leftover staging table '${name}': ${dropped.error ?? "unknown error"}`);
         }
     }
 }

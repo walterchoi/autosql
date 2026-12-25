@@ -22,9 +22,9 @@ await stream.abort();
 
 ## How it works
 
-1. **`openStream(table, schema?, primaryKey?, opts?)`** — runs a connectivity check and cleans up any orphaned staging tables from previous crashed runs (configurable with `keepOrphanedStagingTables`). Pass `opts.sessionKey` for a staging table that survives between runs — see [Resuming a stream across runs](#resuming-a-stream-across-runs).
+1. **`openStream(table, schema?, primaryKey?, opts?)`** — runs a connectivity check and drops per-run staging tables over 24 hours old, left by crashed runs (configurable with `keepOrphanedStagingTables`). Pass `opts.sessionKey` for a staging table that survives between runs — see [Resuming a stream across runs](#resuming-a-stream-across-runs).
 2. **`write(chunk)`** — on the first call, creates an all-text (`LONGTEXT` / `TEXT`) staging table unique to this run. Each subsequent call appends rows to it.
-3. **`end()`** — reads all staged rows, infers the schema with `getMetaData`, applies any necessary DDL via `configureTables`, then issues a bulk `INSERT … SELECT` with dialect-specific type casts. If the bulk merge fails, a per-row fallback fires — failed rows trigger a schema widening pass before each retry round (up to `streamMaxRetries`). The staging table is then dropped in the `finally` block — except for a resumable stream whose rows did not reach the target, which keeps its table so the run can be retried.
+3. **`end()`** — reads all staged rows **into memory**, infers the schema with `getMetaData`, applies any necessary DDL via `configureTables`, then issues a bulk `INSERT … SELECT` with dialect-specific type casts. If the bulk merge fails, a per-row fallback fires — failed rows trigger a schema widening pass before each retry round (up to `streamMaxRetries`). The staging table is then dropped in the `finally` block — except for a resumable stream whose rows did not reach the target, which keeps its table so the run can be retried.
 4. **`abort()`** — drops the staging table without merging. Safe to call even if `write()` was never called.
 5. **`suspend()`** — *(resumable streams only)* stops without merging **and** without dropping, so a later run can pick the table up. Throws on a non-resumable stream.
 
@@ -37,7 +37,7 @@ un-awaited `write()` that fails becomes an unhandled promise rejection and its e
 A rejected `write()` leaves this run's staging table in an **indeterminate** state (the chunk may
 be partly applied or absent). When a `write()` rejects, take one of two safe paths:
 
-- **retry the same chunk** — `write()` is append-only, so re-sending a chunk after a transient failure is fine; then continue and `end()` as usual; or
+- **retry the same chunk** — re-send it after a transient failure, then continue and `end()` as usual. If the error's `code` is `AUTOSQL_COMMIT_UNKNOWN`, the chunk may already be staged, so only do this on a resumable stream that updates on a primary key; or
 - **`abort()`** — drop the staging table and discard the whole run.
 
 Do **not** call `end()` after a failed/un-awaited `write()` expecting the gap to be ignored:
@@ -91,12 +91,12 @@ Three terminal states, rather than two:
 
 Other behaviour worth knowing:
 
-- **A drifted source widens the staging table.** If your source gains a column part way through a multi-run load, the adopted staging table is altered to fit it (staging is all-text, so there's never a type to widen — only columns to add). Added columns are nullable, so rows staged by earlier runs read `NULL` for them, which is what they were, and `end()` infers over the whole staging table so the column reaches the target through the ordinary DDL path. Columns added this way are listed on `handle.widenedColumns`.
+- **A drifted source widens the staging table.** If your source gains a column part way through a multi-run load, the adopted staging table is altered to fit it (staging is all-text, so there's never a type to widen — only columns to add). Added columns are nullable, and rows staged by earlier runs count as not having them, so they [keep the stored value](configuration.md). `end()` infers over the whole staging table so the column reaches the target through the ordinary DDL path. Columns added this way are listed on `handle.widenedColumns`.
 
   Widening respects **`safeMode`** — the existing switch for whether autosql performs DDL at all. With `safeMode: true` there is no DDL to widen with, so an unknown column is refused loudly rather than silently dropped. A per-run (keyless) stream also keeps the refusal: its column set came from its own first chunk moments earlier, so an unknown key there is a caller inconsistency, not source drift across runs.
-- ⚠ **Retrying `end()` is only safely idempotent under `insertType: 'UPDATE'` with a primary key**, where the merge upserts. Under `'INSERT'`, or with no primary key, a retry re-sends rows that the per-row fallback had already landed before failing, duplicating them in the target. If you can't guarantee a key, treat a failed `end()` as needing reconciliation rather than a blind retry.
+- ⚠ **Retrying `end()` is only safely idempotent under `insertType: 'UPDATE'` with a primary key**, where the merge upserts. Under `'INSERT'`, or with no primary key, a retry re-sends rows that the per-row fallback had already landed before failing, duplicating them in the target. If you can't guarantee a key, treat a failed `end()` as needing reconciliation rather than a blind retry. An `errorCode` of `AUTOSQL_COMMIT_UNKNOWN` means the rows may already be in the target.
 - **Inference sees every staged row.** `end()` re-reads the whole staging table, so types and lengths are inferred from the full accumulated dataset — not just the resumed run's chunk.
-- **Orphan cleanup leaves session-keyed tables alone**, including other session keys' tables for the same target. Only per-run staging tables are swept.
+- **Orphan cleanup leaves session-keyed tables alone**, including other session keys' tables for the same target. Only per-run staging tables over 24 hours old are swept.
 - ⚠ **One writer per session key.** autosql does not serialise writers; two concurrent streams sharing a key both append and duplicate rows at merge.
 - ⚠ **Lifetime is the caller's responsibility for now.** A table that survives between runs also survives a connection being deleted or a sync being abandoned, which is storage in your warehouse that nothing will reclaim. Call `abort()` when you retire a session. A built-in session registry and sweeper is planned.
 

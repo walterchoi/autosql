@@ -65,6 +65,26 @@ await db.autoConfigureTable(
 
 Each method works with the same `Database` instance.
 
+### What a load returns
+
+`autoSQL`, `autoSQLChunked` and a stream's `end()` also set:
+
+- **`warnings`** — everything a `logger.warn` would have been told, such as an ambiguous number format. `preview` returns them too. Always an array.
+- **`rejectedRows`** — how many rows went to `rejectedRowsTable` instead of the target. `success` is still `true`.
+- **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
+- **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.
+
+### Stopping a load
+
+Pass `signal` in the options of `autoSQL`, `openStream`, or as the fifth argument of `autoSQLChunked`:
+
+```ts
+const result = await db.autoSQL('orders', rows, undefined, ['order_id'], { signal: AbortSignal.timeout(60_000) });
+if (result.errorCode === 'AUTOSQL_ABORTED') { /* nothing from this load was committed */ }
+```
+
+The statement in progress is cancelled on the server, its transaction is rolled back, and staging is dropped. Table changes already made stay, and so do the chunks that `autoSQLChunked` had saved. A load whose commit has already been sent finishes normally.
+
 ## Key validation
 
 Two opt-in checks stop a load whose primary key is wrong **before any DDL or write**. Both default to today's behaviour (no check), on `autoSQL(…, options)` and `openStream(…, opts)` alike:

@@ -13,7 +13,7 @@ function makeHandler(extraConfig: Record<string, any> = {}) {
     });
     // rows[0] is the row's already normalized values, encoded so the stub can decide per row.
     db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
-    db.runQuery = jest.fn(async (q: any) => {
+    db.runWriteOnce = jest.fn(async (q: any) => {
         const vals = JSON.parse(q.query);
         return String(vals[0]) === BAD_ID ? { success: false, error: "boom" } : { success: true, affectedRows: 1 };
     });
@@ -30,7 +30,7 @@ describe("perRowInsertWithRetry — non-streaming graceful degradation", () => {
 
         expect(inserted).toBe(2);
         expect(rejected).toEqual([{ id: 999 }]);
-        expect(db.runQuery).toHaveBeenCalledTimes(3);
+        expect(db.runWriteOnce).toHaveBeenCalledTimes(3);
         // One call creates the rejected-rows table and one inserts into it.
         expect(db.runTransaction).toHaveBeenCalledTimes(2);
     });
@@ -64,7 +64,7 @@ describe("perRowInsertWithRetry — widens between rounds, then succeeds (maxRet
         const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
         db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
         let longNameAttempts = 0;
-        db.runQuery = jest.fn(async (q: any) => {
+        db.runWriteOnce = jest.fn(async (q: any) => {
             const [, name] = JSON.parse(q.query);
             if (String(name).length > 5) {
                 longNameAttempts++;
@@ -101,7 +101,7 @@ describe("perRowInsertWithRetry — widens between rounds, then succeeds (maxRet
     test("a schema-widening failure (configureTables rejects) doesn't abort the retry — round 2 still runs, and still fails since nothing actually widened", async () => {
         const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
         db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
-        db.runQuery = jest.fn(async () => ({ success: false, error: "value too long for column 'name'" }));
+        db.runWriteOnce = jest.fn(async () => ({ success: false, error: "value too long for column 'name'" }));
         db.runTransaction = jest.fn(async () => ({ success: true }));
         const handler = db.autoSQLHandler as any;
         handler.configureTables = jest.fn().mockRejectedValue(new Error("ALTER TABLE denied"));
@@ -112,6 +112,6 @@ describe("perRowInsertWithRetry — widens between rounds, then succeeds (maxRet
             .rejects.toThrow(/failed to insert after 2 retry round\(s\)/);
 
         expect(handler.configureTables).toHaveBeenCalledTimes(1); // the rejection must not abort the loop
-        expect(db.runQuery).toHaveBeenCalledTimes(2);
+        expect(db.runWriteOnce).toHaveBeenCalledTimes(2);
     });
 });

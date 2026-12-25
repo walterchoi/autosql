@@ -1,7 +1,52 @@
-## [3.3.0] - 2026-12-25
+## [4.0.0] - Unreleased
 
-> **Performance, security and data-safety fixes.** One new option, no default changes in autosql itself. If you use
-> `bulkLoad` on MySQL or SQL Server, read the first two bug fixes. Figures and method: `docs/performance.md`.
+> **Data-safety release. Read "Behavior changes" before you upgrade:** some loads that used to report success now fail.
+> Includes everything planned for 3.3.0, which was never published.
+> If you run overlapping loads into one table, or use `bulkLoad` on MySQL or SQL Server, read the first three bug
+> fixes. Figures and method: `docs/performance.md`.
+
+### ⚠️ Behavior changes
+- **`inferUnique` now defaults to `false`.** autosql no longer adds a `UNIQUE` constraint to every column whose values
+  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row. The
+  primary key is chosen as before, and existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
+- **A row only ever updates the row with its own primary key.** On MySQL, a new row that shared any other unique value with
+  a stored row overwrote it. On Postgres, a load without a key silently dropped such rows. Both now fail with the
+  database's duplicate-key error, or go to `rejectedRowsTable` if you set one, as SQL Server already did. **Loads that
+  used to report success can now fail**, usually on a `UNIQUE` constraint that 3.x added by itself. If it isn't a real
+  rule, drop it, or set `dropUniqueConstraints: true`.
+- **`insertType: 'INSERT'` now fails on an existing key in staged loads**, which is the default path. It was ignored there,
+  and the stored row was overwritten. Use `'UPDATE'` if you re-send rows. With `rejectedRowsTable`, only the rows whose
+  key exists are held back.
+- **An explicit null clears the stored value, and a missing field keeps it.** Both used to be treated alike: a field missing
+  from some rows was cleared, and a column that was null in every row was ignored. A column deleted at the source now
+  keeps its data here. Send `null` to clear a value, and leave the field out to keep it. Set `absentFields: 'null'` or
+  `excludeBlankColumns: true` for the old behaviour; `excludeBlankColumns` was documented before but did nothing.
+- **A required column becomes nullable when a load leaves it out or sends null.** The load used to fail. The column keeps
+  its exact type, default and indexes. Primary keys and `safeMode` are unaffected.
+- **Dates such as `03/04/2026` are no longer guessed.** Postgres and SQL Server read them as 4 March without a warning, and
+  MySQL failed. autosql now works out the order from the rest of the load (`26/03/2026` means day first). If nothing
+  settles it, a new column stays text and an existing date column fails. The new `dateOrder` option sets it.
+- **SQL Server: a new table's integer key is `BIGINT`, and a text key has room to grow**, because SQL Server can't widen a
+  key later. Its driver returns `BIGINT` values as text (`'1'`). An existing key that is too small now fails with the steps
+  to widen it.
+- **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
+- **The guessed key of a new table is better.** `id` or the table's own id (`order_id` or `orderId` in `orders`) wins, whatever
+  the column order. An amount, quantity or time is never the key by itself. A later load uses the table's key instead of
+  guessing again, and warns if it updates rows on a guessed key that seems to identify something else. Existing keys stay.
+- **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
+  a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
+  data. `preview()` reports the new column instead of a rename.
+- **Streams store empty text, `'null'` and `'\N'` as null, like `autoSQL`.** They used to keep them as text in most loads.
+  Set `nullValues: []` to keep such text exactly, on every path.
+- **`runAudit` no longer stores the database's error message**, which can quote row values. It keeps the error code.
+
+### ✨ Features
+- **Results say more:** `warnings`, `rejectedRows` and `keySource` (who chose the primary key). A failed `autoSQLChunked`
+  reports the rows it had already saved instead of 0. See `docs/api.md`.
+- **`signal`** stops a load: the running statement is cancelled, its transaction rolled back and staging dropped.
+- **`nullValues`** sets which text means null; `[]` stores text exactly.
+- **`redactErrors`** keeps the database's messages out of results and logs.
+- **`onKeyCollision: 'error'`** refuses keys that the database can't tell apart, such as `ABC` and `abc` on MySQL.
 
 ### ⚡ Performance
 - **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
@@ -14,6 +59,42 @@
 - **Cheaper introspection, type inference, value conversion and composite-key search.**
 
 ### 🐛 Bug Fixes
+- **Overlapping loads into one table could lose or duplicate rows and still report success.** They shared one staging
+  table. Each load now gets its own, named `temp_staging__<run id>__<table>`. Long table names are shortened to fit
+  instead of failing the load. SQL Server plans each new table name afresh, which can add 10-20 ms to a load.
+- **Opening a stream could drop another process's live stream** into the same table. Leftover staging tables from loads
+  and streams are now dropped only once they are 24 hours old, so a load that runs longer than that can lose its staging
+  table. Set `keepOrphanedStagingTables` to turn the cleanup off. Tables left by 3.x are never dropped automatically,
+  because an older version may still be using them.
+- **A connection lost during COMMIT could store rows twice**, when the load had no key or used `insertType: 'INSERT'`.
+  autosql sent the rows again without knowing whether the first try had been saved. Such a load now fails with
+  `errorCode: 'AUTOSQL_COMMIT_UNKNOWN'`: check the table before you retry. The per-row fallback no longer re-sends these
+  rows or lists them as rejected. Loads that update on a key still retry by themselves.
+- **`dropUniqueConstraints` could drop a constraint that nothing had broken**, on MySQL and SQL Server with
+  `inferUnique: false`. It also never worked on Postgres or on SQL Server constraints. Now only repeated values in a
+  single-column constraint cause a drop, and it works on all three. Loads into a table with a unique column no longer log
+  a false duplicate warning or a false `schemaHistory` entry.
+- **Streams ignored time-zone offsets on Postgres and SQL Server.** `10:00+05:00` was stored as 10:00 UTC instead of 05:00.
+  **Zoned times with an offset other than `Z` that were streamed before need reloading.** Streams also read
+  European-format numbers (`1.234`) and `sourceTimeZone` differently from `autoSQL`. They now match.
+- **Fractional seconds were lost** when a time without a zone had three or more digits, and always on MySQL. New MySQL
+  columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
+  fraction, where `10:00:00.75` used to be rounded up to the next second.
+- **`'\N'` was read as null but stored as text.** It is now stored as null.
+- **`runAudit` stored MySQL times in the host's time zone**, not UTC, and its warning said a failed load had succeeded.
+- **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
+- **JavaScript `Date` values failed to load.**
+- **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
+- **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
+- **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
+- **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because
+  the required `dwh_created_at` was left out.
+- **History no longer records a change to a column that the load didn't send.**
+- **`schemaHistory` reported false drift after a streamed load**, and logged a change on every load. It now records the
+  table's creation, so drift is detected from the first load on, and only changes that were really made.
+- **`result.metaData` left out columns the load didn't send**, so passing it back as `existingSchema` could fail later.
+- **`autoSQLChunked` lost the values of a column that first appeared in a later chunk.**
+- **Making a MySQL column nullable could change its type**, such as `INT UNSIGNED` to `INT`.
 - **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
   host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
   NULL. **Data loaded this way may need reloading.** The server now converts the values itself.

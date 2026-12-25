@@ -23,9 +23,11 @@ export type {
     AutoSQLOptions,
     OpenStreamOptions,
     AutoSQLPreview,
-    TablePreview
+    TablePreview,
+    KeySource,
+    DateOrder
 } from "./config/types";
 
 export { getSchemaAt, detectSchemaDrift, computeChecksum } from "./helpers/schemaHistory";
-export { SchemaDriftError } from "./errors";
+export { SchemaDriftError, LoadAbortedError, KeyCollisionError } from "./errors";
 export type { AutoSQLStreamHandle } from "./db/autosql";

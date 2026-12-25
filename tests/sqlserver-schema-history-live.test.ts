@@ -30,14 +30,16 @@ describe("SQL Server schemaHistory + drift detection (live, spec-2 slice 3)", ()
     test("a schema change records an 'applied' migration with a checksum (bootstrap + record path)", async () => {
         const db = Database.create(baseConfig); await db.establishConnection();
         try {
-            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }])).success).toBe(true); // CREATE records no baseline
-            expect((await historyRows()).length).toBe(0);
+            expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }])).success).toBe(true);
+            expect((await historyRows()).length).toBe(1); // the table's creation
 
             expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }])).success).toBe(true);
             const rows = await historyRows();
-            expect(rows.length).toBe(1);
-            expect(rows[0].status).toBe("applied");
-            expect(rows[0].checksum).toBeTruthy();
+            expect(rows.length).toBe(2);
+            for (const row of rows) {
+                expect(row.status).toBe("applied");
+                expect(row.checksum).toBeTruthy();
+            }
 
             expect((await db.autoSQL(TABLE, [{ id: 2, name: "beta", score: 7 }])).success).toBe(true);
         } finally { await db.closeConnection(); }
@@ -48,7 +50,7 @@ describe("SQL Server schemaHistory + drift detection (live, spec-2 slice 3)", ()
         try {
             await db.autoSQL(TABLE, [{ id: 1, name: "alpha" }]);
             expect((await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }])).success).toBe(true);
-            expect((await historyRows()).length).toBe(1);
+            expect((await historyRows()).length).toBe(2);
 
             await admin.runQuery({ query: `ALTER TABLE ${ref} ADD ${qi("sneaky")} INT`, params: [] });
             const after = await db.autoSQL(TABLE, [{ id: 1, name: "alpha", score: 42 }]);

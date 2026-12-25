@@ -43,7 +43,7 @@ describe("cross-dialect conformance (T1)", () => {
         const rows = [{ id: 1, v: 2 }];
         test("MySQL", () => {
             expect(mk("mysql").getInsertStatementQuery("t", rows, header, "UPDATE").query)
-                .toMatch(/ON DUPLICATE KEY UPDATE `v` = VALUES\(`v`\)/i);
+                .toMatch(/ON DUPLICATE KEY UPDATE `id` = IF\(.+\), `v` = VALUES\(`v`\)/i);
         });
         test("Postgres", () => {
             expect(mk("pgsql").getInsertStatementQuery("t", rows, header, "UPDATE").query)
@@ -63,15 +63,11 @@ describe("cross-dialect conformance (T1)", () => {
         });
     });
 
-    describe("UPDATE with no primary key — documented divergence (not silent)", () => {
+    describe("UPDATE with no primary key is a plain INSERT everywhere, so a clash fails instead of losing a row", () => {
         const header: any = { a: { type: "int" }, b: { type: "int" } };
-        const rows = [{ a: 1, b: 2 }];
-        test("Postgres throws (requires a primary key)", () => {
-            expect(() => mk("pgsql").getInsertStatementQuery("t", rows, header, "UPDATE")).toThrow(/primary key/i);
-        });
-        test("MySQL and SQL Server fall back without throwing (documented)", () => {
-            expect(() => mk("mysql").getInsertStatementQuery("t", rows, header, "UPDATE")).not.toThrow();
-            expect(() => mk("sqlserver").getInsertStatementQuery("t", rows, header, "UPDATE")).not.toThrow();
+        test.each(DIALECTS)("%s", (d) => {
+            const { query } = mk(d).getInsertStatementQuery("t", [{ a: 1, b: 2 }], header, "UPDATE");
+            expect(query).not.toMatch(/ON DUPLICATE KEY|ON CONFLICT|MERGE/i);
         });
     });
 });

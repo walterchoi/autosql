@@ -1,3 +1,26 @@
+/** The connection dropped during COMMIT, so the rows may or may not be stored. Only a keyed upsert is retried by itself. */
+export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
+
+/** The caller's `signal` fired before the load was committed. */
+export const ABORTED = 'AUTOSQL_ABORTED';
+
+export class LoadAbortedError extends Error {
+    readonly code = ABORTED;
+    constructor() {
+        super('The load was aborted by its signal. Rows not yet committed were rolled back.');
+        this.name = 'LoadAbortedError';
+    }
+}
+
+/** With `onKeyCollision: 'error'`. Carries no key value, which may be personal data. */
+export class KeyCollisionError extends Error {
+    readonly code = 'AUTOSQL_KEY_COLLISION';
+    constructor(table: string, clashes: number) {
+        super(`${clashes} key(s) going into '${table}' differ from another key only in case, accents or trailing spaces. The database treats them as the same key, so one row would replace the other. Nothing was written.`);
+        this.name = 'KeyCollisionError';
+    }
+}
+
 /** Another writer holds the lock for this table. Retry, or raise `schemaLockTimeout`. */
 export class SchemaLockTimeoutError extends Error {
     constructor(message: string) {

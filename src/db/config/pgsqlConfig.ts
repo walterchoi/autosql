@@ -39,7 +39,6 @@ export const PGSQL_CONFIG: DialectConfig = {
     // No quote or backslash escaping here: `sqlize` output is parameter-bound or compared in memory,
     // so escaping would store O''Brien for O'Brien.
     { regex: "T", replace: " ", type: ["date", "datetime", "datetimetz"] },
-    { regex: "\\.\\d{3,}Z$", replace: "", type: ["date", "datetime"] },
     { regex: "Z$", replace: "", type: ["date", "datetime", "datetimetz"] }
   ],
   maxIndexCount: 64,

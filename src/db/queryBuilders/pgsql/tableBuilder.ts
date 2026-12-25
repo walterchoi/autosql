@@ -4,6 +4,7 @@ import { getUsingClause } from "./alterTableTypeConversion";
 import { generateSafeConstraintName, getTempTableName } from "../../../helpers/utilities";
 import { escapeIdentifier, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
 import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
+import { columnsToRelax } from "../shared/insertBuilderShared";
 const DIALECT_CONFIG = PGSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
@@ -167,12 +168,9 @@ export const PostgresTableQueryBuilder = {
             }
         });
 
-        changes.nullableColumns.forEach(columnName => {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- nullableColumns can name a column not in the map
-            if (!alterColumnMap[columnName]) {
-                alterStatements.push(`ALTER COLUMN ${q(columnName)} DROP NOT NULL`);
-            }
-        });
+        for (const columnName of columnsToRelax(changes, databaseConfig)) {
+            alterStatements.push(`ALTER COLUMN ${q(columnName)} DROP NOT NULL`);
+        }
 
         if (alterStatements.length > 0) {
             queries.push({ query: `ALTER TABLE ${schemaPrefix}${q(table)} ${alterStatements.join(", ")};`, params: [] });
@@ -217,10 +215,11 @@ export const PostgresTableQueryBuilder = {
                         WHEN l.prec IS NOT NULL THEN l.prec::varchar
                         ELSE l.chars::varchar
                     END AS LENGTH,
+                    CASE WHEN y.typid IN ('timestamp'::regtype, 'timestamptz'::regtype) AND y.typmod >= 0 THEN y.typmod END AS FRACTION_DIGITS,
                     CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END AS IS_NULLABLE,
                     CASE
                         WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisprimary) THEN 'PRIMARY'
-                        WHEN EXISTS (SELECT 1 FROM pg_constraint pc WHERE pc.conrelid = c.oid AND a.attnum = ANY(pc.conkey) AND pc.contype = 'u') THEN 'UNIQUE'
+                        WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND pi.indisunique AND pi.indpred IS NULL) THEN 'UNIQUE'
                         WHEN EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = c.oid AND a.attnum = ANY(pi.indkey) AND NOT pi.indisunique AND NOT pi.indisprimary) THEN 'INDEX'
                     END AS COLUMN_KEY,
                     (

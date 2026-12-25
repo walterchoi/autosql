@@ -72,8 +72,10 @@ export const SqlServerIndexQueryBuilder = {
 
     getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput {
         const schemaPrefix = schema ? `${q(schema)}.` : "";
+        const target = `${schemaPrefix}${q(table)}`;
+        // SQL Server refuses DROP INDEX on a constraint's index, and DROP CONSTRAINT on a plain one.
         return {
-            query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP CONSTRAINT ${q(indexName)};`,
+            query: `IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(${lit(target)}) AND name = ${lit(indexName)}) ALTER TABLE ${target} DROP CONSTRAINT ${q(indexName)}; ELSE DROP INDEX ${q(indexName)} ON ${target};`,
             params: []
         };
     },
@@ -90,7 +92,7 @@ export const SqlServerIndexQueryBuilder = {
             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             JOIN sys.tables t ON t.object_id = i.object_id
             JOIN sys.schemas s ON s.schema_id = t.schema_id
-            WHERE i.is_unique = 1
+            WHERE i.is_unique = 1 AND i.is_primary_key = 0
               AND t.name = @p0
         `;
         const params: string[] = [table];

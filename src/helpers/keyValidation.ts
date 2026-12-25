@@ -1,10 +1,10 @@
 import type { DataRow, DialectConfig, DatabaseConfig, MetadataHeader } from "../config/types";
 import { DuplicateKeyError, NullKeyError } from "../errors";
-import { sqlize } from "./utilities";
+import { isNullValue, sqlize } from "./utilities";
 
 /** The cell values type inference treats as NULL. */
 export function isNullishKeyCell(value: unknown): boolean {
-    return value === null || value === undefined || value === '' || value === '\\N' || value === 'null';
+    return isNullValue(value);
 }
 
 /** Staging and parameter binding both stringify, so `1` and `'1'` land as the same key and must compare equal here. */
@@ -73,7 +73,7 @@ export function resolveLoadKey(metaData: MetadataHeader, rows: DataRow[], dialec
         .filter(([name, def]) => def.primary === true && def.autoIncrement !== true && present.has(name))
         .map(([name]) => name);
     const normalize = (column: string, value: unknown): unknown => {
-        if (isNullishKeyCell(value)) return null;
+        if (isNullValue(value, config)) return null;
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signature doesn't prove column is in metaData.
         return sqlize(value, metaData[column]?.type ?? null, dialectConfig, config);
     };

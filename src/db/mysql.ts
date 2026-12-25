@@ -3,16 +3,19 @@ import { Readable } from "stream";
 import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket } from "mysql2/promise";
 import type * as mysql2 from "mysql2/promise";
 import { Database } from "./database";
+import type { KeyComparisons } from "./database";
+import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
-import { escapeIdentifier, escapeLiteral } from './utils/escape';
+import { assertSafeTypeToken, escapeIdentifier, escapeLiteral } from './utils/escape';
 import { compareMetaData, applyPendingPrimaryKeyFlags } from '../helpers/metadata';
 import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
+import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
 import { SchemaLockTimeoutError } from "../errors";
@@ -196,6 +199,20 @@ export class MySQLDatabase extends Database {
         return Promise.resolve(MYSQL_PERMANENT_ERRORS);
     }
 
+    public async getKeyComparisons(table: string, keys: string[]): Promise<KeyComparisons> {
+        const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
+        const text = (found.results ?? []).filter(column => keys.includes(String(column.name)) && column.charset);
+        return Object.fromEntries(text.map(column => [String(column.name), (expression: string) =>
+            `CONVERT(${expression} USING ${assertSafeTypeToken(String(column.charset))}) COLLATE ${assertSafeTypeToken(String(column.collation))}`]));
+    }
+
+    protected isServerRefusal(error: unknown): boolean {
+        // Only server errors carry a sqlState. These four end the session, possibly after the commit went through.
+        const { sqlState, code } = error as { sqlState?: unknown; code?: string };
+        return typeof sqlState === "string"
+            && !["ER_SERVER_SHUTDOWN", "ER_QUERY_INTERRUPTED", "ER_CONNECTION_KILLED", "ER_CLIENT_INTERACTION_TIMEOUT"].includes(code ?? "");
+    }
+
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
 
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
@@ -237,6 +254,8 @@ export class MySQLDatabase extends Database {
         client.release();
     }
 
+    protected interrupt(client: PoolConnection): void { this.cancelStatement(`KILL QUERY ${client.threadId}`); }
+
     protected destroyConnection(client: PoolConnection): void {
         // Never return it to the pool: after a failed rollback the connection may be dirty (A24).
         try { client.destroy(); } catch { /* already broken */ }
@@ -272,7 +291,7 @@ export class MySQLDatabase extends Database {
         } catch (error) {
             // A pinned connection leaves its ROLLBACK to runTransaction, so the whole transaction aborts.
             if (!pinned && conn) { try { await conn.query("ROLLBACK;"); } catch { /* autocommit: nothing to roll back */ } }
-            throw error;
+            throw explainRefusedUpsert(error, query) ?? error;
         } finally {
             if (!pinned && conn) conn.release();
         }
@@ -333,8 +352,6 @@ export class MySQLDatabase extends Database {
             alterTableChanges = alterTableChangesOrOldHeaders;
         }
         const queries: QueryInput[] = [];
-        const schema = this.getConfig().schema;
-        const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
 
         if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
 
@@ -345,30 +362,20 @@ export class MySQLDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-        
-            const uniqueIndexes = uniqueIndexesResult.results
-                .map(row => normalizeResultKeys(row))
-                .filter(row => row.columns);
-        
-            const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX ${escapeIdentifier(index_name as string, "mysql")}`);
-        
-            if (indexesToDrop.length > 0) {
-                queries.push({
-                    query: `ALTER TABLE ${schemaPrefix}${escapeIdentifier(table, "mysql")} ${indexesToDrop.join(", ")};`,
-                    params: []
-                });
-            }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
         
         const alterQueries = MySQLTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);
+
+        const relaxed = columnsToRelax(alterTableChanges, this.getConfig());
+        if (relaxed.length > 0) {
+            const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
+            if (!found.success) throw new Error(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`);
+            // A generated column is never supplied, so a load without it isn't missing anything.
+            const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
+            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
+        }
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
             queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
         }

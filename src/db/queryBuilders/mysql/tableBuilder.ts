@@ -1,8 +1,8 @@
-import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig } from "../../../config/types";
+import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig, DataRow } from "../../../config/types";
 import { MYSQL_CONFIG } from "../../config/mysqlConfig";
 import { getUsingClause } from "./alterTableTypeConversion";
 import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
+import { escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
 import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
 const DIALECT_CONFIG = MYSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "mysql");
@@ -29,7 +29,7 @@ export const MySQLTableQueryBuilder = {
             }
     
             assertSafeTypeToken(columnType);
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
 
             // tinyint(1) is MySQL's boolean convention, so a width here would read back as boolean and re-type the column.
             if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -113,7 +113,7 @@ export const MySQLTableQueryBuilder = {
             }
             assertSafeTypeToken(columnType);
             // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
             } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -138,7 +138,7 @@ export const MySQLTableQueryBuilder = {
             }
             assertSafeTypeToken(columnType);
             // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}`;
+            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
             if (column.type === "boolean") {
                 columnDef = `${q(columnName)} TINYINT(1)`;
             } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
@@ -165,11 +165,6 @@ export const MySQLTableQueryBuilder = {
             alterStatements.push(`MODIFY COLUMN ${columnDef}`);
         };
 
-        changes.nullableColumns.forEach(columnName => {
-            if (!Object.prototype.hasOwnProperty.call(changes.modifyColumns, columnName)) {
-                alterStatements.push(`MODIFY COLUMN ${q(columnName)} DROP NOT NULL`);
-            }
-        });
         const schemaPrefix = schema ? `${q(schema)}.` : "";
 
         if (alterStatements.length > 0) {
@@ -177,6 +172,33 @@ export const MySQLTableQueryBuilder = {
         }
     
         return queries;
+    },
+
+    getColumnDefinitionsQuery(schema: string, table: string): QueryInput {
+        return {
+            query: `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_DEFAULT AS dflt, EXTRA AS extra, COLUMN_COMMENT AS comment FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+            params: [schema, table]
+        };
+    },
+
+    /** MODIFY COLUMN restates the whole definition, so anything left out (UNSIGNED, a comment) would be lost. */
+    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string): QueryInput {
+        const lit = (value: unknown) => escapeLiteral(String(value), "mysql");
+        const clauses = definitions.map(d => {
+            const extra = String(d.extra ?? "");
+            const dflt = String(d.dflt);
+            const defaultSql = /^(CURRENT_TIMESTAMP|b')/i.test(dflt) ? dflt : /DEFAULT_GENERATED/i.test(extra) ? `(${dflt})` : lit(dflt);
+            const onUpdate = /on update \S+/i.exec(extra)?.[0];
+            return [
+                `MODIFY COLUMN ${q(String(d.name))} ${String(d.type)}`,
+                d.charset ? `CHARACTER SET ${assertSafeTypeToken(String(d.charset))} COLLATE ${assertSafeTypeToken(String(d.collation))}` : "",
+                "NULL",
+                d.dflt === null || d.dflt === undefined ? "" : `DEFAULT ${defaultSql}`,
+                onUpdate ?? "",
+                d.comment ? `COMMENT ${lit(d.comment)}` : "",
+            ].filter(Boolean).join(" ");
+        });
+        return { query: `ALTER TABLE ${schema ? `${q(schema)}.` : ""}${q(table)} ${clauses.join(", ")};`, params: [] };
     },
 
     getDropTableQuery(table: string, schema?: string): QueryInput {
@@ -205,6 +227,7 @@ export const MySQLTableQueryBuilder = {
     c.DATA_TYPE,
     c.COLUMN_TYPE,
     c.EXTRA,
+    c.DATETIME_PRECISION AS FRACTION_DIGITS,
     CASE 
         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NOT NULL THEN CONCAT(c.NUMERIC_PRECISION,',',c.NUMERIC_SCALE)
         WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.NUMERIC_SCALE IS NULL THEN c.NUMERIC_PRECISION

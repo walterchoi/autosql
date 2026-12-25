@@ -52,7 +52,7 @@ Object.values(DB_CONFIG).forEach((config) => {
                 }
             };
 
-            const metadata = await getMetaData(config, jsonData);
+            const metadata = await getMetaData({ ...config, inferUnique: true }, jsonData);
             const insertQuery = db.getInsertStatementQuery('table_name', jsonData, metadata) as QueryWithParams;
             expect(insertQuery.query).not.toMatch(/age/i);
 

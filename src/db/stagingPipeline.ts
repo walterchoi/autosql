@@ -1,14 +1,20 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
-import type { InsertInput, QueryResult, QueryInput, AlterTableChanges } from "../config/types";
+import type { InsertInput, QueryResult, QueryInput, AlterTableChanges, MetadataHeader } from "../config/types";
 import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
+import { COMMIT_UNKNOWN } from "../errors";
+import { driverErrorCode } from "./database";
+import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
+import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
+import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
 /** Holds the handler because table configuration and direct insert are worker-dispatched. */
 export class StagingPipeline {
     private handler: AutoSQLHandler;
     private db: Database;
+    private sweptTables = new Set<string>();
 
     constructor(handler: AutoSQLHandler, db: Database) {
         this.handler = handler;
@@ -20,9 +26,9 @@ export class StagingPipeline {
         const uniqueTables = Array.from(new Set(insertInput.map(input => input.table)));
 
         const stagingQueries: QueryInput[][] = uniqueTables.map(table => {
-            // A crashed run's leftover would make CREATE TABLE IF NOT EXISTS reuse its stale schema.
-            const tempTableName = getTempTableName(table, stagingPrefix);
-            return [this.db.getDropTableQuery(tempTableName), this.db.getCreateTempTableQuery(table, stagingPrefix)];
+            const create = this.db.getCreateTempTableQuery(table, stagingPrefix);
+            if (!insertInput.some(input => input.table === table && input.absentColumns?.length)) return [create];
+            return [create, buildAddAbsentMarkerQuery(getTempTableName(table, stagingPrefix), this.db.getConfig())];
         });
         const allCreateResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingQueries);
 
@@ -31,24 +37,40 @@ export class StagingPipeline {
     }
 
     async insertStagingTables(insertInput: InsertInput[]): Promise<QueryResult[]> {
+        try {
+            return await this.fillStagingTables(insertInput);
+        } catch (error) {
+            if (driverErrorCode(error) !== COMMIT_UNKNOWN) throw error;
+            // Only this load's own staging table is in doubt, so the caller needn't check for stored rows.
+            throw new Error("The connection was lost while filling the staging table. Nothing was written to the target table, so this load is safe to run again.");
+        }
+    }
+
+    private async fillStagingTables(insertInput: InsertInput[]): Promise<QueryResult[]> {
         // Staging clones the already-altered real table, so re-applying its changes would re-add existing columns.
         // updatedMetaData stays because per-column value resolution (e.g. dwh_* defaults) needs it.
         const emptyChanges: AlterTableChanges = {
             addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
             nullableColumns: [], noLongerUnique: [], primaryKeyChanges: [],
         };
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({
-            ...input,
-            table: getTempTableName(input.table, input.stagingPrefix),
-            insertType: "INSERT",
-            previousMetaData: emptyChanges,
-            comparedMetaData: input.comparedMetaData
-                ? { changes: emptyChanges, updatedMetaData: input.comparedMetaData.updatedMetaData }
-                : undefined,
-        }));
+        const stagingInputs: InsertInput[] = insertInput.map(input => {
+            const absent = input.absentColumns ?? [];
+            const marker: MetadataHeader = absent.length ? { [ABSENT_MARKER]: { type: "text", allowNull: true } } : {};
+            return {
+                ...input,
+                table: getTempTableName(input.table, input.stagingPrefix),
+                data: absent.length ? markAbsentFields(input.data, absent) : input.data,
+                metaData: { ...input.metaData, ...marker },
+                insertType: "INSERT",
+                previousMetaData: emptyChanges,
+                comparedMetaData: input.comparedMetaData
+                    ? { changes: emptyChanges, updatedMetaData: { ...input.comparedMetaData.updatedMetaData, ...marker } }
+                    : undefined,
+            };
+        });
         await this.handler['configureTables'](stagingInputs)
         if (this.db.getConfig().bulkLoad) {
-            return this.bulkLoadStaging(stagingInputs)
+            return await this.bulkLoadStaging(insertInput, stagingInputs)
         }
         if (stagingInputs.length === 1) {
             const loaded = await this.arrayInsertStaging(stagingInputs[0]);
@@ -75,13 +97,12 @@ export class StagingPipeline {
         return results;
     }
 
-    /** Bulk copy is all-or-nothing, so staging is still empty when this falls back to INSERT. */
-    private async bulkLoadStaging(stagingInputs: InsertInput[]): Promise<QueryResult[]> {
+    private async bulkLoadStaging(insertInput: InsertInput[], stagingInputs: InsertInput[]): Promise<QueryResult[]> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
         const excludeAutoIncrement = config.surrogateKey === true;
         const results: QueryResult[] = [];
-        for (const input of stagingInputs) {
+        for (const [i, input] of stagingInputs.entries()) {
             const header = input.comparedMetaData?.updatedMetaData || input.metaData;
             // Must drop the same columns as createRowBinder, or columns and values misalign.
             const columns = Object.keys(header).filter(col => !(excludeAutoIncrement && header[col].autoIncrement === true));
@@ -90,6 +111,10 @@ export class StagingPipeline {
                 results.push(await this.db.bulkLoadRows(input.table, columns, valueRows, header));
             } catch (err) {
                 this.db.warn(`bulkLoad failed for '${input.table}', falling back to INSERT: ${(err as Error).message}`);
+                // The copy may have landed with only its reply lost, so start again from an empty table.
+                const recreated = await this.db.runTransactionsWithConcurrency([[this.db.getDropTableQuery(input.table)]]);
+                throwIfFailedResults(recreated, "staging table drop queries");
+                await this.prepareStagingTables([insertInput[i]]);
                 results.push(...await this.handler['insertData']([input]));
             }
         }
@@ -108,6 +133,19 @@ export class StagingPipeline {
 
         throwIfFailedResults(allDropResults, "table drop queries")
         return allDropResults
+    }
+
+    /** Drops what killed loads left behind. Best-effort, and once per table, because it costs a catalog query. */
+    async sweepExpiredStagingTables(insertInput: InsertInput[]): Promise<void> {
+        const config = this.db.getConfig();
+        if (config.keepOrphanedStagingTables) return;
+        const prefix = config.stagingPrefix ?? DEFAULTS.stagingPrefix;
+        for (const table of new Set(insertInput.map(input => input.table))) {
+            const swept = JSON.stringify([config.schema ?? config.database ?? "", table]);
+            if (this.sweptTables.has(swept)) continue;
+            this.sweptTables.add(swept);
+            await this.handler.dropLeftoverTables(prefix, name => isExpiredLoadStagingTable(name, table, prefix));
+        }
     }
 
     async resolveConflicts(insertInput: InsertInput[]): Promise<void> {
@@ -270,13 +308,7 @@ export class StagingPipeline {
     }
 
     async insertFromStagingTables(insertInput: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({
-            ...input,
-            insertType: "UPDATE"
-        }));
-        const stagingInsertQueries = (stagingInputs).map(stagingInput => {
-            return [this.db.getInsertFromStagingQuery(stagingInput)]
-        })
+        const stagingInsertQueries = insertInput.map(input => buildMergeGroup(this.db, input));
         const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
 
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
@@ -296,17 +328,10 @@ export class StagingPipeline {
         for (const h of historyInputs) {
             historyByTable.set(getTrueTableName(h.table, h.stagingPrefix, h.historyTableSuffix), h);
         }
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({ ...input, insertType: "UPDATE" }));
-
-        const groups: QueryInput[][] = stagingInputs.map((stagingInput, i) => {
-            const group: QueryInput[] = [];
-            const historyInput = historyByTable.get(insertInput[i].table);
-            if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput));
-            group.push(this.db.getInsertFromStagingQuery(stagingInput));
-            return group;
-        });
+        const groups = insertInput.map(input => buildMergeGroup(this.db, input, historyByTable.get(input.table)));
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
 
+        this.handler['degradation'].throwIfFinal(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
         if (!(options?.perRowFallback && this.db.getConfig().rejectedRowsTable)) {
             throwIfFailedResults(allResults, 'insert from staging table queries');
@@ -315,7 +340,7 @@ export class StagingPipeline {
 
         for (let i = 0; i < allResults.length; i++) {
             if (allResults[i]?.success) continue;
-            allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], stagingInputs[i], historyByTable.get(insertInput[i].table));
+            allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], historyByTable.get(insertInput[i].table));
         }
         return allResults;
     }

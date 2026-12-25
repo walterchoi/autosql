@@ -38,7 +38,11 @@ Object.values(DB_CONFIG)
                     await admin.runQuery({ query: `DROP TABLE IF EXISTS ${r}`, params: [] }).catch(() => {});
                 }
             }
-            beforeEach(async () => { await dropAll(); });
+            // An earlier run's baseline describes a table that no longer exists.
+            beforeEach(async () => {
+                await dropAll();
+                await admin.runQuery({ query: `DELETE FROM ${qi("test_schema")}.${qi("autosql_schema_history")} WHERE table_name = '${TABLE}'`, params: [] });
+            });
 
             test("re-ingesting unchanged data twice does NOT false-positive drift", async () => {
                 const db = Database.create(baseConfig);
@@ -51,6 +55,18 @@ Object.values(DB_CONFIG)
                     expect(second.success).toBe(true);
                     const third = await db.autoSQL(TABLE, rows);
                     expect(third.success).toBe(true);
+
+                    // A new column, then a load without it, each through a stream and autoSQL in turn.
+                    const stream = async (data: any[]) => { const s = await db.openStream(TABLE, undefined, ["id"]); await s.write(data); return s.end(); };
+                    expect((await stream([{ ...rows[0], extra: "x" }])).error).toBeUndefined();
+                    expect((await db.autoSQL(TABLE, rows)).error).toBeUndefined();
+                    expect((await db.autoSQL(TABLE, [{ ...rows[0], more: 1.5 }])).error).toBeUndefined();
+                    expect((await stream(rows)).error).toBeUndefined();
+                    expect((await db.autoSQL(TABLE, rows)).error).toBeUndefined();
+
+                    // Only the loads that changed the table are recorded: creation, extra, more.
+                    const log = await admin.runQuery(`SELECT COUNT(*) AS n FROM ${qi("test_schema")}.${qi("autosql_schema_history")} WHERE table_name = '${TABLE}'`);
+                    expect(Number(log.results![0].n)).toBe(3);
                 } finally {
                     await db.closeConnection();
                 }
@@ -60,8 +76,7 @@ Object.values(DB_CONFIG)
                 const db = Database.create(baseConfig);
                 await db.establishConnection();
                 try {
-                    const first = await db.autoSQL(TABLE, rows);
-                    expect(first.success).toBe(true);
+                    expect((await db.autoSQL(TABLE, rows)).success).toBe(true);
 
                     await admin.runQuery({ query: `ALTER TABLE ${ref} ADD ${qi("sneaky")} INT`, params: [] });
 

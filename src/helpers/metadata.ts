@@ -1,10 +1,12 @@
 import type { DatabaseConfig, DataRow } from '../config/types';
-import { normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
+import { isNullValue, normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
 import { GROUPINGS, isNumeric } from '../config/groupings';
 import { collateTypes } from './columnTypes';
 import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
+import { MANAGED_COLUMNS } from './timestamps';
+import { keepUnsettledDatesAsText } from './dateOrder';
 import { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
@@ -67,7 +69,7 @@ export function fillColumnDefaults(schema: MetadataHeader): MetadataHeader {
         const filled: ColumnDefinition = {
             length: 0,
             allowNull: false,
-            unique: false,
+            unique: undefined,
             index: false,
             pseudounique: false,
             primary: false,
@@ -168,12 +170,12 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     const booleanSet = new Set<string>(databaseConfig.booleanColumns ?? []);
     // Values outside true/false, 0/1 and null are rejected, because forcing them to boolean loses data.
     const isBooleanDomainValue = (v: unknown): boolean => {
-        if (v === '' || v === null || v === undefined || v === '\\N' || v === 'null') return true;
+        if (isNullValue(v, databaseConfig)) return true;
         return ["0", "1", "true", "false"].includes(stringifyUnknown(v).trim().toLowerCase());
     };
     const assertBooleanColumn = (column: string, value: unknown) => {
         if (booleanSet.has(column) && !isBooleanDomainValue(value)) {
-            throw new Error(`Column "${column}" is declared in booleanColumns but received a non-boolean value: ${JSON.stringify(value)}. Allowed: true/false, 0/1, or null.`);
+            throw new Error(`Column "${column}" is declared in booleanColumns but row ${data.findIndex(row => row[column] === value) + 1} has a non-boolean value. Allowed: true/false, 0/1, or null.`);
         }
     };
 
@@ -189,6 +191,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     const trackColumns = (rowColumns: string[]) => {
         for (const column of rowColumns) {
             if (allColumns.has(column)) continue;
+            if (column === "__proto__") throw new Error('A field named "__proto__" can\'t be stored. Rename it before loading.');
             allColumns.add(column);
             const meta: ColumnDefinition = {
                 type: null, length: 0, allowNull: false, unique: false, index: false,
@@ -210,7 +213,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             const { column, interim } = state;
             const value: unknown = row[column];
 
-            if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
+            if (isNullValue(value, databaseConfig)) {
                 state.meta.allowNull = true;
                 interim.nullCount++;
                 continue;
@@ -291,7 +294,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         // Key limits are in bytes, so a 200-character multibyte (CJK/emoji) value can still exceed one.
         const keyByteLen = Math.max(metaData[column].length, metaDataInterim[column].byteLength);
         if(keyByteLen > (databaseConfig.maxKeyLength || DEFAULTS.maxKeyLength) && metaData[column].unique) {
-            metaData[column].unique = false
+            metaData[column].unique = undefined;
         }
         if(metaData[column].type === 'varchar' && metaData[column].length > (databaseConfig.maxVarcharLength || DEFAULTS.maxVarcharLength)) {
             metaData[column].type = 'text'
@@ -301,7 +304,6 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
     // A column unique in the sample but duplicated in the rest would get a UNIQUE constraint (maybe a PK)
     // at CREATE TABLE and then fail on insert.
     if (remainingData.length > 0) {
-        const isNullish = (v: unknown) => v === '' || v === null || v === undefined || v === '\\N' || v === 'null';
         for (const column in metaData) {
             if (!metaData[column].unique) continue;
             const seen = new Set(metaDataInterim[column].uniqueSet);
@@ -309,7 +311,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
             let duplicate = false;
             for (const row of remainingData) {
                 const value: unknown = row[column];
-                if (isNullish(value)) continue;
+                if (isNullValue(value, databaseConfig)) continue;
                 let normalized: unknown;
                 if (forceStringSet.has(column)) {
                     normalized = stringifyUnknown(value);
@@ -340,7 +342,7 @@ function getDataHeadersSync(data: DataRow[], databaseConfig: DatabaseConfig): Me
         trackColumns(Object.keys(row));
         for (const { column, meta, interim } of columnStates) {
             const value: unknown = row[column]
-            if (value === '' || value === null || value === undefined || value === '\\N' || value === 'null') {
+            if (isNullValue(value, databaseConfig)) {
                 meta.allowNull = true;
                 interim.nullCount++;
                 continue;
@@ -439,7 +441,11 @@ export function getDataHeaders(data: DataRow[], databaseConfig: DatabaseConfig):
     }
 }
 
-export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[]) : Promise<MetadataHeader> {
+export function hasFraction(value: unknown): boolean {
+    return value instanceof Date ? value.getTime() % 1000 !== 0 : typeof value === "string" && /:\d{2}\.\d*[1-9]/.test(value);
+}
+
+export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string) : Promise<MetadataHeader> {
     try {
         let validatedConfig: DatabaseConfig;
         let dbInstance: Database | undefined;
@@ -465,6 +471,13 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         }
         
         const headers = await getDataHeaders(data, validatedConfig)
+        keepUnsettledDatesAsText(headers, validatedConfig);
+        for (const [column, header] of Object.entries(headers)) {
+            // Only MySQL needs a wider type for fractions; toISOString's ".000Z" isn't one.
+            if (validatedConfig.sqlDialect === "mysql" && ["datetime", "datetimetz"].includes(header.type ?? "") && data.some(row => hasFraction(row[column]))) header.fractionDigits = 6;
+            // No database can index or compare JSON as a key.
+            if (header.type === "json") header.unique = undefined;
+        }
         const effectivePrimaryKey = primaryKey || validatedConfig.primaryKey;
         let metaData : MetadataHeader
         if(validatedConfig.autoIndexing) {
@@ -472,6 +485,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
                 extendHintWithUniqueId: validatedConfig.extendHintWithUniqueId,
                 excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
                 minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
+                table,
             })
         } else {
             metaData = headers
@@ -481,7 +495,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         // the key, or widen an explicit composite one.
         const explicitKey = (effectivePrimaryKey?.length ?? 0) > 0;
         if (validatedConfig.inferUnique === false || (validatedConfig.inferAdditionalUniques === false && explicitKey)) {
-            for (const column in metaData) metaData[column].unique = false;
+            for (const column in metaData) if (metaData[column].unique) metaData[column].unique = undefined;
         }
 
         return metaData;
@@ -506,7 +520,17 @@ export function restrictInferredUniques(inferred: MetadataHeader, current: Metad
     return result ?? inferred;
 }
 
-export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader } {
+/** Inference skips a column with no values. One the table already has is put back, so its nulls are written. */
+export function keepBlankColumns(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig): MetadataHeader {
+    if (!existing || config.excludeBlankColumns) return inferred;
+    const blank = Object.keys(existing).filter(column => !(column in inferred) && !existing[column].primary
+        && !existing[column].autoIncrement && data.some(row => row[column] !== undefined));
+    if (blank.length === 0) return inferred;
+    return { ...inferred, ...Object.fromEntries(blank.map(column => [column, { ...existing[column], allowNull: true, unique: undefined }])) };
+}
+
+/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
+export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader; untouched: MetadataHeader } {
     if(!oldHeadersOriginal) {
         return { 
             changes: {
@@ -518,7 +542,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 noLongerUnique: [],
                 primaryKeyChanges: [],
             },
-            updatedMetaData: newHeadersOriginal
+            updatedMetaData: newHeadersOriginal,
+            untouched: {}
         }
     }
     const newHeaders : MetadataHeader = JSON.parse(JSON.stringify(newHeadersOriginal)) as MetadataHeader;
@@ -526,55 +551,29 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
     const addColumns: MetadataHeader = {};
     const modifyColumns: MetadataHeader = {};
     const dropColumns: string[] = [];
-    const renameColumns: { oldName: string; newName: string }[] = [];
     const nullableColumns: string[] = [];
     const noLongerUnique: string[] = [];
     const oldPrimaryKeys: string[] = [];
     const newPrimaryKeys: string[] = [];
     let primaryKeyChanges: string[] = [];
-    const renamedPrimaryKeys: { oldName: string; newName: string }[] = [];
 
-    for (const oldColumnName of Object.keys(oldHeaders)) {
-        if (!newHeaders.hasOwnProperty(oldColumnName)) {
-            dropColumns.push(oldColumnName);
+    // A repeat in one column of a composite unique proves nothing about the combination.
+    const inCompositeUnique = (column: string): boolean => {
+        const name = oldHeaders[column].uniqueName;
+        return !!name && Object.keys(oldHeaders).some(other => other !== column && oldHeaders[other].uniqueName === name);
+    };
+
+    const untouched: MetadataHeader = {};
+    for (const [column, definition] of Object.entries(oldHeaders)) {
+        if (newHeaders.hasOwnProperty(column) || MANAGED_COLUMNS.includes(column)) continue;
+        dropColumns.push(column);
+        untouched[column] = definition;
+        // Otherwise the load fails, because its rows have no value for a required column.
+        const hasDefault = definition.default !== undefined || (definition.ddlDefault ?? null) !== null;
+        if (!definition.allowNull && !definition.primary && !definition.autoIncrement && !hasDefault) {
+            nullableColumns.push(column);
+            untouched[column] = { ...definition, allowNull: true };
         }
-    }
-
-    // Rename only on a one-to-one match of the full definition; anything ambiguous stays drop+add.
-    // Matching on type alone could attach data to the wrong column.
-    const fingerprint = (col: ColumnDefinition): string =>
-        JSON.stringify(Object.fromEntries(Object.entries(col).sort()));
-
-    const removedOldCols = dropColumns.slice();
-    const addedNewColNames = Object.keys(newHeaders).filter(col => !(col in oldHeaders));
-
-    const addedByFp = new Map<string, string[]>();
-    for (const col of addedNewColNames) {
-        const fp = fingerprint(newHeaders[col]);
-        const bucket = addedByFp.get(fp) ?? [];
-        bucket.push(col);
-        addedByFp.set(fp, bucket);
-    }
-
-    const removedByFp = new Map<string, string[]>();
-    for (const col of removedOldCols) {
-        const fp = fingerprint(oldHeaders[col]);
-        const bucket = removedByFp.get(fp) ?? [];
-        bucket.push(col);
-        removedByFp.set(fp, bucket);
-    }
-
-    for (const [fp, oldCols] of removedByFp) {
-        const newCols = addedByFp.get(fp) ?? [];
-        if (oldCols.length !== 1 || newCols.length !== 1) continue;
-        const oldColumnName = oldCols[0];
-        const newColumnName = newCols[0];
-        renameColumns.push({ oldName: oldColumnName, newName: newColumnName });
-        if (oldHeaders[oldColumnName].primary && newHeaders[newColumnName].primary) {
-            renamedPrimaryKeys.push({ oldName: oldColumnName, newName: newColumnName });
-        }
-        dropColumns.splice(dropColumns.indexOf(oldColumnName), 1);
-        Reflect.deleteProperty(newHeaders, newColumnName);
     }
 
     for (const [columnName, newColumn] of Object.entries(newHeaders)) {
@@ -597,6 +596,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 logger?.warn?.(`Converting ${columnName}: ${oldType} → ${recommendedType}`);
                 modifiedColumn.type = recommendedType;
                 modifiedColumn.previousType = oldType;
+                modifiedColumn.fractionDigits = newColumn.fractionDigits;
                 modified = true;
             } else {
                 modifiedColumn.type = recommendedType;
@@ -623,7 +623,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                     modifiedColumn.length = maxPreDecimal + maxDecimal;
                     modifiedColumn.decimal = maxDecimal;
                 } else {
-                    modifiedColumn.length = Math.max(oldLength, newLength);
+                    // A decimal's length counts digits only; as text it also needs its sign and dot.
+                    const width = (length: number, decimal: number) => decimal > 0 ? length + 2 : length;
+                    modifiedColumn.length = Math.max(width(oldLength, oldDecimal), width(newLength, newDecimal));
                     delete modifiedColumn.decimal;
                 }                
             }
@@ -632,10 +634,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             if (newColumn.allowNull && !oldColumn.allowNull) {
                 modifiedColumn.allowNull = true;
                 nullableColumns.push(columnName);
-                modified = true;
             }
 
-            if (oldColumn.unique && !newColumn.unique) {
+            if (oldColumn.unique && newColumn.unique === false && !inCompositeUnique(columnName)) {
                 noLongerUnique.push(columnName);
             }
 
@@ -657,6 +658,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
 
             if (modified) {
                 modifyColumns[columnName] = modifiedColumn;
+            } else {
+                // Nullability alone isn't a type change: the ALTER then keeps the column's exact type.
+                oldHeaders[columnName] = { ...oldColumn, allowNull: modifiedColumn.allowNull };
             }
         }
     }
@@ -678,18 +682,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         pk => !oldPrimaryKeys.includes(pk) && oldHeaders.hasOwnProperty(pk) && !newHeaders[pk].allowNull
     );
 
-    if (structuralPrimaryKeyChanges.length > 0 || renamedPrimaryKeys.length > 0) {
-    primaryKeyChanges = [...new Set([...oldPrimaryKeys, ...newPrimaryKeys])];
-
-        for (const { oldName, newName } of renamedPrimaryKeys) {
-            if (primaryKeyChanges.includes(oldName)) {
-                primaryKeyChanges.push(newName);
-            }
-        }
-
-        for (const { oldName } of renamedPrimaryKeys) {
-            primaryKeyChanges = primaryKeyChanges.filter(pk => pk !== oldName);
-        }
+    if (structuralPrimaryKeyChanges.length > 0) {
+        primaryKeyChanges = [...new Set([...oldPrimaryKeys, ...newPrimaryKeys])];
     }
 
     const updatedMetaData: MetadataHeader = {
@@ -701,13 +695,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         updatedMetaData[col] = modifyColumns[col];
     }
 
-    for (const col of dropColumns) {
+    for (const col of [...dropColumns, ...MANAGED_COLUMNS.filter(name => !(name in newHeaders))]) {
         Reflect.deleteProperty(updatedMetaData, col);
-    }
-
-    for (const { oldName, newName } of renameColumns) {
-        updatedMetaData[newName] = updatedMetaData[oldName];
-        Reflect.deleteProperty(updatedMetaData, oldName);
     }
 
     // `primaryKeyChanges` are not flagged primary here: if `updatePrimaryKey: false` blocks the ALTER, the next upsert
@@ -718,13 +707,15 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             addColumns,
             modifyColumns,
             dropColumns,
-            renameColumns,
+            // Never guessed: a new column that only looks like a missing one would take over its data.
+            renameColumns: [],
             nullableColumns,
             noLongerUnique,
             primaryKeyChanges,
             primaryKeyExistedBefore: oldPrimaryKeys.length > 0,
         },
-        updatedMetaData
+        updatedMetaData,
+        untouched
     };
 }
 

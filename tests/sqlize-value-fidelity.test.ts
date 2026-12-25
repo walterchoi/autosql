@@ -20,7 +20,7 @@ describe("A1 — sqlize does NOT shift timezone-naive datetimes by the host offs
         ["zoneless ISO T",      "2024-01-15T12:00:00",       "2024-01-15 12:00:00"],
         ["UTC Z (no shift)",    "2024-01-15T10:30:00Z",      "2024-01-15 10:30:00"],
         ["explicit +02:00 → UTC", "2024-01-15T10:30:00+02:00", "2024-01-15 08:30:00"],
-        ["fractional + Z",      "2024-06-30T23:59:59.123Z",  "2024-06-30 23:59:59"],
+        ["fractional + Z",      "2024-06-30T23:59:59.123Z",  "2024-06-30 23:59:59.123"],
     ])("%s", (_label, input, expected) => {
         expect(sqlize(input, "datetime", PGSQL_CONFIG)).toBe(expected);
     });

@@ -13,7 +13,7 @@ import { PostgresTableQueryBuilder } from "./queryBuilders/pgsql/tableBuilder";
 import { PostgresIndexQueryBuilder } from "./queryBuilders/pgsql/indexBuilder";
 import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { normalizeResultKeys, isMetadataHeader } from "../helpers/utilities";
+import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = PGSQL_CONFIG
@@ -166,6 +166,12 @@ export class PostgresDatabase extends Database {
         return Promise.resolve(PGSQL_PERMANENT_ERRORS)
     }
 
+    protected isServerRefusal(error: unknown): boolean {
+        // Only server errors carry a severity. 08, 57P and 40003 end the session, possibly after the commit went through.
+        const { severity, code } = error as { severity?: unknown; code?: string };
+        return typeof severity === "string" && !/^(08|57P|40003)/.test(code ?? "");
+    }
+
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
     
@@ -215,6 +221,10 @@ export class PostgresDatabase extends Database {
 
     protected releaseConnection(client: PoolClient): void {
         client.release();
+    }
+
+    protected interrupt(client: PoolClient): void {
+        this.cancelStatement(`SELECT pg_cancel_backend(${(client as unknown as { processID: number }).processID})`);
     }
 
     protected destroyConnection(client: PoolClient): void {
@@ -274,11 +284,11 @@ export class PostgresDatabase extends Database {
             && queries.every(q => !q.params?.length && /^\s*(create|alter|drop|insert)\b/i.test(q.query));
     }
 
-    protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number }> {
+    protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number; committed: boolean }> {
         // "\n;" so a statement ending in a line comment, or lacking its own semicolon, still terminates.
         const script = `START TRANSACTION;\n${queries.map(q => q.query).join("\n;\n")}\n;`;
-        // A row-writing group is retried after a lost connection, so COMMIT waits for its rows to be acknowledged, or the
-        // retry could insert twice (A15). An all-DDL group runs once, so its COMMIT can travel with it.
+        // Sent with its rows, a lost COMMIT couldn't be told from a lost INSERT, which is safe to retry (A15).
+        // An all-DDL group runs once, so its COMMIT can travel with it.
         const writesRows = queries.some(q => /^\s*insert\b/i.test(q.query));
         const results = await client.query(writesRows ? script : `${script}\nCOMMIT;`) as unknown as PgResult<DataRow>[];
         let rows: DataRow[] = [];
@@ -287,8 +297,7 @@ export class PostgresDatabase extends Database {
             if (r.rows.length) rows = rows.concat(r.rows);
             affectedRows += r.rowCount ?? r.rows.length;
         }
-        if (writesRows) await this.commit(client);
-        return { rows, affectedRows };
+        return { rows, affectedRows, committed: !writesRows };
     }
 
     getCreateSchemaQuery(schemaName: string): QueryInput {
@@ -343,26 +352,7 @@ export class PostgresDatabase extends Database {
 
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            const uniqueIndexesResult = await this.runQuery(this.getUniqueIndexesQuery(table));
-        
-            if (!uniqueIndexesResult.success || !uniqueIndexesResult.results) {
-                throw new Error(`Failed to fetch unique indexes for table ${table}: ${uniqueIndexesResult.error ?? "unknown error"}`);
-            }
-        
-            const uniqueIndexes = uniqueIndexesResult.results
-                .map(row => normalizeResultKeys(row))
-                .filter(row => row.columns);
-        
-            const indexesToDrop = uniqueIndexes
-                .filter(({ columns }) => (columns as string).split(", ").some((col: string) => alterTableChanges.noLongerUnique.includes(col)))
-                .map(({ index_name }) => `DROP INDEX IF EXISTS ${escapeIdentifier(index_name as string, "pgsql")}`);
-        
-                if (indexesToDrop.length > 0) {
-                    queries.push({
-                        query: indexesToDrop.join("; ") + ";",
-                        params: []
-                    });
-                }
+            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
         }
         const alterQueries = PostgresTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);

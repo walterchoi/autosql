@@ -27,7 +27,7 @@ const db = Database.create({
 ## Metadata control
 
 - `metaData?: { [tableName: string]: MetadataHeader }` / `existingMetaData?: { [tableName: string]: MetadataHeader }` — pre-supplied schema for one or more tables. See [Metadata Format](#metadata-format) below.
-- `updatePrimaryKey?: boolean` — allow autosql to widen or rename a table's primary key via `ALTER TABLE` when a later batch's inferred/declared key differs from the live one. Defaults to `false`. Widen-only by design: it only ever adds columns to the key or renames one, never narrows or drops one, so it can't collide with existing rows. Works whether the table already has a key or none at all.
+- `updatePrimaryKey?: boolean` — allow autosql to widen a table's primary key via `ALTER TABLE` when a later batch's inferred/declared key differs from the live one. Defaults to `false`. Widen-only by design: it only ever adds columns to the key, never narrows or drops one, so it can't collide with existing rows. Works whether the table already has a key or none at all.
 - `primaryKey?: string[]` — primary key columns. Honored in full even if not every column looks unique in the current batch: a column that's fully unique on its own becomes (part of) the key immediately; a column that ISN'T (e.g. constant in this batch but necessary across others — a `property_id` that's the same for every row today but must disambiguate once a second property's data lands) is forced into the key alongside whatever else is needed for uniqueness. A partial hint like this is never diluted by picking some unrelated column that merely looks unique in the current batch.
 
 ## Table creation & charset
@@ -43,12 +43,14 @@ const db = Database.create({
 - `pseudoUnique?: number` — % of values that must be unique to be considered pseudo-unique. Defaults to `0.9` (90%).
 - `categorical?: number` — % of values that must repeat to be considered categorical. Defaults to `0.2` (20%).
 - `autoIndexing?: boolean` — automatically add indexes on create/alter. Defaults to `true`.
-- `inferUnique?: boolean` — infer `UNIQUE` constraints from 100%-distinct columns at `CREATE TABLE`. Defaults to `true`. Turning it off doesn't affect primary-key, index, or pseudo-unique prediction.
-- `inferAdditionalUniques?: boolean` — also infer uniques beside an explicit `primaryKey`, and on an existing table. Defaults to `true`. Set `false` for composite keys such as `(tenant, id)`, where a stray `UNIQUE(id)` would let MySQL's upsert overwrite another tenant's row (uniques already on a table are kept either way). `inferUnique: false` wins over this.
+- `inferUnique?: boolean` — add a `UNIQUE` constraint at `CREATE TABLE` to every column whose values are all different. Defaults to `false` (`true` before 4.0), because values that differ in one load can repeat in the next. Primary-key and index prediction don't depend on it.
+- `inferAdditionalUniques?: boolean` — only matters with `inferUnique: true`: also infer uniques beside an explicit `primaryKey`, and on an existing table. Defaults to `true`. Set `false` for composite keys such as `(tenant, id)`, where a stray `UNIQUE(id)` would let MySQL's upsert overwrite another tenant's row (uniques already on a table are kept either way).
 - `decimalMaxLength?: number` — cap on inferred decimal scale. No hard default: a decimal keeps the full scale the data needs, up to the dialect's limit (MySQL 30, SQL Server 38, Postgres 16383), so precision is never silently lost. Values beyond a configured cap are rounded **with a warning** (or see `decimalToVarchar`).
 - `decimalToVarchar?: boolean` — when a decimal exceeds the scale cap, store the column as `varchar` (exact text) instead of rounding. Defaults to `false`.
 - `maxKeyLength?: number` — excludes columns longer than this from indexes/primary keys. Defaults to `255`.
 - `maxCompositeKeyColumns?: number` — caps the auto-detected composite primary key search, which is otherwise O(2^N) over candidate columns — a hang risk on a wide table with no natural key. Defaults to `4`; raise only for a genuine 5+ column natural key.
+  **How a key is guessed for a new table** when you don't give one: a unique column named `id`, or after the table (`order_id` or `orderId` in `orders`), then any other unique id, then the shortest-named unique text column, then a combination of columns. An amount, quantity or time is never the key by itself. An existing table keeps its key. If autosql made the table and nothing in the key's name says it identifies a row (`customer_id` in `orders`), the load's `warnings` say so: pass `primaryKey` to confirm or correct it.
+
 - `preferCompositeKeys?: boolean` — when `autoIndexing` finds no explicit `primaryKey` hint, try the composite-key search before falling back to a single best-guess column. Defaults to `false` (today's exact ordering — the single-column guess first). A column that merely looks unique in the current batch (a metric, a row-level id) can otherwise get picked over a real, more stable composite that the search would have found; turning this on prefers the composite, falling back to the single-column guess only if no composite is found (never produces a keyless table where the default would have found a key). A `primaryKey` hint with non-unique columns always searches composite-first regardless of this flag.
 - `extendHintWithUniqueId?: boolean` — a `primaryKey` hint whose columns are not unique on their own (a constant tenant or connection column) keys the table on the hint alone, which merges every row of that tenant into one. Set `true` to add a lone column that **is** unique and named `id` or `*_id` (`{hint} + id`). Defaults to `false` (the hint alone, today's result). Only an id-named column qualifies, so a unique metric is never dragged into the key; with no such column the result is the same as when it is off.
 - `excludeKeyCandidates?: string[]` — column names inference must never pick as a key, alone or as part of a composite. Use it for a column that is perfectly unique but meaningless as a key, such as random-IV ciphertext. The column is still indexed. An explicit `primaryKey` hint that names one still wins: the list limits inference, not the caller.
@@ -89,6 +91,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
 ### Time zones
 
+- `dateOrder?: 'DMY' | 'MDY'` — how to read dates such as `03/04/2026`. Usually not needed: one date that can only be read one way (`26/03/2026`) settles its column, and then the other columns if the whole load agrees. If nothing settles it, or a column contradicts itself, a new column stays text, and a load into an existing date column fails. A date that doesn't fit `dateOrder` fails the load; day and month are never swapped to make it fit. In `autoSQLChunked`, an order settled in one chunk holds for the later ones.
 - `sourceTimeZone?: string` — IANA zone (e.g. `"America/New_York"`) that **zoneless** datetime inputs are interpreted as. A value with no offset (e.g. `"2024-01-15 12:00:00"`) is treated as local time in that zone and stored as the corresponding UTC instant (DST-aware). Inputs that already carry a zone (`"…Z"` / `"+05:00"`) are unaffected, and `date`/`time` columns are never shifted. Omit it (default) to store zoneless values exactly as given. Never inferred from the host process; an invalid zone name is rejected up front. This normalises the stored *instant* — it does not by itself make a `timestamptz` column round-trip a source offset.
 
   ```ts
@@ -107,7 +110,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
 ## Insert behavior
 
-- `insertType?: 'UPDATE' | 'INSERT'` — `'UPDATE'` upserts (replaces non-primary-key values on a duplicate key); `'INSERT'` appends and errors on a duplicate. Defaults to `'UPDATE'`.
+- `insertType?: 'UPDATE' | 'INSERT'` — `'UPDATE'` upserts: a row whose primary key is already stored replaces that row's other values. `'INSERT'` appends, and fails on a primary key that is already stored. Defaults to `'UPDATE'`. A table without a primary key always appends. Either way, a row that clashes with another `UNIQUE` index fails the load, or goes to `rejectedRowsTable` if you set one.
 - `insertStack?: number` — max rows per insert query. Defaults to `100`.
 - `safeMode?: boolean` — prevent any table alteration at runtime. Defaults to `false`.
 - `deleteColumns?: boolean` — allow dropping existing columns when altering. Defaults to `false`.
@@ -118,7 +121,13 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
   `nestedTables` entries follow `"<tableName>_<columnName>"`: when the dataset includes `<tableName>` with a `<columnName>` holding a JSON object or array of objects, autosql extracts it into a new table named `<tableName>_<columnName>`, carrying the parent row's primary key (e.g. `row1_id`) to preserve the relationship. An array flattens — each item becomes a row in the nested table.
 
-- `excludeBlankColumns?: boolean` — exclude columns from generated insert queries when all their values are null/undefined across the batch. Defaults to `true`.
+- `absentFields?: 'keep' | 'null'` — what an update does with a field that a row doesn't have. `'keep'` (default) leaves the stored value alone; `'null'` clears it if other rows in the load have the field. A column that no row has is never touched. A field sent as `null` always clears the stored value, and `undefined` counts as missing. New rows get `NULL` either way.
+- `excludeBlankColumns?: boolean` — leave out a column whose values are all null in this load, so its nulls don't clear stored values. Defaults to `false`.
+
+  A `NOT NULL` column that a load leaves out, or sends as null, is changed to allow nulls; its type, default and indexes stay as they are. Primary keys never change this way. With `safeMode: true` the column isn't altered, and the load fails.
+- `nullValues?: string[]` — text that is stored as `NULL`. Defaults to `['', 'null', '\\N']`. Pass `[]` to store text exactly as sent. Columns of other types can't hold `''` or `'null'`, so there they are always `NULL`.
+- `redactErrors?: boolean` — replace the database's messages in results and logs with their code. They can quote row values, such as `Duplicate entry 'ann@x.com'`. Defaults to `false`.
+- `onKeyCollision?: 'database' | 'error'` — MySQL and SQL Server usually treat keys such as `ABC` and `abc`, or `a` and `a` with a trailing space, as the same key, so one row replaces the other. `'error'` fails such a load before the merge, with `errorCode` `AUTOSQL_KEY_COLLISION`. It costs one query per load and needs `useStagingInsert`. Defaults to `'database'`. Postgres tells such keys apart.
 - `sanitizeInvalidChars?: boolean` — strip characters a SQL text column can't store before insert: NUL bytes (`U+0000`) removed, unpaired UTF-16 surrogates replaced with `U+FFFD`. These otherwise hard-fail Postgres (`invalid byte sequence for encoding UTF8`) and can corrupt MySQL; well-formed text (including emoji, 日本語, café, Привет) is untouched. A separate concern from connection charset: emoji/CJK failing with a MySQL `Incorrect string value` error is fixed by `charset`/`encoding`, not by this. Off by default because it mutates data.
 - `rejectedRowsTable?: string` / `rejectedRowsSchema?: string` — opt-in graceful degradation: a row the database rejects no longer sinks the whole batch. See [Streaming & large datasets](streaming.md#rejected-rows) for the full behavior.
 
@@ -160,9 +169,9 @@ Warnings about irrecoverable changes (dropped columns, nullable changes) are alw
 
 ## Table naming
 
-Change these only if your schema already has real tables using the default prefix/suffix — autosql identifies its own throwaway staging tables by `stagingPrefix` (they skip primary-key reconciliation and are dropped after each run), so don't name a real target table with it.
+Change these only if your schema already has real tables using the default prefix/suffix — autosql identifies its own throwaway staging tables by `stagingPrefix` (they skip primary-key reconciliation, and are dropped after each run or, if the load was killed, once they are 24 hours old), so don't name a real target table with it.
 
-- `stagingPrefix?: string` — prefix for auto-created staging tables. Defaults to `"temp_staging__"`.
+- `stagingPrefix?: string` — prefix for auto-created staging tables. Defaults to `"temp_staging__"`. A run id follows it, so overlapping loads never share a table.
 - `historyTableSuffix?: string` — suffix for auto-created history tables. Defaults to `"__history"`.
 
 ## Logging
@@ -183,7 +192,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 
 - `streamingStagingPrefix?: string` — prefix for per-run stream staging tables. Defaults to `"autosql_stream__"`.
 - `streamMaxRetries?: number` — max per-row widening retry rounds after a bulk merge failure. Defaults to `3`.
-- `keepOrphanedStagingTables?: boolean` — skip orphaned stream staging table cleanup on `openStream`. Defaults to `false`.
+- `keepOrphanedStagingTables?: boolean` — never drop staging tables left behind by killed loads and streams. Defaults to `false`: those over 24 hours old are dropped by the next load or stream into the same table. Turn it on if a load can run longer than 24 hours.
 
 ## TLS & SSH
 
