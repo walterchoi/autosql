@@ -1,3 +1,39 @@
+## [3.3.0] - 2026-12-25
+
+> **Performance and security.** One new option, no default changes in autosql itself. Figures and method: `docs/performance.md`.
+
+### ⚡ Performance
+- **The unique-conflict check no longer compares every live row with every staged row.** Its cost was
+  table rows × load rows: 1,000 rows into a 100,000-row MySQL table took 42 s and now takes 0.15 s.
+- **SQL Server statements reuse their plans**, and staging batches are bound as one JSON parameter
+  (`OPENJSON`, compatibility level 130+). Postgres binds them as arrays (`unnest`). Both fall back to
+  `VALUES` for anything not provably equivalent.
+- **Fewer round trips:** no transaction around an empty group, a lone SELECT or a lone DDL statement;
+  Postgres sends all-DDL transactions as one message; MySQL adds a new table's indexes in one ALTER.
+- **Cheaper introspection, type inference, value conversion and composite-key search.**
+
+### 🐛 Bug Fixes
+- **SQL Server: a staged load of 100 rows failed above ~40 columns** ("exceeds the maximum allowed number of
+  4096 elements"). It now loads. `useStagingInsert: false` still has the limit.
+
+### 🔒 Security
+- **`mysql2` peer floor raised `^3.23.1` → `^3.25.0`** for GHSA-f763-mv98-7rv9 (SQL injection when the server
+  runs in the non-default `NO_BACKSLASH_ESCAPES` mode). **Upgrade `mysql2` alongside autosql.**
+  `mysql2` 3.26.0+ also refuses `caching_sha2_password` logins without TLS unless the server has that login
+  cached (`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`). Set `ssl`, or the new option below; `sshConfig` users need the
+  option. See `docs/security.md`.
+- **New `allowPublicKeyRetrieval` (MySQL).** Passed to `mysql2`; unset keeps the driver's default.
+- **SQL Server users should be on `tedious` 20.4.1 or later** (GHSA-2mw9-3rwf-qwcg, a malicious server can hang
+  the client). It comes with `mssql`; refresh your lockfile. The `mssql` peer range is unchanged.
+
+### 🔧 Development
+- Dev dependencies updated; `glob`, `minimatch` and `test-exclude` are overridden to their next majors to clear
+  advisories in Jest's tooling. `npm audit` reports 0. TypeScript stays on 6 until `ts-jest` and
+  `typescript-eslint` support 7.
+
+### Notes
+- MySQL column metadata now comes back in table order. The order was previously left to the query planner.
+
 ## [3.2.0] - 2026-12-05
 
 > **Opt-in key validation and key-inference quality options, all additive.** Nothing changes unless
