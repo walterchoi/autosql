@@ -16,6 +16,12 @@
 - **`insertType: 'INSERT'` now fails on an existing key in staged loads**, which is the default path. It was ignored there,
   and the stored row was overwritten. Use `'UPDATE'` if you re-send rows. With `rejectedRowsTable`, only the rows whose
   key exists are held back.
+- **An explicit null clears the stored value, and a missing field keeps it.** Both used to be treated alike: a field missing
+  from some rows was cleared, and a column that was null in every row was ignored. A column deleted at the source now
+  keeps its data here. Send `null` to clear a value, and leave the field out to keep it. Set `absentFields: 'null'` or
+  `excludeBlankColumns: true` for the old behaviour; `excludeBlankColumns` was documented before but did nothing.
+- **A required column becomes nullable when a load leaves it out or sends null.** The load used to fail. The column keeps
+  its exact type, default and indexes. Primary keys and `safeMode` are unaffected.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.
@@ -47,6 +53,14 @@
   `inferUnique: false`. It also never worked on Postgres or on SQL Server constraints. Now only repeated values in a
   single-column constraint cause a drop, and it works on all three. Loads into a table with a unique column no longer log
   a false duplicate warning or a false `schemaHistory` entry.
+- **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because
+  the required `dwh_created_at` was left out.
+- **History no longer records a change to a column that the load didn't send.**
+- **`schemaHistory` reported false drift after a streamed load**, and logged a change on every load. It now records the
+  table's creation, so drift is detected from the first load on, and only changes that were really made.
+- **`result.metaData` left out columns the load didn't send**, so passing it back as `existingSchema` could fail later.
+- **`autoSQLChunked` lost the values of a column that first appeared in a later chunk.**
+- **Making a MySQL column nullable could change its type**, such as `INT UNSIGNED` to `INT`.
 - **`bulkLoad` on SQL Server stored some values wrongly, without an error.** Times became NULL, datetimes moved by the
   host's time zone and lost their fractions, numbers past about 15 digits were rounded, and unreadable values became
   NULL. **Data loaded this way may need reloading.** The server now converts the values itself.

@@ -4,6 +4,7 @@ import type { StagingPipeline } from "./stagingPipeline";
 import type { HistoryCoordinator } from "./historyCoordinator";
 import type { InsertInput, QueryResult } from "../config/types";
 import { DEFAULTS } from "../config/defaults";
+import { prepareAbsentFields } from "../helpers/absentFields";
 import { createLoadStagingPrefix } from "../helpers/stagingNames";
 
 /** `table` and `label` are only for the staging-cleanup error message. */
@@ -33,7 +34,11 @@ export class RowStoreLoadStrategy implements LoadStrategy {
 
         // One prefix for the whole load, so its split and nested tables are covered too.
         const stagingPrefix = createLoadStagingPrefix(config.stagingPrefix ?? DEFAULTS.stagingPrefix);
-        const input = ctx.insertInput.map(i => ({ ...i, stagingPrefix }));
+        const input = ctx.insertInput.map(i => {
+            const header = i.comparedMetaData?.updatedMetaData ?? i.metaData;
+            const { data, absentColumns } = prepareAbsentFields(i.data, header, i.insertType ?? config.insertType ?? DEFAULTS.insertType, config);
+            return { ...i, data, absentColumns, stagingPrefix };
+        });
         const results = await this.loadStaged(input, ctx);
         // Only after a success: on a dead connection the lookup would retry for seconds.
         await this.staging.sweepExpiredStagingTables(input);

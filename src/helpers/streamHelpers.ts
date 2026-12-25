@@ -1,6 +1,10 @@
 import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
 import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
+import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
+import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
+import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
+import { sqlize } from './utilities';
 import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
 import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
 import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
@@ -20,6 +24,7 @@ export function isExpiredStreamTable(name: string, table: string, prefix: string
     return name === buildStreamStagingTableName(table, prefix, runId) && isExpiredStagingStamp(runId, now);
 }
 
+const DIALECT_CONFIGS = { mysql: MYSQL_CONFIG, pgsql: PGSQL_CONFIG, sqlserver: SQL_SERVER_CONFIG };
 const RESUMABLE_MARKER = 'rs_';
 
 /** A pure function of the key, so a later run finds the same table; hashed so the key can't break the identifier. */
@@ -52,8 +57,10 @@ function schemaPrefixFor(config: DatabaseConfig): string {
 export const STAGING_CURSOR_COLUMN = '_autosql_cursor';
 export const STAGING_STAGED_AT_COLUMN = '_autosql_staged_at';
 export const STAGING_SEQ_COLUMN = '_autosql_seq';
+/** JSON names of the fields sent as null. Any other NULL cell is a field the row didn't have. */
+export const STAGING_NULLS_COLUMN = '_autosql_nulls';
 export const STAGING_COLUMN_PREFIX = '_autosql_';
-export const STAGING_META_COLUMNS = [STAGING_SEQ_COLUMN, STAGING_CURSOR_COLUMN, STAGING_STAGED_AT_COLUMN];
+export const STAGING_META_COLUMNS = [STAGING_SEQ_COLUMN, STAGING_CURSOR_COLUMN, STAGING_STAGED_AT_COLUMN, STAGING_NULLS_COLUMN];
 
 export function isStagingMetaColumn(column: string): boolean {
     return column.startsWith(STAGING_COLUMN_PREFIX);
@@ -81,7 +88,7 @@ export function buildCreateStreamStagingTableQuery(
         ? `${seq} BIGINT IDENTITY(1,1) PRIMARY KEY,\n  ${cursor} NVARCHAR(MAX) NULL,\n  ${stagedAt} DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()`
         : `${seq} BIGSERIAL PRIMARY KEY,\n  ${cursor} TEXT NULL,\n  ${stagedAt} TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP`;
 
-    const allDefs = `${metaDefs},\n  ${colDefs}`;
+    const allDefs = `${metaDefs},\n  ${qi(STAGING_NULLS_COLUMN, dialect)} ${colType} NULL,\n  ${colDefs}`;
     if (dialect === 'sqlserver') {
         // SQL Server has no CREATE TABLE IF NOT EXISTS.
         return { query: `IF OBJECT_ID(${escapeLiteral(tableRef, 'sqlserver')}, 'U') IS NULL CREATE TABLE ${tableRef} (\n  ${allDefs}\n);`, params: [] };
@@ -138,13 +145,22 @@ export function buildInsertIntoStreamStagingQuery(
     columns: string[],
     rows: DataRow[],
     config: DatabaseConfig,
-    cursor?: string
+    cursor?: string,
+    recordNulls = false
 ): QueryInput {
     const dialect = config.sqlDialect;
     const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
     // seq and staged_at are DB-defaulted, so the cursor is the only one ever bound.
-    const insertColumns = cursor !== undefined ? [...columns, STAGING_CURSOR_COLUMN] : columns;
+    const insertColumns = [
+        ...columns,
+        ...(cursor !== undefined ? [STAGING_CURSOR_COLUMN] : []),
+        ...(recordNulls ? [STAGING_NULLS_COLUMN] : []),
+    ];
     const cellFor = (row: DataRow, col: string) => {
+        if (col === STAGING_NULLS_COLUMN) {
+            const nulls = columns.filter(c => row[c] === null);
+            return nulls.length > 0 ? JSON.stringify(nulls) : null;
+        }
         if (col !== STAGING_CURSOR_COLUMN) return streamCell(row[col]);
         if (cursor === undefined) throw new Error("buildInsertIntoStreamStagingQuery: STAGING_CURSOR_COLUMN requested with no cursor.");
         return cursor;
@@ -281,9 +297,9 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
     },
 };
 
-function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number }): string {
+function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number }, expression?: string): string {
     const cfg = CAST_DIALECTS[dialect];
-    const q = qi(col, dialect);
+    const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
     if (t === 'decimal') {
         const len = assertSafeLength(colDef.length  ?? 10, 'length');
@@ -302,7 +318,8 @@ export function buildMergeFromStreamQuery(
     metaData: MetadataHeader,
     insertType: 'UPDATE' | 'INSERT',
     config: DatabaseConfig,
-    dedupOnPrimaryKey?: boolean
+    dedupOnPrimaryKey?: boolean,
+    gaps?: { stagedColumns?: string[]; absentColumns?: string[] }
 ): QueryInput {
     const dialect = config.sqlDialect;
     const schemaPrefix = schemaPrefixFor(config);
@@ -317,22 +334,48 @@ export function buildMergeFromStreamQuery(
     // Postgres and SQL Server reject duplicate source keys, only MySQL tolerates them.
     const dedupKeys = Object.keys(metaData).filter(c => metaData[c].primary);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
-    const stagingRef = wantsDedup
+    const dedupedRef = wantsDedup
         ? `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
           + `${dedupKeys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
           + `) AS ${qi('_autosql_rn', dialect)} FROM ${rawStagingRef}) ${qi('_autosql_d', dialect)} `
-          + `WHERE ${qi('_autosql_rn', dialect)} = 1) ${qi('_autosql_s', dialect)}`
+          + `WHERE ${qi('_autosql_rn', dialect)} = 1)`
         : rawStagingRef;
+    const absent = replaySafe ? gaps?.absentColumns ?? [] : [];
+    const stored = (column: string) => qi(`_autosql_k${absent.indexOf(column)}`, dialect);
+    const s = qi('_autosql_s', dialect), t = qi('_autosql_t', dialect), x = qi('_autosql_x', dialect);
+    const sameKey = (target: string, source: string) => dedupKeys.map(k =>
+        `${target}.${qi(k, dialect)} = ${castColumn(dialect, k, metaData[k], `${source}.${qi(k, dialect)}`)}`).join(' AND ');
+    // Locked, so another load can't change a stored value between this read and the merge. MySQL locks what it reads here.
+    const storedRows = dialect === 'pgsql'
+        ? `(SELECT ${x}.* FROM ${mainRef} ${x} JOIN ${dedupedRef} ${s} ON ${sameKey(x, s)} FOR UPDATE OF ${x}) ${t}`
+        : `${mainRef} ${t}${dialect === 'sqlserver' ? ' WITH (UPDLOCK, HOLDLOCK)' : ''}`;
+    const stagingRef = absent.length > 0
+        ? `(SELECT ${s}.*, ${absent.map(c => `${t}.${qi(c, dialect)} AS ${stored(c)}`).join(', ')} FROM ${dedupedRef} ${s} LEFT JOIN ${storedRows} ON ${sameKey(t, s)}) ${qi('_autosql_j', dialect)}`
+        : wantsDedup ? `${dedupedRef} ${s}` : rawStagingRef;
+    const isAbsent = (column: string) => {
+        const name = escapeLiteral(JSON.stringify(column), dialect), nulls = qi(STAGING_NULLS_COLUMN, dialect);
+        const position = dialect === 'mysql' ? `LOCATE(${name}, ${nulls})` : dialect === 'pgsql' ? `POSITION(${name} IN ${nulls})` : `CHARINDEX(${name}, ${nulls})`;
+        return `${qi(column, dialect)} IS NULL AND (${nulls} IS NULL OR ${position} = 0)`;
+    };
+    const valueOf = (column: string): string => {
+        // autosql's own columns aren't staged, so their value for this load goes in directly.
+        if (gaps?.stagedColumns && !gaps.stagedColumns.includes(column)) {
+            const value = sqlize(metaData[column].calculatedDefault ?? null, metaData[column].type, DIALECT_CONFIGS[dialect], config) as string | null;
+            return castColumn(dialect, column, metaData[column], value === null ? 'NULL' : escapeLiteral(value, dialect));
+        }
+        const cast = castColumn(dialect, column, metaData[column]);
+        return absent.includes(column) ? `CASE WHEN ${isAbsent(column)} THEN ${stored(column)} ELSE ${cast} END` : cast;
+    };
     const colList  = columns.map(c => qi(c, dialect)).join(', ');
 
     if (dialect === 'mysql') {
-        const castList = columns.map(c => castColumn('mysql', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
         if (replaySafe) q += mysqlUpsertTail(table, columns, metaData);
         return { query: q, params: [], replaySafe };
     } else if (dialect === 'sqlserver') {
-        const castList = columns.map(c => castColumn('sqlserver', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         // A surrogate or missing PK leaves nothing to match on, so append (§3.7).
         const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
         if (insertType === 'UPDATE' && mergeKeys.length > 0) {
@@ -348,7 +391,7 @@ export function buildMergeFromStreamQuery(
         }
         return { query: `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef};`, params: [] };
     } else {
-        const castList = columns.map(c => castColumn('pgsql', c, metaData[c])).join(', ');
+        const castList = columns.map(c => valueOf(c)).join(', ');
         let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
 
         if (replaySafe) q += pgsqlUpsertTail(columns, metaData);

@@ -1,8 +1,8 @@
-import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig } from "../../../config/types";
+import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig, DataRow } from "../../../config/types";
 import { MYSQL_CONFIG } from "../../config/mysqlConfig";
 import { getUsingClause } from "./alterTableTypeConversion";
 import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
+import { escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
 import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
 const DIALECT_CONFIG = MYSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "mysql");
@@ -165,11 +165,6 @@ export const MySQLTableQueryBuilder = {
             alterStatements.push(`MODIFY COLUMN ${columnDef}`);
         };
 
-        changes.nullableColumns.forEach(columnName => {
-            if (!Object.prototype.hasOwnProperty.call(changes.modifyColumns, columnName)) {
-                alterStatements.push(`MODIFY COLUMN ${q(columnName)} DROP NOT NULL`);
-            }
-        });
         const schemaPrefix = schema ? `${q(schema)}.` : "";
 
         if (alterStatements.length > 0) {
@@ -177,6 +172,33 @@ export const MySQLTableQueryBuilder = {
         }
     
         return queries;
+    },
+
+    getColumnDefinitionsQuery(schema: string, table: string): QueryInput {
+        return {
+            query: `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_DEFAULT AS dflt, EXTRA AS extra, COLUMN_COMMENT AS comment FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+            params: [schema, table]
+        };
+    },
+
+    /** MODIFY COLUMN restates the whole definition, so anything left out (UNSIGNED, a comment) would be lost. */
+    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string): QueryInput {
+        const lit = (value: unknown) => escapeLiteral(String(value), "mysql");
+        const clauses = definitions.map(d => {
+            const extra = String(d.extra ?? "");
+            const dflt = String(d.dflt);
+            const defaultSql = /^(CURRENT_TIMESTAMP|b')/i.test(dflt) ? dflt : /DEFAULT_GENERATED/i.test(extra) ? `(${dflt})` : lit(dflt);
+            const onUpdate = /on update \S+/i.exec(extra)?.[0];
+            return [
+                `MODIFY COLUMN ${q(String(d.name))} ${String(d.type)}`,
+                d.charset ? `CHARACTER SET ${assertSafeTypeToken(String(d.charset))} COLLATE ${assertSafeTypeToken(String(d.collation))}` : "",
+                "NULL",
+                d.dflt === null || d.dflt === undefined ? "" : `DEFAULT ${defaultSql}`,
+                onUpdate ?? "",
+                d.comment ? `COMMENT ${lit(d.comment)}` : "",
+            ].filter(Boolean).join(" ");
+        });
+        return { query: `ALTER TABLE ${schema ? `${q(schema)}.` : ""}${q(table)} ${clauses.join(", ")};`, params: [] };
     },
 
     getDropTableQuery(table: string, schema?: string): QueryInput {

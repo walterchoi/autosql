@@ -1,14 +1,10 @@
-import { DB_CONFIG, Database } from "./utils/testConfig";
-import type { DatabaseConfig, DataRow } from "../src/config/types";
-import { escapeIdentifier } from "../src/db/utils/escape";
+import { Database } from "../utils/testConfig";
+import type { DatabaseConfig, DataRow } from "../../src/config/types";
+import { escapeIdentifier } from "../../src/db/utils/escape";
 
 // "Not inferred" used to count as "duplicates seen", so a load could drop a constraint nothing had broken.
 
-const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
-};
-
-describe.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("unique constraints under dropUniqueConstraints ($sqlDialect)", (config) => {
+export const uniqueKeptSuite = (config: DatabaseConfig) => describe(`unique constraints under dropUniqueConstraints (${config.sqlDialect})`, () => {
     const q = (n: string) => escapeIdentifier(n, config.sqlDialect);
     const TABLE = "unique_kept";
     const ref = `${q("test_schema")}.${q(TABLE)}`;

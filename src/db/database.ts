@@ -433,7 +433,7 @@ export abstract class Database {
                             ? await this.executeAutocommit(query, client)
                             : await this.executeQuery(query, client);
                         results = results.concat(rows);
-                        totalAffectedRows += affectedRows || 0;
+                        if (!query.uncounted) totalAffectedRows += affectedRows || 0;
                     }
 
                     if (!autocommit) {

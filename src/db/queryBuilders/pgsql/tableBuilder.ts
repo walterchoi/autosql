@@ -4,6 +4,7 @@ import { getUsingClause } from "./alterTableTypeConversion";
 import { generateSafeConstraintName, getTempTableName } from "../../../helpers/utilities";
 import { escapeIdentifier, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
 import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
+import { columnsToRelax } from "../shared/insertBuilderShared";
 const DIALECT_CONFIG = PGSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "pgsql");
 
@@ -167,12 +168,9 @@ export const PostgresTableQueryBuilder = {
             }
         });
 
-        changes.nullableColumns.forEach(columnName => {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- nullableColumns can name a column not in the map
-            if (!alterColumnMap[columnName]) {
-                alterStatements.push(`ALTER COLUMN ${q(columnName)} DROP NOT NULL`);
-            }
-        });
+        for (const columnName of columnsToRelax(changes, databaseConfig)) {
+            alterStatements.push(`ALTER COLUMN ${q(columnName)} DROP NOT NULL`);
+        }
 
         if (alterStatements.length > 0) {
             queries.push({ query: `ALTER TABLE ${schemaPrefix}${q(table)} ${alterStatements.join(", ")};`, params: [] });

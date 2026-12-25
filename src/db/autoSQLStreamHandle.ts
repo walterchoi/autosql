@@ -3,9 +3,11 @@ import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
 import type { MetadataHeader, QueryResult, QueryStats, DataRow, OpenStreamOptions } from "../config/types";
 import { assertKeyIntegrity } from "../helpers/keyValidation";
-import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
+import { getMetaData, compareMetaData, keepBlankColumns, restrictInferredUniques } from "../helpers/metadata";
+import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
+import { keepManagedColumns } from "../helpers/timestamps";
 import { writeRunAudit } from "../helpers/runAudit";
-import { tableChangesExist } from "../helpers/utilities";
+import { appliedChanges } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import {
     buildCreateStreamStagingTableQuery,
@@ -18,19 +20,15 @@ import {
     isStagingMetaColumn,
     STAGING_COLUMN_PREFIX,
     STAGING_SEQ_COLUMN,
+    STAGING_NULLS_COLUMN,
 } from '../helpers/streamHelpers';
 
-/** JSON-encodes the key tuple so a separator inside a value can't make a composite key ambiguous (A24). */
-function dedupByKeyKeepingLast(rows: DataRow[], primaryKey: string[]): DataRow[] {
-    const bySeq = new Map<string, DataRow>();
-    for (const row of rows) {
-        const key = JSON.stringify(primaryKey.map((k): unknown => row[k] ?? null));
-        const held = bySeq.get(key);
-        if (!held || Number(row[STAGING_SEQ_COLUMN] ?? 0) >= Number(held[STAGING_SEQ_COLUMN] ?? 0)) {
-            bySeq.set(key, row);
-        }
-    }
-    return [...bySeq.values()];
+/** Drops our own columns, and the fields a row didn't have: staging holds NULL for both those and real nulls. */
+function restoreRow(staged: DataRow, keepNulls: boolean): DataRow {
+    const list = staged[STAGING_NULLS_COLUMN] as string | null | undefined;
+    const nulls = new Set(list ? JSON.parse(list) as string[] : []);
+    return Object.fromEntries(Object.entries(staged).filter(([column, value]) =>
+        !isStagingMetaColumn(column) && (keepNulls || value !== null || nulls.has(column))));
 }
 
 export class AutoSQLStreamHandle {
@@ -42,6 +40,7 @@ export class AutoSQLStreamHandle {
     private primaryKey: string[] | undefined;
     private columns: string[] | null = null;
     private columnSet: Set<string> | null = null;
+    private recordsNulls: boolean;
     private stagingCreated = false;
     private ended = false;
     /** Opened with a `sessionKey`, so staging may outlive this run. */
@@ -61,7 +60,7 @@ export class AutoSQLStreamHandle {
         stagingTable: string,
         schema: string | undefined,
         primaryKey: string[] | undefined,
-        resume?: { resumable: boolean; adoptedColumns: string[] | null },
+        resume?: { resumable: boolean; adoptedColumns: string[] | null; recordsNulls?: boolean },
         options?: OpenStreamOptions
     ) {
         this.handler = handler;
@@ -71,6 +70,7 @@ export class AutoSQLStreamHandle {
         this.schema = schema;
         this.primaryKey = primaryKey;
         this.resumable = resume?.resumable ?? false;
+        this.recordsNulls = resume?.recordsNulls ?? true;
         this.keyChecks = { onDuplicateKey: options?.onDuplicateKey, onNullKey: options?.onNullKey };
 
         // Stops write() from creating a table that already exists.
@@ -167,13 +167,14 @@ export class AutoSQLStreamHandle {
             }
 
             // SQL Server caps a request at 2,100 bound parameters. A cursor adds one per row.
-            const boundPerRow = this.requireColumns().length + (cursor !== undefined ? 1 : 0);
+            const recordNulls = this.recordsNulls && chunk.some(row => this.requireColumns().some(c => row[c] === null));
+            const boundPerRow = this.requireColumns().length + (cursor !== undefined ? 1 : 0) + (recordNulls ? 1 : 0);
             const perStatement = config.sqlDialect === 'sqlserver'
                 ? Math.max(1, Math.floor(2000 / boundPerRow))
                 : chunk.length;
             for (let i = 0; i < chunk.length; i += perStatement) {
                 const sub = chunk.slice(i, i + perStatement);
-                const insertQ = buildInsertIntoStreamStagingQuery(this.stagingTable, this.requireColumns(), sub, config, cursor);
+                const insertQ = buildInsertIntoStreamStagingQuery(this.stagingTable, this.requireColumns(), sub, config, cursor, recordNulls);
                 // Repeats are harmless here because end() keeps only the last staged row for each key.
                 const replaySafe = this.resumable && !!this.primaryKey?.length && config.insertType !== 'INSERT';
                 const insertResult = await this.db.runTransaction([typeof insertQ === 'string' ? insertQ : { ...insertQ, replaySafe }]);
@@ -207,16 +208,11 @@ export class AutoSQLStreamHandle {
             if (!selectResult.success || !selectResult.results) {
                 this.failWithCode(`autoSQLStream: failed to read staging data: ${selectResult.error ?? "unknown error"}`, selectResult.errorCode);
             }
+            // Only our own sequence orders staged rows reliably (staged_at ties on MySQL).
+            const seq = (row: DataRow) => Number(row[STAGING_SEQ_COLUMN] ?? 0);
+            const sent = [...selectResult.results].sort((a, b) => seq(a) - seq(b)).map(row => restoreRow(row, config.absentFields === 'null'));
             // Before inference, not just at merge: a re-sent page repeats keys, so `id` would infer as `(id, name)`.
-            const rawRows: DataRow[] = this.resumable && this.primaryKey?.length
-                ? dedupByKeyKeepingLast(selectResult.results, this.primaryKey)
-                : selectResult.results;
-            // Only after the dedup, which orders by `_autosql_seq`.
-            const stagingRows: DataRow[] = rawRows.map((r: DataRow) => {
-                const out: DataRow = {};
-                for (const k of Object.keys(r)) if (!isStagingMetaColumn(k)) out[k] = r[k] as unknown;
-                return out;
-            });
+            const stagingRows = this.resumable && this.primaryKey?.length ? mergeRepeatedKeys(sent, this.primaryKey) : sent;
             if (stagingRows.length === 0) {
                 // Nothing to lose, so drop it now rather than leave it to the orphan sweeper.
                 promoted = true;
@@ -231,8 +227,9 @@ export class AutoSQLStreamHandle {
 
             const tPrepare = perf();
             const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
-            const inferredMeta = restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config);
-            const { changes, updatedMetaData } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
+            const inferredMeta = keepBlankColumns(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config), stagingRows, currentMetaData, config);
+            const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
+            keepManagedColumns(updatedMetaData, currentMetaData);
             phases.prepare = perf() - tPrepare;
 
             const insertInput = [{
@@ -254,15 +251,18 @@ export class AutoSQLStreamHandle {
             try {
                 if (useHistory) {
                     await this.handler['history'].bootstrap();
-                    if (tableChangesExist(changes)) {
-                        historyId = await this.handler['history'].recordStart(this.table, currentMetaData || {}, changes);
-                    }
+                    const applied = appliedChanges(changes, currentMetaData, updatedMetaData, config);
+                    if (applied) historyId = await this.handler['history'].recordStart(this.table, currentMetaData || {}, applied);
                 }
                 try {
                     const tConfigure = perf();
                     await this.handler['configureTables'](insertInput);
                     phases.configure = perf() - tConfigure;
-                    if (historyId !== undefined) await this.handler['history'].recordSuccess(historyId, updatedMetaData);
+                    if (historyId !== undefined) {
+                        // The table as it is now: a checksum of the inferred schema reads as drift on the next load.
+                        const live = await this.db.getTableMetaData(config.schema || config.database || "", this.table);
+                        await this.handler['history'].recordSuccess(historyId, { ...untouched, ...updatedMetaData }, live);
+                    }
                 } catch (ddlErr) {
                     if (historyId !== undefined) await this.handler['history'].recordFailed(historyId).catch(() => {});
                     throw ddlErr;
@@ -273,8 +273,12 @@ export class AutoSQLStreamHandle {
 
             const tLoad = perf();
             // Any resumable stream, not just cursored ones: a resume can re-send staged rows.
-            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable);
-            const mergeResult = await this.db.runTransaction([mergeQ]);
+            const { absentColumns, repeatedKeys } = prepareAbsentFields(sent, updatedMetaData, insertType, config);
+            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns });
+            // The SQL merge takes each row whole, so when a key repeats with gaps the rows are combined here and sent again.
+            const mergeResult = repeatedKeys
+                ? await this.db.runWithSeparators(separators, () => this.sendCombined(sent, updatedMetaData, insertType))
+                : await this.db.runTransaction([mergeQ]);
 
             let affectedRows = mergeResult.affectedRows ?? 0;
 
@@ -327,6 +331,12 @@ export class AutoSQLStreamHandle {
             this.handler.releaseStreamStaging(this.stagingTable);
         }
       });
+    }
+
+    private async sendCombined(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {
+        const keys = Object.keys(metaData).filter(column => metaData[column].primary);
+        const queries = await this.handler.autoInsertData({ table: this.table, data: mergeRepeatedKeys(rows, keys), metaData, previousMetaData: null, runQuery: false, insertType });
+        return Array.isArray(queries) ? this.db.runTransaction(queries) : queries;
     }
 
     private async _perRowMerge(

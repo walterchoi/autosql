@@ -30,7 +30,7 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
         const inp = input();
         await h.strategy.load({ insertInput: inp, table: "t", label: "test" });
 
-        const staged = [{ ...inp[0], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
+        const staged = [{ ...inp[0], absentColumns: [], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
         expect(h.history.configureHistoryTables).toHaveBeenCalledWith(staged);
         expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(staged, [], { perRowFallback: false });
         expect(h.history.insertHistory).not.toHaveBeenCalled();
@@ -43,7 +43,7 @@ describe("row-level history routing — plain addHistory now takes the atomic pa
         const inp = input();
         await h.strategy.load({ insertInput: inp, table: "t", label: "test" });
 
-        const staged = [{ ...inp[0], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
+        const staged = [{ ...inp[0], absentColumns: [], stagingPrefix: expect.stringMatching(/^temp_staging__/) }];
         expect(h.history.configureHistoryTables).toHaveBeenCalledWith(staged);
         expect(h.staging.insertFromStagingTablesAtomic).toHaveBeenCalledWith(staged, [], { perRowFallback: false });
         expect(h.history.insertHistory).not.toHaveBeenCalled();

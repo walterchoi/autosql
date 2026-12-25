@@ -1,8 +1,10 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
-import type { InsertInput, QueryResult, MetadataHeader, QueryInput, DataRow } from "../config/types";
+import type { InsertInput, QueryResult, MetadataHeader, DataRow } from "../config/types";
 import { getInsertValues, tableChangesExist, throwIfFailedResults, sqlize } from "../helpers/utilities";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
+import { headerForRow } from "../helpers/absentFields";
+import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
 import { COMMIT_UNKNOWN } from "../errors";
@@ -70,8 +72,9 @@ export class DegradationPolicy {
 
             for (const row of pendingRows) {
                 // Sqlize as the bulk path does: bound raw, a locale-formatted number could never land.
-                const normalisedRow = getInsertValues(workingMeta, row, this.db.getDialectConfig(), this.db.getConfig(), true);
-                const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], workingMeta, insertType);
+                const header = headerForRow(workingMeta, row, insertType, config);
+                const normalisedRow = getInsertValues(header, row, this.db.getDialectConfig(), this.db.getConfig(), true);
+                const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], header, insertType);
                 const result = await this.db.runWriteOnce(typeof insertQ === "string" ? { query: insertQ } : insertQ);
                 this.throwIfCommitUnknown([{ ...result, table }]);
                 if (result.success) {
@@ -87,7 +90,10 @@ export class DegradationPolicy {
 
             if (round < maxRetries) {
                 const failedMeta = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey), workingMeta, config);
-                const { changes, updatedMetaData } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
+                // The failed rows may lack columns that the rest of the table, and autosql's own bookkeeping, still need.
+                const { changes, updatedMetaData: widened } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
+                const updatedMetaData = { ...workingMeta, ...widened };
+                changes.dropColumns = [];
                 if (tableChangesExist(changes)) {
                     const widenInput = [{
                         table,
@@ -168,10 +174,7 @@ export class DegradationPolicy {
         for (const row of input.data) {
             const pkFilter: DataRow = {};
             for (const pk of pkCols) pkFilter[pk] = sqlize(row[pk], header[pk].type, dialectConfig, config);
-            const group: QueryInput[] = [];
-            if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
-            group.push(this.db.getInsertFromStagingQuery(input, undefined, undefined, pkFilter));
-            const result = await this.db.runTransaction(group);
+            const result = await this.db.runTransaction(buildMergeGroup(this.db, input, historyInput, pkFilter));
             this.throwIfCommitUnknown([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted
             else rejected.push(row);

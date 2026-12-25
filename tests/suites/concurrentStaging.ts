@@ -1,17 +1,14 @@
-import { DB_CONFIG, Database } from "./utils/testConfig";
-import type { DatabaseConfig } from "../src/config/types";
-import { escapeIdentifier } from "../src/db/utils/escape";
-import { createLoadStagingPrefix } from "../src/helpers/stagingNames";
-import { getTempTableName } from "../src/helpers/utilities";
+import { Database } from "../utils/testConfig";
+import type { DatabaseConfig } from "../../src/config/types";
+import { escapeIdentifier } from "../../src/db/utils/escape";
+import { createLoadStagingPrefix } from "../../src/helpers/stagingNames";
+import { getTempTableName } from "../../src/helpers/utilities";
 
 // Loads used to share one staging table per target, so overlapping loads lost or duplicated rows and still reported success.
 
-const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
-};
 const LOADS = 4, ROUNDS = 5, ROWS = 100, FIRST_ID = 5_000_000_000;
 
-describe.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("concurrent staged loads ($sqlDialect)", (config) => {
+export const concurrentStagingSuite = (config: DatabaseConfig) => describe(`concurrent staged loads (${config.sqlDialect})`, () => {
     const q = (n: string) => escapeIdentifier(n, config.sqlDialect);
     const ref = (t: string) => `${q("test_schema")}.${q(t)}`;
     const opened: Database[] = [];

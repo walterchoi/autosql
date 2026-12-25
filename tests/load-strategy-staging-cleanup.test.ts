@@ -25,7 +25,7 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
     const history: any = { insertHistory: jest.fn().mockResolvedValue(undefined) };
     const handler: any = {};
     const strategy = new RowStoreLoadStrategy(handler, db, staging, history);
-    const ctx: LoadContext = { insertInput: [{ table: "t" } as any], table: "t", label: "autoSQL" };
+    const ctx: LoadContext = { insertInput: [{ table: "t", data: [], metaData: {} } as any], table: "t", label: "autoSQL" };
     return { strategy, ctx, staging, dbError };
 }
 
@@ -62,7 +62,7 @@ describe("RowStoreLoadStrategy.load — staging cleanup on failure", () => {
 
     test("every load gets its own staging prefix, shared by all its tables", async () => {
         const { strategy, staging } = makeStrategy();
-        const ctx: LoadContext = { insertInput: [{ table: "a" } as any, { table: "b" } as any], table: "a", label: "autoSQL" };
+        const ctx: LoadContext = { insertInput: [{ table: "a", data: [], metaData: {} } as any, { table: "b", data: [], metaData: {} } as any], table: "a", label: "autoSQL" };
         await strategy.load(ctx);
         await strategy.load(ctx);
         const [first, second] = staging.prepareStagingTables.mock.calls.map((c: any) => c[0].map((i: any) => i.stagingPrefix));

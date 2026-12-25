@@ -1,16 +1,13 @@
-import { DB_CONFIG, Database } from "./utils/testConfig";
-import type { DatabaseConfig, DataRow, QueryInput } from "../src/config/types";
-import { escapeIdentifier } from "../src/db/utils/escape";
+import { Database } from "../utils/testConfig";
+import type { DatabaseConfig, DataRow, QueryInput } from "../../src/config/types";
+import { escapeIdentifier } from "../../src/db/utils/escape";
 
 // A lost COMMIT reply says nothing about whether the rows landed, so only a keyed upsert may run again.
 
-const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
-};
 const UNKNOWN = "AUTOSQL_COMMIT_UNKNOWN";
 const textOf = (q: QueryInput | QueryInput[]) => [q].flat().map(x => typeof x === "string" ? x : x.query).join("\n");
 
-describe.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("a lost COMMIT reply ($sqlDialect)", (config) => {
+export const commitUnknownSuite = (config: DatabaseConfig) => describe(`a lost COMMIT reply (${config.sqlDialect})`, () => {
     const dialect = config.sqlDialect;
     const ref = (t: string) => `${escapeIdentifier("test_schema", dialect)}.${escapeIdentifier(t, dialect)}`;
     const opened: any[] = [];

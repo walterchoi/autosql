@@ -118,7 +118,10 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
   `nestedTables` entries follow `"<tableName>_<columnName>"`: when the dataset includes `<tableName>` with a `<columnName>` holding a JSON object or array of objects, autosql extracts it into a new table named `<tableName>_<columnName>`, carrying the parent row's primary key (e.g. `row1_id`) to preserve the relationship. An array flattens — each item becomes a row in the nested table.
 
-- `excludeBlankColumns?: boolean` — exclude columns from generated insert queries when all their values are null/undefined across the batch. Defaults to `true`.
+- `absentFields?: 'keep' | 'null'` — what an update does with a field that a row doesn't have. `'keep'` (default) leaves the stored value alone; `'null'` clears it if other rows in the load have the field. A column that no row has is never touched. A field sent as `null` always clears the stored value, and `undefined` counts as missing. New rows get `NULL` either way.
+- `excludeBlankColumns?: boolean` — leave out a column whose values are all null in this load, so its nulls don't clear stored values. Defaults to `false`.
+
+  A `NOT NULL` column that a load leaves out, or sends as null, is changed to allow nulls; its type, default and indexes stay as they are. Primary keys never change this way. With `safeMode: true` the column isn't altered, and the load fails.
 - `sanitizeInvalidChars?: boolean` — strip characters a SQL text column can't store before insert: NUL bytes (`U+0000`) removed, unpaired UTF-16 surrogates replaced with `U+FFFD`. These otherwise hard-fail Postgres (`invalid byte sequence for encoding UTF8`) and can corrupt MySQL; well-formed text (including emoji, 日本語, café, Привет) is untouched. A separate concern from connection charset: emoji/CJK failing with a MySQL `Incorrect string value` error is fixed by `charset`/`encoding`, not by this. Off by default because it mutates data.
 - `rejectedRowsTable?: string` / `rejectedRowsSchema?: string` — opt-in graceful degradation: a row the database rejects no longer sinks the whole batch. See [Streaming & large datasets](streaming.md#rejected-rows) for the full behavior.
 

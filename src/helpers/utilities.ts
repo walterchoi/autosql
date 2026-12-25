@@ -41,7 +41,7 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             maxVarcharLength: DEFAULTS.maxVarcharLength,
             autoSplit: DEFAULTS.autoSplit,
             insertStack: DEFAULTS.insertStack,
-            insertType: DEFAULTS.insertType as "UPDATE" | "INSERT",
+            insertType: DEFAULTS.insertType,
             safeMode: DEFAULTS.safeMode,
             deleteColumns: DEFAULTS.deleteColumns,
             useWorkers: DEFAULTS.useWorkers,
@@ -53,6 +53,7 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
             decimalToVarchar: DEFAULTS.decimalToVarchar,
             addNested: DEFAULTS.addNested,
             excludeBlankColumns: DEFAULTS.excludeBlankColumns,
+            absentFields: DEFAULTS.absentFields,
             stagingPrefix: DEFAULTS.stagingPrefix,
             historyTableSuffix: DEFAULTS.historyTableSuffix,
             sanitizeInvalidChars: DEFAULTS.sanitizeInvalidChars,
@@ -483,6 +484,19 @@ export function tableChangesExist(alterTableChanges: AlterTableChanges): boolean
     } else {
         return false
     }
+}
+
+/** Null when nothing in the table changes. A change held back by its opt-in flag isn't a migration. */
+export function appliedChanges(changes: AlterTableChanges, previous: MetadataHeader | null, created: MetadataHeader, config: DatabaseConfig): AlterTableChanges | null {
+    // Recorded so that drift can be detected from the first load on.
+    if (!previous) return { ...changes, addColumns: created };
+    const applied: AlterTableChanges = {
+        ...changes,
+        dropColumns: config.deleteColumns ? changes.dropColumns : [],
+        noLongerUnique: config.dropUniqueConstraints ? changes.noLongerUnique : [],
+        primaryKeyChanges: config.updatePrimaryKey ? changes.primaryKeyChanges : [],
+    };
+    return tableChangesExist(applied) ? applied : null;
 }
 
 export function isMetadataHeader(input: unknown): input is MetadataHeader {

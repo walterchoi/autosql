@@ -5,6 +5,7 @@ import { collateTypes } from './columnTypes';
 import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
+import { MANAGED_COLUMNS } from './timestamps';
 import { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
@@ -506,7 +507,17 @@ export function restrictInferredUniques(inferred: MetadataHeader, current: Metad
     return result ?? inferred;
 }
 
-export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader } {
+/** Inference skips a column with no values. One the table already has is put back, so its nulls are written. */
+export function keepBlankColumns(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig): MetadataHeader {
+    if (!existing || config.excludeBlankColumns) return inferred;
+    const blank = Object.keys(existing).filter(column => !(column in inferred) && !existing[column].primary
+        && !existing[column].autoIncrement && data.some(row => row[column] !== undefined));
+    if (blank.length === 0) return inferred;
+    return { ...inferred, ...Object.fromEntries(blank.map(column => [column, { ...existing[column], allowNull: true, unique: undefined }])) };
+}
+
+/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
+export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader; untouched: MetadataHeader } {
     if(!oldHeadersOriginal) {
         return { 
             changes: {
@@ -518,7 +529,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 noLongerUnique: [],
                 primaryKeyChanges: [],
             },
-            updatedMetaData: newHeadersOriginal
+            updatedMetaData: newHeadersOriginal,
+            untouched: {}
         }
     }
     const newHeaders : MetadataHeader = JSON.parse(JSON.stringify(newHeadersOriginal)) as MetadataHeader;
@@ -538,9 +550,16 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         return !!name && Object.keys(oldHeaders).some(other => other !== column && oldHeaders[other].uniqueName === name);
     };
 
-    for (const oldColumnName of Object.keys(oldHeaders)) {
-        if (!newHeaders.hasOwnProperty(oldColumnName)) {
-            dropColumns.push(oldColumnName);
+    const untouched: MetadataHeader = {};
+    for (const [column, definition] of Object.entries(oldHeaders)) {
+        if (newHeaders.hasOwnProperty(column) || MANAGED_COLUMNS.includes(column)) continue;
+        dropColumns.push(column);
+        untouched[column] = definition;
+        // Otherwise the load fails, because its rows have no value for a required column.
+        const hasDefault = definition.default !== undefined || (definition.ddlDefault ?? null) !== null;
+        if (!definition.allowNull && !definition.primary && !definition.autoIncrement && !hasDefault) {
+            nullableColumns.push(column);
+            untouched[column] = { ...definition, allowNull: true };
         }
     }
 
@@ -599,7 +618,6 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             if (newColumn.allowNull && !oldColumn.allowNull) {
                 modifiedColumn.allowNull = true;
                 nullableColumns.push(columnName);
-                modified = true;
             }
 
             if (oldColumn.unique && newColumn.unique === false && !inCompositeUnique(columnName)) {
@@ -624,6 +642,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
 
             if (modified) {
                 modifyColumns[columnName] = modifiedColumn;
+            } else {
+                // Nullability alone isn't a type change: the ALTER then keeps the column's exact type.
+                oldHeaders[columnName] = { ...oldColumn, allowNull: modifiedColumn.allowNull };
             }
         }
     }
@@ -658,7 +679,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         updatedMetaData[col] = modifyColumns[col];
     }
 
-    for (const col of dropColumns) {
+    for (const col of [...dropColumns, ...MANAGED_COLUMNS.filter(name => !(name in newHeaders))]) {
         Reflect.deleteProperty(updatedMetaData, col);
     }
 
@@ -677,7 +698,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             primaryKeyChanges,
             primaryKeyExistedBefore: oldPrimaryKeys.length > 0,
         },
-        updatedMetaData
+        updatedMetaData,
+        untouched
     };
 }
 

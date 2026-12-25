@@ -14,6 +14,7 @@ import { escapeIdentifier, escapeLiteral } from './utils/escape';
 import { compareMetaData, applyPendingPrimaryKeyFlags } from '../helpers/metadata';
 import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
+import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
 import { SchemaLockTimeoutError } from "../errors";
@@ -356,6 +357,15 @@ export class MySQLDatabase extends Database {
         
         const alterQueries = MySQLTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
         queries.push(...alterQueries);
+
+        const relaxed = columnsToRelax(alterTableChanges, this.getConfig());
+        if (relaxed.length > 0) {
+            const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
+            if (!found.success) throw new Error(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`);
+            // A generated column is never supplied, so a load without it isn't missing anything.
+            const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
+            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
+        }
         if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
             queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
         }

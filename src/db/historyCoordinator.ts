@@ -2,6 +2,7 @@ import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, MetadataHeader, QueryResult, AlterTableChanges } from "../config/types";
 import { getHistoryTableName, throwIfFailedResults } from "../helpers/utilities";
+import { writtenColumns } from "../helpers/mergeGroup";
 import {
     bootstrapSchemaHistoryTable,
     recordMigrationStart,
@@ -81,6 +82,7 @@ export class HistoryCoordinator {
                 // The before-image query and the atomic path's table map must both resolve the same table names.
                 stagingPrefix: matchingInput?.stagingPrefix,
                 historyTableSuffix: matchingInput?.historyTableSuffix,
+                writtenColumns: matchingInput && writtenColumns(matchingInput, config),
               };
             })
         );

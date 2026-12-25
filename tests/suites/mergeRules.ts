@@ -1,17 +1,14 @@
-import { DB_CONFIG, Database } from "./utils/testConfig";
-import type { DatabaseConfig, DataRow, QueryResult } from "../src/config/types";
-import { escapeIdentifier } from "../src/db/utils/escape";
+import { Database } from "../utils/testConfig";
+import type { DatabaseConfig, DataRow, QueryResult } from "../../src/config/types";
+import { escapeIdentifier } from "../../src/db/utils/escape";
 
 // A row may only update the row with its own primary key. MySQL used to overwrite whichever row shared any unique value,
 // Postgres dropped such rows from keyless loads, and staged loads ignored insertType: 'INSERT'.
 
-const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
-};
 const DUPLICATE: Record<string, string[]> = { mysql: ["ER_DUP_ENTRY"], pgsql: ["23505"], sqlserver: ["2627", "2601"] };
 type Load = (db: any, rows: DataRow[], key?: string[]) => Promise<QueryResult>;
 
-describe.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("merge rules ($sqlDialect)", (config) => {
+export const mergeRulesSuite = (config: DatabaseConfig) => describe(`merge rules (${config.sqlDialect})`, () => {
     const q = (n: string) => escapeIdentifier(n, config.sqlDialect);
     const TABLE = "merge_rules", REJECTS = "merge_rules_rejects", HISTORY = `${TABLE}__history`;
     const ref = (t: string) => `${q("test_schema")}.${q(t)}`;

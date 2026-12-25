@@ -1,10 +1,12 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
-import type { InsertInput, QueryResult, QueryInput, AlterTableChanges } from "../config/types";
+import type { InsertInput, QueryResult, QueryInput, AlterTableChanges, MetadataHeader } from "../config/types";
 import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { COMMIT_UNKNOWN } from "../errors";
 import { driverErrorCode } from "./database";
+import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
+import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
@@ -24,7 +26,9 @@ export class StagingPipeline {
         const uniqueTables = Array.from(new Set(insertInput.map(input => input.table)));
 
         const stagingQueries: QueryInput[][] = uniqueTables.map(table => {
-            return [this.db.getCreateTempTableQuery(table, stagingPrefix)];
+            const create = this.db.getCreateTempTableQuery(table, stagingPrefix);
+            if (!insertInput.some(input => input.table === table && input.absentColumns?.length)) return [create];
+            return [create, buildAddAbsentMarkerQuery(getTempTableName(table, stagingPrefix), this.db.getConfig())];
         });
         const allCreateResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingQueries);
 
@@ -49,15 +53,21 @@ export class StagingPipeline {
             addColumns: {}, modifyColumns: {}, dropColumns: [], renameColumns: [],
             nullableColumns: [], noLongerUnique: [], primaryKeyChanges: [],
         };
-        const stagingInputs: InsertInput[] = insertInput.map(input => ({
-            ...input,
-            table: getTempTableName(input.table, input.stagingPrefix),
-            insertType: "INSERT",
-            previousMetaData: emptyChanges,
-            comparedMetaData: input.comparedMetaData
-                ? { changes: emptyChanges, updatedMetaData: input.comparedMetaData.updatedMetaData }
-                : undefined,
-        }));
+        const stagingInputs: InsertInput[] = insertInput.map(input => {
+            const absent = input.absentColumns ?? [];
+            const marker: MetadataHeader = absent.length ? { [ABSENT_MARKER]: { type: "text", allowNull: true } } : {};
+            return {
+                ...input,
+                table: getTempTableName(input.table, input.stagingPrefix),
+                data: absent.length ? markAbsentFields(input.data, absent) : input.data,
+                metaData: { ...input.metaData, ...marker },
+                insertType: "INSERT",
+                previousMetaData: emptyChanges,
+                comparedMetaData: input.comparedMetaData
+                    ? { changes: emptyChanges, updatedMetaData: { ...input.comparedMetaData.updatedMetaData, ...marker } }
+                    : undefined,
+            };
+        });
         await this.handler['configureTables'](stagingInputs)
         if (this.db.getConfig().bulkLoad) {
             return await this.bulkLoadStaging(insertInput, stagingInputs)
@@ -298,7 +308,7 @@ export class StagingPipeline {
     }
 
     async insertFromStagingTables(insertInput: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
-        const stagingInsertQueries = insertInput.map(input => [this.db.getInsertFromStagingQuery(input)]);
+        const stagingInsertQueries = insertInput.map(input => buildMergeGroup(this.db, input));
         const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
 
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
@@ -318,13 +328,7 @@ export class StagingPipeline {
         for (const h of historyInputs) {
             historyByTable.set(getTrueTableName(h.table, h.stagingPrefix, h.historyTableSuffix), h);
         }
-        const groups: QueryInput[][] = insertInput.map(input => {
-            const group: QueryInput[] = [];
-            const historyInput = historyByTable.get(input.table);
-            if (historyInput) group.push(this.db.getInsertChangedRowsToHistoryQuery(historyInput));
-            group.push(this.db.getInsertFromStagingQuery(input));
-            return group;
-        });
+        const groups = insertInput.map(input => buildMergeGroup(this.db, input, historyByTable.get(input.table)));
         const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
 
         this.handler['degradation'].throwIfCommitUnknown(allResults);

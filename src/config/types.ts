@@ -176,7 +176,10 @@ export interface DatabaseConfig {
       historyTables?: string[];
       addNested?: boolean;
       nestedTables?: string[];
+      /** Default false: null clears the stored value. True leaves out a column that is null in every row of the load. */
       excludeBlankColumns?: boolean;
+      /** Default `'keep'`: a field missing from a row keeps the stored value when the row updates. `'null'` clears it. */
+      absentFields?: "keep" | "null";
 
       /** Default false because it mutates data: strips NUL bytes and unpaired surrogates, which Postgres rejects. */
       sanitizeInvalidChars?: boolean;
@@ -295,6 +298,8 @@ export type QueryWithParams = {
   params?: unknown[];
   /** Set only when running it twice stores the same rows as once, so it can run again after a lost COMMIT reply. */
   replaySafe?: boolean;
+  /** Leaves its rows out of `affectedRows`. */
+  uncounted?: boolean;
 };
 
 export interface TranslateMap {
@@ -332,7 +337,11 @@ export interface InsertInput {
   data: DataRow[],
   metaData: MetadataHeader,
   previousMetaData: AlterTableChanges | MetadataHeader | null,
-  comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader },
+  comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader, untouched?: MetadataHeader },
+  /** Columns that some rows lack and must keep. Staging marks which rows. */
+  absentColumns?: string[],
+  /** History input only: the columns the load writes. */
+  writtenColumns?: string[],
   runQuery?: boolean,
   /** Set by `preview()`: nothing may be written, not even the best-effort steps `runQuery: false` still runs. */
   dryRun?: boolean,
