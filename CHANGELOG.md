@@ -29,6 +29,9 @@
   key later. Its driver returns `BIGINT` values as text (`'1'`). An existing key that is too small now fails with the steps
   to widen it.
 - **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
+- **The guessed key of a new table is better.** `id` or the table's own id (`order_id` or `orderId` in `orders`) wins, whatever
+  the column order. An amount, quantity or time is never the key by itself. A later load uses the table's key instead of
+  guessing again, and warns if it updates rows on a guessed key that seems to identify something else. Existing keys stay.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.

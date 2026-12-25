@@ -233,7 +233,7 @@ export class AutoSQLHandler {
             const inferredHere = !newMetaData;
             if(!newMetaData) {
                 if(!data || !isValidDataFormat(data)) {throw new Error('Invalid data format: Expected a non-empty array of objects.')}
-                newMetaData = await getMetaData(this.db.getConfig(), data);
+                newMetaData = await getMetaData(this.db.getConfig(), data, undefined, table);
                 updatedMetadata = newMetaData
                 this.db.updateTableMetadata(table, newMetaData, "metaData");
             }
@@ -386,7 +386,7 @@ export class AutoSQLHandler {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
+                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, undefined, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -474,13 +474,13 @@ export class AutoSQLHandler {
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
                 newMetaData = provided;
             } else {
-                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
-                newMetaData = { ...fitToTable(inferred, data, currentMetaData, this.db.getConfig(), primaryKey), ...provided };
+                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+                newMetaData = { ...fitToTable(inferred, data, currentMetaData, this.db.getConfig(), primaryKey, table), ...provided };
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey), currentMetaData, this.db.getConfig());
-            newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey);
+            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+            newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
         const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
         const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
@@ -975,7 +975,7 @@ export class AutoSQLHandler {
                     const lockedMeta = lockedInsertInput[0].metaData;
                     const tableMeta = { ...lockedInsertInput[0].comparedMetaData?.untouched, ...lockedMeta };
                     const tPrepare = perf();
-                    const inferred = fitToTable(await getMetaData(config, chunk, primaryKey), chunk, tableMeta, config, primaryKey);
+                    const inferred = fitToTable(await getMetaData(config, chunk, primaryKey, table), chunk, tableMeta, config, primaryKey, table);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
                     const { changes, untouched } = compareMetaData(tableMeta, inferred, this.db.getDialectConfig(), config.logger);

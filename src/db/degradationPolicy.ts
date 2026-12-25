@@ -94,7 +94,7 @@ export class DegradationPolicy {
             if (pendingRows.length === 0) break;
 
             if (round < maxRetries) {
-                const failedMeta = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey), workingMeta, config);
+                const failedMeta = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey, table), workingMeta, config);
                 // The failed rows may lack columns that the rest of the table, and autosql's own bookkeeping, still need.
                 const { changes, updatedMetaData: widened } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
                 const updatedMetaData = { ...workingMeta, ...widened };

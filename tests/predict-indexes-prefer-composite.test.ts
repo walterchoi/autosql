@@ -36,12 +36,12 @@ describe("predictIndexes — partial-key hints and preferCompositeKeys", () => {
         expect(primaryColumnsOf(result)).toEqual(["channel", "date", "deviceCategory", "property_id"].sort());
     });
 
-    test("without a hint, today's default ordering is unchanged (single-key fallback still wins)", () => {
+    test("without a hint, a unique metric loses to a combination of dimensions", () => {
         const { headers, data } = ga4ShapedBatch();
 
         const result = predictIndexes(headers, undefined, undefined, data);
 
-        expect(primaryColumnsOf(result)).toEqual(["sessions"]);
+        expect(primaryColumnsOf(result)).toEqual(["channel", "deviceCategory"]);
     });
 
     test("preferCompositeKeys opts an unhinted caller into the same composite-first search", () => {

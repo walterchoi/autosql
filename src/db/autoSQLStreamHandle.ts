@@ -244,7 +244,7 @@ export class AutoSQLStreamHandle {
 
             const tPrepare = perf();
             const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
-            const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey);
+            const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table);
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             keepManagedColumns(updatedMetaData, currentMetaData);
             const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);

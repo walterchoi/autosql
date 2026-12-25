@@ -1,5 +1,6 @@
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
+import { isStrongKey } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
 
@@ -7,7 +8,7 @@ import { keepBlankColumns } from "./metadata";
 const SQL_SERVER_KEY_CHARACTERS = 450;
 
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like. */
-export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[]): MetadataHeader {
+export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string): MetadataHeader {
     if (!existing) return fitNewTable(inferred, data, config, primaryKey ?? config.primaryKey);
 
     for (const [column, order] of Object.entries(config.columnDateOrders ?? {})) {
@@ -20,7 +21,17 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
             config.logger?.warn?.(`Primary key "${column}" is a number in the table, so text such as '1.1' and '1.10' counts as the same key. Make the column text if they are different.`);
         }
     }
-    return keepBlankColumns(inferred, data, existing, config);
+    const kept = keepBlankColumns(inferred, data, existing, config);
+    const keys = Object.keys(existing).filter(column => existing[column].primary);
+    if (keys.length === 0 || (primaryKey ?? config.primaryKey)?.length) return kept;
+
+    // dwh_created_at marks a table autosql made, whose key it may have guessed.
+    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && !keys.some(key => existing[key].autoIncrement || isStrongKey(key, table))) {
+        config.logger?.warn?.(`Rows with the same ${keys.join(" + ")} replace each other in '${table ?? "this table"}'. If you didn't choose that key, autosql guessed it, and nothing in its name says it identifies a row. Pass primaryKey to confirm or correct it.`);
+    }
+    // One load can't show that the table's key is wrong, so it isn't guessed again.
+    if (config.updatePrimaryKey) return kept;
+    return Object.fromEntries(Object.entries(kept).map(([column, definition]) => [column, { ...definition, primary: keys.includes(column) }]));
 }
 
 const looksDecimal = (data: DataRow[], column: string) =>
