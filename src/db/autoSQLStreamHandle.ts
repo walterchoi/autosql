@@ -10,7 +10,7 @@ import { fitToTable } from "../helpers/fitToTable";
 import { keepManagedColumns } from "../helpers/timestamps";
 import { assertNoKeyCollision } from "./loadStrategy";
 import { writeRunAudit } from "../helpers/runAudit";
-import { appliedChanges } from "../helpers/utilities";
+import { appliedChanges, isNullValue } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import {
     buildCreateStreamStagingTableQuery,
@@ -298,7 +298,8 @@ export class AutoSQLStreamHandle {
             const comparisons = textKeys.length > 0 && (absentColumns.length > 0 || config.onKeyCollision === 'error')
                 ? await this.db.getKeyComparisons(this.table, textKeys) : {};
             await assertNoKeyCollision(this.db, this.table, this.stagingTable, updatedMetaData, comparisons);
-            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns, comparisons });
+            const nullTextColumns = this.requireColumns().filter(column => sent.some(row => typeof row[column] === 'string' && isNullValue(row[column], config)));
+            const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns, comparisons, nullTextColumns });
             // The SQL merge takes each row whole, so a key that repeats with gaps is combined here and sent again.
             const mergeResult = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig)
                 ? await converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType))

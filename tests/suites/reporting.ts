@@ -113,9 +113,19 @@ export const reportingSuite = (config: DatabaseConfig) => describe(`reporting ($
                 expect(await read()).toEqual(expected);
             }
         }
-        await admin.runQuery(admin.getDropTableQuery(TABLE));
-        await (await open()).autoSQL(TABLE, rows, undefined, ["id"]);
-        expect(await read()).toEqual([null, null, "n/a", "Smith"]);
+    });
+
+    test("by default empty text, 'null' and '\\N' are null on every path, and near misses are kept", async () => {
+        const values = ["", "null", "\\N", "Null", " ", "n/a", "Smith"];
+        const rows = values.map((v, i) => ({ id: i + 1, v, n: i % 2 ? "" : String(100 + i) }));
+        for (const [extra, load] of [[{}, (db: any) => db.autoSQL(TABLE, rows, undefined, ["id"])], [{ useStagingInsert: false }, (db: any) => db.autoSQL(TABLE, rows, undefined, ["id"])], [{}, (db: any) => viaStream(db, rows, ["id"])]] as [Partial<DatabaseConfig>, (db: any) => Promise<QueryResult>][]) {
+            await admin.runQuery(admin.getDropTableQuery(TABLE));
+            const r = await load(await open(extra));
+            expect(r.error).toBeUndefined();
+            const stored = await run(`SELECT v, n FROM ${ref(TABLE)} ORDER BY id`);
+            expect(stored.map(row => row.v)).toEqual([null, null, null, "Null", " ", "n/a", "Smith"]);
+            expect(stored.map(row => row.n === null ? null : Number(row.n))).toEqual([100, null, 102, null, 104, null, 106]);
+        }
     });
 
     test("onKeyCollision 'error' refuses keys the database can't tell apart", async () => {

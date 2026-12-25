@@ -914,7 +914,7 @@ function compiledRules(rules: SqlizeRule[], type: string): CompiledRule[] {
     return compiled;
 }
 
-const NULL_VALUES = ["", "null", "\\N"];
+export const NULL_VALUES = ["", "null", "\\N"];
 
 export function isNullValue(value: unknown, config?: DatabaseConfig): boolean {
     return value === null || value === undefined || (typeof value === "string" && (config?.nullValues ?? NULL_VALUES).includes(value));

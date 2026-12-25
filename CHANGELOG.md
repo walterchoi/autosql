@@ -36,7 +36,8 @@
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.
-
+- **Streams store empty text, `'null'` and `'\N'` as null, like `autoSQL`.** They used to keep them as text in most loads.
+  Set `nullValues: []` to keep such text exactly, on every path.
 - **`runAudit` no longer stores the database's error message**, which can quote row values. It keeps the error code.
 
 ### ✨ Features

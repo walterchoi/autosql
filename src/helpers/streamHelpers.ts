@@ -4,7 +4,7 @@ import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/e
 import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
-import { sqlize } from './utilities';
+import { NULL_VALUES, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
 import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
@@ -322,7 +322,7 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
 /** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
 export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
     // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
-    if (config.thousandsSeparator === '.' || config.nullValues) return true;
+    if (config.thousandsSeparator === '.') return true;
     return Object.keys(metaData).some(column => {
         const { type, fractionDigits } = metaData[column];
         if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
@@ -344,7 +344,7 @@ export function buildMergeFromStreamQuery(
     insertType: 'UPDATE' | 'INSERT',
     config: DatabaseConfig,
     dedupOnPrimaryKey?: boolean,
-    gaps?: { stagedColumns?: string[]; absentColumns?: string[]; comparisons?: KeyComparisons }
+    gaps?: { stagedColumns?: string[]; absentColumns?: string[]; comparisons?: KeyComparisons; nullTextColumns?: string[] }
 ): QueryInput {
     const dialect = config.sqlDialect;
     const schemaPrefix = schemaPrefixFor(config);
@@ -383,13 +383,24 @@ export function buildMergeFromStreamQuery(
         const position = dialect === 'mysql' ? `LOCATE(${name}, ${nulls})` : dialect === 'pgsql' ? `POSITION(${name} IN ${nulls})` : `CHARINDEX(${name}, ${nulls})`;
         return `${qi(column, dialect)} IS NULL AND (${nulls} IS NULL OR ${position} = 0)`;
     };
+    // Compared byte for byte: MySQL and SQL Server would otherwise also match the surname "Null", or text of only spaces.
+    const nullTextAsNull = (column: string): string => {
+        const cell = qi(column, dialect);
+        const matches = (config.nullValues ?? NULL_VALUES).map(text => {
+            const literal = escapeLiteral(text, dialect);
+            return dialect === 'mysql' ? `CAST(${cell} AS BINARY) = CAST(${literal} AS BINARY)`
+                : dialect === 'sqlserver' ? `(${cell} = N${literal} COLLATE Latin1_General_BIN2 AND DATALENGTH(${cell}) = ${text.length * 2})`
+                : `${cell} = ${literal}`;
+        });
+        return `CASE WHEN ${matches.join(' OR ')} THEN NULL ELSE ${cell} END`;
+    };
     const valueOf = (column: string): string => {
         // autosql's own columns aren't staged, so their value for this load goes in directly.
         if (gaps?.stagedColumns && !gaps.stagedColumns.includes(column)) {
             const value = sqlize(metaData[column].calculatedDefault ?? null, metaData[column].type, DIALECT_CONFIGS[dialect], config) as string | null;
             return castColumn(dialect, column, metaData[column], value === null ? 'NULL' : escapeLiteral(value, dialect));
         }
-        const cast = castColumn(dialect, column, metaData[column]);
+        const cast = castColumn(dialect, column, metaData[column], gaps?.nullTextColumns?.includes(column) ? nullTextAsNull(column) : undefined);
         return absent.includes(column) ? `CASE WHEN ${isAbsent(column)} THEN ${stored(column)} ELSE ${cast} END` : cast;
     };
     const colList  = columns.map(c => qi(c, dialect)).join(', ');
