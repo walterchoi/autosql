@@ -405,7 +405,7 @@ export abstract class Database {
 
         const query: QueryInput = typeof queryOrParams === "string" ? { query: queryOrParams, params: [] } : queryOrParams;
 
-        if (!isValidSingleQuery(query.query)) {
+        if (!isValidSingleQuery(query.query, this.config.sqlDialect)) {
             return { start, end: new Date(), duration: 0, success: false, error: "Multiple SQL statements detected. Use transactions instead." };
         }
 
@@ -455,7 +455,7 @@ export abstract class Database {
         if (queries.every(q => !q.query.trim())) return true;
         return queries.length === 1
             && /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(queries[0].query)
-            && isValidSingleQuery(queries[0].query);
+            && isValidSingleQuery(queries[0].query, this.config.sqlDialect);
     }
 
     protected executeAutocommit(query: QueryInput, client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {

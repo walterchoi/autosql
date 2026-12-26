@@ -54,7 +54,9 @@ export function escapeLiteral(value: string | number | boolean, dialect: support
     if (dialect === "mysql") {
         escaped = escaped.split("\\").join("\\\\");
     }
-    return `'${escaped}'`;
+    // Without N, SQL Server converts the text to the database's code page. That turns names it lacks into "?", and
+    // look-alikes such as a full-width bracket into real ones, which can end a quoted name in dynamic SQL.
+    return `${dialect === "sqlserver" ? "N" : ""}'${escaped}'`;
 }
 
 const SAFE_TYPE_TOKEN = /^[a-z][a-z0-9_ ]*$/i;

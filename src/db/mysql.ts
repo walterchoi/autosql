@@ -226,7 +226,7 @@ export class MySQLDatabase extends Database {
 
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
     
-        if (!isValidSingleQuery(query)) {
+        if (!isValidSingleQuery(query, "mysql")) {
             throw new Error("Each query in the transaction must be a single statement.");
         }
     
@@ -309,7 +309,7 @@ export class MySQLDatabase extends Database {
     // MySQL commits implicitly around every DDL statement, so a transaction only costs two round trips.
     protected canAutocommit(queries: QueryWithParams[]): boolean {
         return super.canAutocommit(queries)
-            || (queries.length > 0 && queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query) && isValidSingleQuery(q.query)));
+            || (queries.length > 0 && queries.every(q => /^\s*(create|alter|drop|truncate|rename)\b/i.test(q.query) && isValidSingleQuery(q.query, "mysql")));
     }
 
     public async runTransaction(queriesOrStrings: QueryInput[]): Promise<QueryResult> {

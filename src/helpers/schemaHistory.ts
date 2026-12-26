@@ -66,7 +66,7 @@ CREATE TABLE ${ref} (
   new_schema      NVARCHAR(MAX),
   changes         NVARCHAR(MAX) NOT NULL,
   checksum        CHAR(64),
-  CONSTRAINT uq_autosql_schema_history_table_version UNIQUE (table_name, version)
+  UNIQUE (table_name, version)
 );`;
     } else {
         ddl = `CREATE TABLE IF NOT EXISTS ${ref} (

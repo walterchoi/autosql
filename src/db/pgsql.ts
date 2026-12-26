@@ -196,7 +196,7 @@ export class PostgresDatabase extends Database {
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
     
-        if (!isValidSingleQuery(query)) {
+        if (!isValidSingleQuery(query, "pgsql")) {
             throw new Error("Each query in the transaction must be a single statement.");
         }
     
@@ -265,7 +265,11 @@ export class PostgresDatabase extends Database {
         let conn: PoolClient | null = client ?? null;
         try {
             if (!conn) conn = await this.checkout();
-            const result = await conn.query<DataRow>(query, params);
+            // Without parameters pg would use the simple protocol, which runs every statement in the text. In the extended one
+            // the server itself refuses a second statement. A pinned caller may send several on purpose.
+            const result = pinned || params.length > 0
+                ? await conn.query<DataRow>(query, params)
+                : await conn.query<DataRow>({ text: query, queryMode: "extended" } as pg.QueryConfig);
 
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- multi-statement simple-protocol results can lack `.rows`
             const rows = result.rows || [];

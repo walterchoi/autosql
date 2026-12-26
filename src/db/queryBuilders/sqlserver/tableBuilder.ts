@@ -58,7 +58,7 @@ WHERE c.object_id = OBJECT_ID(@t) AND c.name = @col AND c.is_computed = 0 AND c.
 function alterColumnQuery(qualified: string, columnName: string, setType: string): QueryInput {
     return {
         query:
-`DECLARE @t NVARCHAR(512) = ${lit(qualified)}, @col SYSNAME = ${lit(columnName)}, @type NVARCHAR(300);
+`DECLARE @t NVARCHAR(600) = ${lit(qualified)}, @col SYSNAME = ${lit(columnName)}, @type NVARCHAR(300);
 ${setType}
 DECLARE @objs TABLE (nm SYSNAME, is_uq BIT, is_uqc BIT);
 INSERT INTO @objs

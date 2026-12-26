@@ -65,7 +65,8 @@ export const SqlServerIndexQueryBuilder = {
                 `DECLARE @pk sysname; ` +
                 `SELECT @pk = kc.name FROM sys.key_constraints kc ` +
                 `WHERE kc.parent_object_id = OBJECT_ID(${lit(qualified)}) AND kc.type = 'PK'; ` +
-                `IF @pk IS NOT NULL EXEC('ALTER TABLE ${qualified} DROP CONSTRAINT [' + @pk + ']');`,
+                `DECLARE @drop NVARCHAR(MAX) = ${lit(`ALTER TABLE ${qualified} DROP CONSTRAINT `)} + QUOTENAME(@pk); ` +
+                `IF @pk IS NOT NULL EXEC(@drop);`,
             params: []
         };
     },
@@ -139,7 +140,7 @@ export const SqlServerIndexQueryBuilder = {
         // Joining a new staging table builds column statistics (~10ms each), so pairwise wins for few row pairs.
         // EXEC compiles only the chosen branch; an unreadable row count falls to the indexed one.
         const rowCount = (qualified: string) => `(SELECT SUM(rows) FROM sys.partitions WHERE object_id = OBJECT_ID(${escapeLiteral(qualified, "sqlserver")}) AND index_id IN (0, 1))`;
-        const exec = (sql: string) => `EXEC(N${escapeLiteral(sql, "sqlserver")})`;
+        const exec = (sql: string) => `EXEC(${escapeLiteral(sql, "sqlserver")})`;
         const query = `IF ${rowCount(live)} * ${rowCount(staged)} <= ${PAIRWISE_LIMIT} ${exec(pairwise)} ELSE ${exec(indexed)};`;
 
         return {
