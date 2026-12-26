@@ -4,7 +4,6 @@
 - **`dialAddress`** connects to an IP address you have already checked, while `host` stays the name that TLS checks the certificate
   against. It closes the gap in which a second DNS lookup can lead to another server. It works the same on all three databases;
   before, only Postgres could do this, by hand.
-
 - **Items of a nested list no longer overwrite each other when they have no id or line number.** autosql guessed a key such as
   order and product, so a second item with the same product replaced the first. A new nested table now gets
   `autosql_position`, the item's place in its list. If the list gets shorter, the rows past its end are deleted. Tables made
@@ -12,7 +11,15 @@
 - **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
   400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
 
+- **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
+  new. With 150,000 rows on Postgres, 208 MB of extra memory became 22 MB, and `end()` took 7.3 seconds instead of 10.8. **A new
+  table only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
+
 ### 🐛 Bug fixes
+- **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
+  the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as
+  strings. New columns became text, and existing number columns were changed to text, keys included. On SQL Server, a load that
+  would change a key failed. **Columns that already turned into text stay text:** drop and reload the table, or change them by hand.
 - **SQL Server: a statement can take longer than 15 seconds.** The driver's default limit failed any longer step of a load, after
   three tries. The other two databases never had one.
 

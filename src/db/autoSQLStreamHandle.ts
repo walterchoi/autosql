@@ -380,22 +380,51 @@ export class AutoSQLStreamHandle {
 
     /** Only the rows that decide something, if those are enough. The merge itself runs in the database. */
     private async readStaged(config: DatabaseConfig, existing: MetadataHeader | null): Promise<StagedRows> {
-        if (!canSample(config, this.primaryKey, existing)) return this.readAllStaged(config);
+        if (canSample(config, this.primaryKey, existing)) {
+            try {
+                const sampled = await this.sampleStaged(config, existing);
+                if (sampled) return sampled;
+            } catch (error) {
+                // Unlike this one, the full read is tried again when a connection drops.
+                this.db.log(`autoSQLStream: reading all of '${this.stagingTable}' at once, because reading it in batches failed: ${errorMessage(error)}`);
+            }
+        }
+        return this.readAllStaged(config);
+    }
+
+    private async sampleStaged(config: DatabaseConfig, existing: MetadataHeader | null): Promise<StagedRows | null> {
+        const everyRow = await this.sampleRows(config);
+        if (!everyRow || everyRow.complete) return everyRow && { rows: everyRow.rows, complete: true };
+
+        const declared = this.primaryKey ?? config.primaryKey ?? [];
+        const keys = declared.length > 0 ? declared : primaryKeysOf(existing ?? {});
+        let sample = everyRow;
+        if (keys.length > 0) {
+            const counted = await this.db.runQuery(buildCountStagedKeysQuery(this.stagingTable, keys, config));
+            if (!counted.success) return null;
+            const different = Number(Object.values(counted.results?.[0] ?? {})[0] ?? 0);
+            if (different < everyRow.total) {
+                // Rows that repeat a key can fill each other's gaps, and a key that isn't unique can change what is inferred.
+                if (!this.resumable || everyRow.hasGaps) return null;
+                // A value that a re-sent page replaced must not decide a type.
+                if (this.primaryKey?.length) {
+                    const latest = await this.sampleRows(config, this.primaryKey);
+                    if (!latest) return null;
+                    sample = latest;
+                }
+            }
+        }
+        return { rows: sample.rows, complete: sample.complete, keyCount: sample.total };
+    }
+
+    private async sampleRows(config: DatabaseConfig, latestPer?: string[]): Promise<StagedSample | null> {
         const sample = new StagedSample(config, this.requireColumns());
-        const { query } = buildSelectFromStreamStagingQuery(this.stagingTable, config) as QueryWithParams;
+        const { query } = buildSelectFromStreamStagingQuery(this.stagingTable, config, latestPer) as QueryWithParams;
         for await (const rows of this.db.queryStream(query, { signal: this.signal })) {
             for (const row of rows) sample.add(restoreRow(row, config.absentFields === 'null'));
-            if (sample.needsAll && !sample.complete) return this.readAllStaged(config);
+            if (sample.needsAll && !sample.complete) return null;
         }
-        if (sample.complete) return { rows: sample.rows, complete: true };
-
-        const keys = this.primaryKey ?? config.primaryKey ?? primaryKeysOf(existing ?? {});
-        if (keys.length === 0) return { rows: sample.rows, complete: false, keyCount: sample.total };
-        const counted = await this.db.runQuery(buildCountStagedKeysQuery(this.stagingTable, keys, config));
-        const different = Number(Object.values(counted.results?.[0] ?? {})[0] ?? 0);
-        // Rows that repeat a key can fill each other's gaps, and a key that isn't unique can change what is inferred.
-        if (!counted.success || (different < sample.total && (!this.resumable || sample.hasGaps))) return this.readAllStaged(config);
-        return { rows: sample.rows, complete: false, keyCount: this.resumable ? different : sample.total };
+        return sample;
     }
 
     private async sendRows(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {

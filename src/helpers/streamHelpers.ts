@@ -179,12 +179,22 @@ export function buildInsertIntoStreamStagingQuery(
     };
 }
 
+/** The last-staged row of each key. */
+function latestRows(stagingRef: string, keys: string[], dialect: supportedDialects): string {
+    return `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
+        + `${keys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
+        + `) AS ${qi('_autosql_rn', dialect)} FROM ${stagingRef}) ${qi('_autosql_d', dialect)} `
+        + `WHERE ${qi('_autosql_rn', dialect)} = 1)`;
+}
+
 export function buildSelectFromStreamStagingQuery(
     stagingTable: string,
-    config: DatabaseConfig
+    config: DatabaseConfig,
+    latestPer: string[] = []
 ): QueryInput {
     const tableRef = refFor(stagingTable, config);
-    return { query: `SELECT * FROM ${tableRef} ORDER BY ${qi(STAGING_SEQ_COLUMN, config.sqlDialect)}`, params: [] };
+    const rows = latestPer.length > 0 ? `${latestRows(tableRef, latestPer, config.sqlDialect)} ${qi('_autosql_l', config.sqlDialect)}` : tableRef;
+    return { query: `SELECT * FROM ${rows} ORDER BY ${qi(STAGING_SEQ_COLUMN, config.sqlDialect)}`, params: [] };
 }
 
 export function buildDropStreamStagingTableQuery(
@@ -333,10 +343,7 @@ export function buildMergeFromStreamQuery(
     const dedupKeys = primaryKeysOf(metaData);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
     const dedupedRef = wantsDedup
-        ? `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
-          + `${dedupKeys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
-          + `) AS ${qi('_autosql_rn', dialect)} FROM ${rawStagingRef}) ${qi('_autosql_d', dialect)} `
-          + `WHERE ${qi('_autosql_rn', dialect)} = 1)`
+        ? latestRows(rawStagingRef, dedupKeys, dialect)
         : rawStagingRef;
     const absent = replaySafe ? gaps?.absentColumns ?? [] : [];
     const stored = (column: string) => qi(`_autosql_k${absent.indexOf(column)}`, dialect);

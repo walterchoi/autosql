@@ -81,6 +81,7 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
         }),
         runQuery,
         runWriteOnce: runQuery,
+        async *queryStream(query: string) { yield (await runQuery({ query })).results; },
         runTransaction,
         getDialectConfig: jest.fn().mockReturnValue(MYSQL_CONFIG),
         getInsertStatementQuery: jest.fn().mockReturnValue({ query: "INSERT INTO `users` VALUES (?)", params: [1] }),

@@ -62,8 +62,37 @@ describe("a sample of staged rows settles the same as all of them", () => {
         expect(dropped).toBeGreaterThan(60 * 700 * 0.8);
     }, 60000);
 
-    test("asks for every row when a comma leaves the number format open", () => {
-        for (const value of ["1,234", "1.234,5", "1,234,567.8"]) {
+    // Each first value is already as large as the second in every other way.
+    const big = `${"x".repeat(60)}.${"x".repeat(60)}`;
+    test.each<[string, (string | null | undefined)[], string | null | undefined]>([
+        ["length", ["注注注注注.注注注"], "1.1.1.1.1.1"],
+        ["bytes", ["a".repeat(20)], "注".repeat(9)],
+        ["digits before the point", ["1.234567", "12.34567"], "1234.5"],
+        ["digits after the point", ["123456.5"], "1.2345"],
+        ["a minus sign", ["1.2345", "12"], "-12"],
+        ["type", [big, "12"], "2026-01-02"],
+        ["fraction of a second", [big, "2026-01-02T03:04:05.000Z"], "2026-01-02T03:04:05.120Z"],
+        ["zone", [big, "2026-01-02T03:04:05Z"], "2026-01-02T03:04:05+05:00"],
+        ["a number that can't be grouped thousands", [big, "123.456"], "1.5"],
+        ["day first", [big, "01/02/2026"], "26/02/2026"],
+        ["month first", [big, "01/02/2026"], "02/26/2026"],
+        ["a date that reads the same both ways", [big, "01/01/2026"], "01/02/2026"],
+        ["null", ["a"], null],
+        ["text that means null", ["abcd"], "null"],
+        ["absent", ["a", null], undefined],
+    ])("keeps a row that is news only for its %s", (_name, before, news) => {
+        const sample = new StagedSample(validateConfig({ sqlDialect: "mysql" }), ["a"], 0);
+        for (const a of before) sample.add({ a });
+        const kept = sample.rows.length;
+        for (const a of before) sample.add({ a });
+        expect(sample.rows).toHaveLength(kept);
+        sample.add({ a: news });
+        expect(sample.rows).toHaveLength(kept + 1);
+        expect(sample.needsAll).toBe(false);
+    });
+
+    test("asks for every row when the number format is open", () => {
+        for (const value of ["1,234", "1.234,5", "1,234,567.8", "1.234.567"]) {
             const sample = new StagedSample(validateConfig({ sqlDialect: "pgsql" }), ["a"], 0);
             sample.add({ a: value });
             expect(sample.needsAll).toBe(true);
@@ -79,6 +108,7 @@ describe("a sample of staged rows settles the same as all of them", () => {
         expect(canSample(config, undefined, table)).toBe(true);
         expect(canSample(config, undefined, null)).toBe(false);
         expect(canSample(config, [], null)).toBe(false);
+        expect(canSample(config, ["id"], { ...table, email: { type: "varchar", unique: true } })).toBe(false);
         expect(canSample({ ...config, updatePrimaryKey: true }, undefined, table)).toBe(false);
         expect(canSample({ ...config, inferUnique: true }, ["id"], null)).toBe(false);
         expect(canSample({ ...config, booleanColumns: ["a"] }, ["id"], table)).toBe(false);

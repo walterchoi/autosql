@@ -2,6 +2,7 @@ import type { DatabaseConfig, DataRow, MetadataHeader, QueryInput } from "../con
 import { escapeIdentifier, qualify } from "../db/utils/escape";
 import { predictType } from "./columnTypes";
 import { hasFraction } from "./metadata";
+import { classifySeparatorFormat } from "./numberFormat";
 import { isNullValue } from "./utilities";
 
 /** Up to this many rows are all kept, so an ordinary stream is read exactly as before. */
@@ -47,17 +48,17 @@ export class StagedSample {
         if (!seen) this.columns.set(name, seen = { kinds: new Set(), length: 0, bytes: 0, wholeDigits: 0, fractionDigits: 0, dull: new Set() });
         if (value === undefined) return this.isNewKind(seen, "absent");
         if (value === null) return this.isNewKind(seen, "null");
-        // Staging holds text only.
-        const text = String(value);
+        const text = value;
         if (seen.dull?.has(text)) return false;
 
         let news = this.isNewKind(seen, this.kindOf(text));
         const raise = (what: "length" | "bytes" | "wholeDigits" | "fractionDigits", to: number) => { if (to > seen[what]) { seen[what] = to; news = true; } };
         raise("length", text.length);
         if (text.length * 3 > seen.bytes) raise("bytes", Buffer.byteLength(text));
-        const number = /^-?(\d*)(?:\.(\d*))?/.exec(text);
-        raise("wholeDigits", number?.[1].length ?? 0);
-        raise("fractionDigits", number?.[2]?.length ?? 0);
+        // Counted as inference does, which takes a sign for a digit.
+        const [whole, fraction = ""] = text.split(".", 2);
+        raise("wholeDigits", whole.length);
+        raise("fractionDigits", fraction.length);
 
         if (!news && seen.dull) {
             seen.dull.add(text);
@@ -76,15 +77,14 @@ export class StagedSample {
     private kindOf(text: string): string {
         if (isNullValue(text, this.config)) return `null text ${text}`;
         const type = predictType(text) ?? "none";
-        // How a comma is read depends on the whole load, and so does the width of the number.
-        if (text.includes(",") && /^-?[\d.,\s]+$/.test(text)) this.needsAll = true;
+        const format = classifySeparatorFormat(text);
+        // How such a number is read depends on the whole load, and so does its width.
+        if (format === "eu" || (text.includes(",") && /^-?[\d.,\s]+$/.test(text))) this.needsAll = true;
         const parts = /^(\d{2})[-/.](\d{2})[-/.]\d{4}$/.exec(text);
         const order = parts ? `${Number(parts[1]) > 12 ? "D" : "d"}${Number(parts[2]) > 12 ? "M" : "m"}${parts[1] === parts[2] ? "=" : ""}` : "";
         const zone = /:\d{2}.*?(Z|[+-]\d{2}:?\d{2})$/.exec(text)?.[1];
-        const dots = Math.min(2, text.split(".").length - 1);
         // "1.234" could be grouped thousands, and "1234.5" shows that it isn't.
-        const grouped = dots === 1 && /^-?\d{1,3}\.\d{3}$/.test(text);
-        return [type, order, hasFraction(text), zone === "Z" ? "Z" : zone && "offset", dots, grouped, /^(true|false)$/i.test(text)].join("|");
+        return [type, order, hasFraction(text), zone === "Z" ? "Z" : zone && "offset", format].join("|");
     }
 }
 
@@ -92,7 +92,9 @@ export class StagedSample {
 export function canSample(config: DatabaseConfig, primaryKey: string[] | undefined, existing: MetadataHeader | null): boolean {
     const declared = primaryKey ?? config.primaryKey;
     const keySettled = existing ? declared !== undefined || !config.updatePrimaryKey : declared !== undefined && declared.length > 0;
-    return keySettled
+    // Only all rows can show that values repeat, which is what a unique constraint depends on.
+    const hasUnique = Object.values(existing ?? {}).some(column => column.unique && !column.primary);
+    return keySettled && !hasUnique
         && !config.sampling && !config.booleanColumns?.length && !(config.numberFormatMinEvidence && config.numberFormatMinEvidence > 1)
         && config.thousandsSeparator === undefined && (existing !== null || !config.inferUnique);
 }
