@@ -158,7 +158,7 @@ await db.autoSQL('events', batch2, undefined, undefined, { existingSchema: first
 ## Staging & history
 
 - `useStagingInsert?: boolean` — load via a staging temp table: empty clone, populate, merge, drop. Atomic all-or-nothing merge; required for `bulkLoad` and `addHistory`. `false` inserts straight to the target (upsert still works) but skips the round-trip. Defaults to `true`.
-- `addHistory?: boolean` / `historyTables?: string[]` — before overwriting a row (`'UPDATE'` mode), write its previous version to a history table. Requires `useStagingInsert`. Works on all three dialects. Defaults to `false`.
+- `addHistory?: boolean` / `historyTables?: string[]` — before overwriting a row (`'UPDATE'` mode), write its previous version to a history table. Requires `useStagingInsert`. Works on all three dialects. Defaults to `false`. Loads that change the same row wait for each other, so every version is kept, in order of `dwh_as_at`. Only if two loads both add the same new row at once can a version be missed.
 
 ## DDL safety
 

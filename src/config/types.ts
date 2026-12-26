@@ -363,6 +363,8 @@ export interface InsertInput {
   repeatColumn?: string,
   /** History input only: the columns the load writes. */
   writtenColumns?: string[],
+  /** History input only: compares a text key the way the history table does. */
+  keyComparisons?: Record<string, (expression: string) => string>,
   runQuery?: boolean,
   /** Set by `preview()`: nothing may be written, not even the best-effort steps `runQuery: false` still runs. */
   dryRun?: boolean,

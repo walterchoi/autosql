@@ -37,9 +37,29 @@ export function buildFillAbsentQuery(input: InsertInput, config: DatabaseConfig,
     return { query, params, replaySafe: true, uncounted: true };
 }
 
+/** Without it, overlapping loads copy the same old version into history, and the versions between are lost.
+ * A statement of its own, because one that waits for a lock doesn't see what the other load wrote to history. */
+function buildLockRowsQuery(input: InsertInput, config: DatabaseConfig, pkFilter?: DataRow): QueryWithParams {
+    const dialect = config.sqlDialect;
+    const q = (name: string) => escapeIdentifier(name, dialect);
+    const keys = primaryKeysOf(input.comparedMetaData?.updatedMetaData ?? input.metaData);
+    const prefix = config.schema ? `${q(config.schema)}.` : "";
+    const target = `${prefix}${q(input.table)}`, staging = `${prefix}${q(getTempTableName(input.table, input.stagingPrefix))}`;
+    const on = keys.map(key => `t.${q(key)} = s.${q(key)}`).join(" AND ");
+    const params: unknown[] = pkFilter ? keys.map((key): unknown => pkFilter[key]) : [];
+    const placeholder = (i: number) => dialect === "mysql" ? "?" : dialect === "pgsql" ? `$${i + 1}` : `@p${i}`;
+    const where = pkFilter ? ` WHERE ${keys.map((key, i) => `t.${q(key)} = ${placeholder(i)}`).join(" AND ")}` : "";
+    // Always in key order, or two loads could each hold a row that the other waits for.
+    const query = dialect === "sqlserver"
+        ? `SELECT COUNT(*) AS n FROM ${target} t WITH (UPDLOCK) INNER JOIN ${staging} s ON ${on}${where}`
+        : `SELECT COUNT(*) AS n FROM (SELECT 1 AS x FROM ${target} t INNER JOIN ${staging} s ON ${on}${where} ORDER BY ${keys.map(key => `t.${q(key)}`).join(", ")} FOR UPDATE${dialect === "pgsql" ? " OF t" : ""}) l`;
+    return { query, params, replaySafe: true, uncounted: true };
+}
+
 /** Must run in one transaction. The gaps are filled first, or history would record a missing field as a change to null. */
 export function buildMergeGroup(db: Database, input: InsertInput, historyInput?: InsertInput, pkFilter?: DataRow): QueryInput[] {
     const group: QueryInput[] = [];
+    if (historyInput) group.push(buildLockRowsQuery(input, db.getConfig(), pkFilter));
     if (input.absentColumns?.length) group.push(buildFillAbsentQuery(input, db.getConfig(), pkFilter));
     if (historyInput) group.push(db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
     if (input.repeatColumn !== undefined) group.push(buildInsertNewRowsQuery(input, input.repeatColumn, db.getConfig()));

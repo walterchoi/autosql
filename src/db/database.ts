@@ -504,8 +504,9 @@ export abstract class Database {
                         const { rows, affectedRows } = autocommit
                             ? await this.abortable(client, () => this.executeAutocommit(query, client))
                             : await this.abortable(client, () => this.executeQuery(query, client));
+                        if (query.uncounted) continue;
                         results = results.concat(rows);
-                        if (!query.uncounted) totalAffectedRows += affectedRows || 0;
+                        totalAffectedRows += affectedRows || 0;
                     }
 
                     if (!autocommit) {

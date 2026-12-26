@@ -54,8 +54,10 @@ describe("buildHistoryQuery", () => {
     test("pkFilter (single key): adds an ANDed filter clause with a bound param", () => {
         const header: MetadataHeader = { id: { type: "int", primary: true }, val: { type: "varchar" } };
         const { query, params } = buildHistoryQuery(resolved(header), "", hooks, { id: 42 });
-        expect(query).toContain("WHERE (DIFF(t1.[val],t2.[val])) AND t1.[id] = $1;");
-        expect(params).toEqual([42]);
+        expect(query).toContain("WHERE (DIFF(t1.[val],t2.[val])) AND t1.[id] = $2;");
+        // The filter also limits the lookup of the last history time.
+        expect(query).toContain("WHERE s.[id] = $1 GROUP BY s.[id]");
+        expect(params).toEqual([42, 42]);
     });
 
     test("pkFilter (composite key): one placeholder per key column, in declared order", () => {
@@ -65,8 +67,8 @@ describe("buildHistoryQuery", () => {
             val: { type: "varchar" },
         };
         const { query, params } = buildHistoryQuery(resolved(header), "", hooks, { a: 1, b: 2 });
-        expect(query).toContain("t1.[a] = $1 AND t1.[b] = $2");
-        expect(params).toEqual([1, 2]);
+        expect(query).toContain("t1.[a] = $3 AND t1.[b] = $4");
+        expect(params).toEqual([1, 2, 1, 2]);
     });
 
     test("a pre-existing dwh_as_at in the header is excluded (it's the history table's own key, not the source's)", () => {
@@ -76,7 +78,8 @@ describe("buildHistoryQuery", () => {
         };
         const { query } = buildHistoryQuery(resolved(header), "", hooks);
         // buildHistoryQuery appends dwh_as_at itself, so a table that already has it must not get it twice.
-        expect(query.match(/dwh_as_at/g)?.length).toBe(1);
+        expect(query.split("SELECT")[0].match(/dwh_as_at/g)?.length).toBe(1);
+        expect(query).not.toContain("t1.[dwh_as_at]");
     });
 
     test("a schema prefix is applied to both the history table and the source/temp table references", () => {

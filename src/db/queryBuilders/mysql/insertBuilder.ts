@@ -15,7 +15,9 @@ const HISTORY_HOOKS: HistoryHooks = {
     quote: q,
     colDiff: (a, b) => `${a} <=> ${b} = FALSE`,
     // NOW(6) would round up in a column without fractions.
-    now: (digits) => digits ? `NOW(${digits})` : "NOW()",
+    now: (digits, last) => digits ? `NOW(${digits})` : `GREATEST(NOW(), COALESCE(${last} + INTERVAL 1 SECOND, NOW()))`,
+    // Reading history locks the gaps in it, so loads of neighbouring rows deadlock. Fractions are enough without it.
+    readsLast: (digits) => !digits,
     placeholder: () => "?",
 };
 
