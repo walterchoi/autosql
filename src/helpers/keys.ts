@@ -1,7 +1,7 @@
 import { DEFAULTS } from "../config/defaults";
 import type { MetadataHeader, ColumnDefinition, DatabaseConfig, DataRow } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { isIdName, isMeasure, isStrongKey } from "./keyNames";
+import { isIdName, isLineNumber, isMeasure, isStrongKey } from "./keyNames";
 import { generateCombinations, isCombinationUnique } from "../helpers/utilities";
 
 function surrogateColumnDefinition(): ColumnDefinition {
@@ -85,7 +85,7 @@ function encodeColumn(data: DataRow[], column: string): EncodedColumn {
 }
 
 /** Matches `isCombinationUnique`, but encodes each column once so checking many column sets avoids a JSON tuple per row. */
-function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
+export function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
     const encoded = new Map<string, EncodedColumn | null>();
     const results = new Map<string, boolean>();
     const encode = (column: string): EncodedColumn | null => {
@@ -131,6 +131,8 @@ export interface KeyInferenceOptions {
     minRowsForKeyInference?: number;
     /** Tells an id of the table's own rows from an id that points elsewhere. */
     table?: string;
+    /** The hint is a nested row's link to its parent, which can have more rows later. */
+    isParentKey?: boolean;
 }
 
 export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
@@ -210,7 +212,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             // merely looks unique in this batch (a metric, a row-level id).
             const singleKeyFallback = (): string[] | null => {
                 if (potentialPrimaryKeys.length === 0) return null;
-                const candidates = potentialPrimaryKeys.filter(key => !isMeasure(key, headers[key]));
+                const candidates = potentialPrimaryKeys.filter(key => !isMeasure(key, headers[key]) && !isLineNumber(key));
                 const key = candidates.find(name => isStrongKey(name, inferenceOptions?.table))
                     ?? candidates.find(isIdName)
                     ?? candidates.reduce<string | undefined>((best, name) => best === undefined || name.length < best.length ? name : best, undefined);
@@ -234,6 +236,10 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             );
 
             const isUnique = createUniquenessChecker(data ?? []);
+            // A caller's key that already works needs nothing added: an extra column would turn corrections into new rows.
+            if (!selectedPrimaryKey && hasRequiredHint && !inferenceOptions?.isParentKey && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
+                selectedPrimaryKey = [...requiredPrimaryKeys];
+            }
             if (!selectedPrimaryKey && data && data.length > 0) {
                 const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
                 for (let i = 1; i <= cap1; i++) {

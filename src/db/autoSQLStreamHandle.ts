@@ -3,7 +3,7 @@ import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
 import type { MetadataHeader, QueryResult, QueryStats, DataRow, OpenStreamOptions } from "../config/types";
 import { assertKeyIntegrity } from "../helpers/keyValidation";
-import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
+import { applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { fitToTable } from "../helpers/fitToTable";
@@ -246,6 +246,7 @@ export class AutoSQLStreamHandle {
             const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
             const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table);
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
+            applyKeyChange({ changes, updatedMetaData }, config);
             keepManagedColumns(updatedMetaData, currentMetaData);
             const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
             const report = this.db.getReport();

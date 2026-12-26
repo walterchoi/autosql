@@ -60,7 +60,7 @@ await db.autoConfigureTable(
 - **`handleMetadata(table, data, primaryKey?)`** – combines inference + comparison into one call. Returns `{ currentMetaData, newMetaData, mergedMetaData, initialComparedMetaData, changes }`.
 - **`getMetaData(config, data, primaryKey?)`** – analyses sample data; returns a metadata map with type, length, nullability, uniqueness, key suggestions.
 - **`compareMetaData(oldMeta, newMeta)`** – returns `{ changes: AlterTableChanges, updatedMetaData }`.
-- **`autoSQLChunked(table, iterable, schema?, primaryKey?)`** *(v1.0.5+)* – streaming-friendly variant of `autoSQL` for an `AsyncIterable` of row chunks. Schema inference and DDL run once on the first non-empty chunk; later chunks skip straight to insert. Compatible with `useSchemaLock` and `useStagingInsert`. See [Streaming & large datasets](streaming.md#large-dataset-support-autosqlchunked).
+- **`autoSQLChunked(table, iterable, schema?, primaryKey?)`** *(v1.0.5+)* – streaming-friendly variant of `autoSQL` for an `AsyncIterable` of row chunks. The first non-empty chunk settles the key and creates or alters the table; later chunks only widen or add columns if their data needs it. Compatible with `useSchemaLock` and `useStagingInsert`. See [Streaming & large datasets](streaming.md#large-dataset-support-autosqlchunked).
 - **`openStream(table, schema?, primaryKey?, opts?)`** *(v1.1.0+; `opts.sessionKey` for staging that survives between runs)* – opens a streaming session, returns an `AutoSQLStreamHandle`. See [Streaming & large datasets](streaming.md).
 
 Each method works with the same `Database` instance.
@@ -71,6 +71,7 @@ Each method works with the same `Database` instance.
 
 - **`warnings`** — everything a `logger.warn` would have been told, such as an ambiguous number format. `preview` returns them too. Always an array.
 - **`rejectedRows`** — how many rows went to `rejectedRowsTable` instead of the target. `success` is still `true`.
+- **`repeatedRows`** — rows left out because a table without a primary key already had them. See [how a key is guessed](configuration.md#type-inference).
 - **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
 - **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.
 
@@ -110,7 +111,7 @@ if (!r.success && r.keyError) {
 - **Duplicates are compared as the database receives them**: `7` and `'7'` are one key, a composite key is compared as a tuple. It cannot see a collision only the database knows about: a case-insensitive collation (MySQL's default, `A@x.com` and `a@x.com`) or two spellings of one number. Normalise those before calling.
 - **A blank under a key you hash or encrypt first is invisible.** If your pipeline turns the key into a digest before calling autosql, `''` is already a constant, non-null value by the time it arrives. Validate before you transform.
 - **On a stream** the check runs per `write()` chunk against the `primaryKey` passed to `openStream`, and row indexes are positions within that chunk. A stream opened without a `primaryKey` has no declared key to check (autosql infers one at `end()`), so the options do nothing there. It does **not** catch a duplicate split across two `write()` calls: see [a re-sent page versus a source duplicate](streaming.md#a-re-sent-page-versus-a-source-duplicate).
-- **`autoSplit` caveat.** When a wide load is split across tables, each part re-infers its own key (the caller's hint is not carried into the parts, as before), and the check uses that key. Do not rely on `onDuplicateKey` to enforce a hinted key on a split load.
+- **`autoSplit` caveat.** When a wide load is split across tables, every part has the same key: the one the split tables already have, or else the caller's or guessed key. The check uses that key, so on existing split tables it can differ from the `primaryKey` you pass.
 - **`autoSQLChunked` and `preview` do not take these options.**
 
 ## Preview / dry run
@@ -132,7 +133,7 @@ plan.numberFormat;              // { thousands: '.', decimal: ',' } when a forma
 plan.rowCount;                  // number of input rows
 ```
 
-Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` or nested extraction apply), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do.
+Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` applies; tables made by `addNested` are not included), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do to those tables.
 
 **`preview` vs `safeMode`:** `safeMode` runs a load but **skips DDL** (inserts into whatever the table already supports); `preview` runs **no** load and executes **no** DDL — it only reports what would happen.
 

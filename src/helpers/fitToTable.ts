@@ -1,6 +1,7 @@
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { isStrongKey } from "./keyNames";
+import { chooseKey, keysOf, withKey } from "./chooseKey";
+import { identifiesRow } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
 
@@ -9,7 +10,17 @@ const SQL_SERVER_KEY_CHARACTERS = 450;
 
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like. */
 export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string): MetadataHeader {
-    if (!existing) return fitNewTable(inferred, data, config, primaryKey ?? config.primaryKey);
+    const declared = primaryKey ?? config.primaryKey;
+    const given = declared ?? [];
+    // An empty list says that nothing identifies a row, so there is nothing to guess or to warn about.
+    const noKey = declared?.length === 0;
+    // Asking for combinations accepts the guess as it is.
+    const trustGuess = given.length > 0 || config.preferCompositeKeys === true;
+    if (!existing) {
+        const key = noKey ? [] : trustGuess ? keysOf(inferred) : chooseKey(inferred, data, config, table);
+        if (key.length === 0 && !noKey) warnKeyless(keysOf(inferred), config, table);
+        return fitNewTable(withKey(inferred, key), data, config, given);
+    }
 
     for (const [column, order] of Object.entries(config.columnDateOrders ?? {})) {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the table may lack the column
@@ -22,16 +33,46 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         }
     }
     const kept = keepBlankColumns(inferred, data, existing, config);
-    const keys = Object.keys(existing).filter(column => existing[column].primary);
-    if (keys.length === 0 || (primaryKey ?? config.primaryKey)?.length) return kept;
+    assertKeySupplied(inferred, existing, table);
+    if (given.length > 0) return kept;
+    const keys = keysOf(existing);
+    if (noKey && config.insertType !== "INSERT" && keys.some(key => !existing[key].autoIncrement)) {
+        config.logger?.warn?.(`'${table ?? "This table"}' already has the primary key ${keys.join(" + ")}, so rows with the same key still replace each other. primaryKey: [] only applies when autosql creates the table.`);
+    }
+    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
 
+    const empty = keys.filter(key => !existing[key].autoIncrement && data.some(row => (row[key] ?? null) === null));
+    if (empty.length > 0) {
+        config.logger?.warn?.(`${empty.map(key => `"${key}"`).join(" and ")} ${empty.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but some rows have no value for it, and a key can't be empty. If it doesn't identify a row, create the table again with the right primaryKey.`);
+    }
     // dwh_created_at marks a table autosql made, whose key it may have guessed.
-    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && !keys.some(key => existing[key].autoIncrement || isStrongKey(key, table))) {
+    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && keys.length > 0 && !keys.some(key => existing[key].autoIncrement) && !identifiesRow(keys, table)) {
         config.logger?.warn?.(`Rows with the same ${keys.join(" + ")} replace each other in '${table ?? "this table"}'. If you didn't choose that key, autosql guessed it, and nothing in its name says it identifies a row. Pass primaryKey to confirm or correct it.`);
     }
     // One load can't show that the table's key is wrong, so it isn't guessed again.
-    if (config.updatePrimaryKey) return kept;
-    return Object.fromEntries(Object.entries(kept).map(([column, definition]) => [column, { ...definition, primary: keys.includes(column) }]));
+    // Nor is a missing key added: stored rows may already repeat it.
+    if (!config.updatePrimaryKey || keys.length === 0 || noKey) return withKey(kept, keys);
+    if (trustGuess) return kept;
+    // A key that already identifies a row stays, and so does one that autosql didn't make: somebody chose it.
+    const settled = !("dwh_created_at" in existing) || identifiesRow(keys, table);
+    return withKey(kept, settled ? keys : [...keys, ...chooseKey(kept, data, config, table, true)]);
+}
+
+/** Matching on what is left of the key would update other rows, such as the same order id in every account. */
+export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader, table?: string): void {
+    const missing = keysOf(existing).filter(key => {
+        const { autoIncrement, default: value, ddlDefault } = existing[key];
+        return !(key in sent) && !autoIncrement && value === undefined && (ddlDefault ?? null) === null;
+    });
+    if (missing.length > 0) throw new Error(`${missing.map(key => `"${key}"`).join(" and ")} ${missing.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but no row in this load has a value for it. Nothing was written. Send it, or create the table again with the right primaryKey.`);
+}
+
+function warnKeyless(suggested: string[], config: DatabaseConfig, table?: string): void {
+    if (config.autoIndexing === false || config.surrogateKey || config.insertType === "INSERT") return;
+    const advice = suggested.length > 0
+        ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}`
+        : "If you know which columns identify a row, pass them as primaryKey";
+    config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row, or one sent again, can be stored beside the old one. ${advice}. If the table already exists, remove its repeated rows first and set updatePrimaryKey: true.`);
 }
 
 const looksDecimal = (data: DataRow[], column: string) =>

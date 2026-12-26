@@ -121,6 +121,7 @@ export interface DatabaseConfig {
         [tableName: string]: MetadataHeader;
       };
       updatePrimaryKey?: boolean;
+      /** Unset: autosql guesses one for a new table. `[]`: the table gets no key. */
       primaryKey?: string[];
 
       /** Default false, used only when no natural key is found. Such a table appends on every load, never upserts.
@@ -358,6 +359,8 @@ export interface InsertInput {
   comparedMetaData?: { changes: AlterTableChanges, updatedMetaData: MetadataHeader, untouched?: MetadataHeader },
   /** Columns that some rows lack and must keep. Staging marks which rows. */
   absentColumns?: string[],
+  /** Set when rows that are already stored should be left out, for a table without a key. */
+  repeatColumn?: string,
   /** History input only: the columns the load writes. */
   writtenColumns?: string[],
   runQuery?: boolean,
@@ -373,6 +376,8 @@ export interface QueryResult {
     warnings?: string[];
     /** Loads only: rows written to `rejectedRowsTable` instead of the target. */
     rejectedRows?: number;
+    /** Loads only: rows not added because a table without a primary key already had them. */
+    repeatedRows?: number;
     /** Loads only: who chose the primary key. */
     keySource?: KeySource;
     start: Date; 

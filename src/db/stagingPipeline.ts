@@ -7,6 +7,7 @@ import { COMMIT_UNKNOWN } from "../errors";
 import { driverErrorCode } from "./database";
 import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
 import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
+import { keysOf } from "../helpers/chooseKey";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
 
@@ -307,9 +308,28 @@ export class StagingPipeline {
         return { uniques, primary };
     }
 
+    private async runMerges(insertInput: InsertInput[], groups: QueryInput[][]): Promise<QueryResult[]> {
+        const results = await this.db.runTransactionsWithConcurrency(groups);
+        this.handler['degradation'].throwIfFinal(results);
+        for (const [i, input] of insertInput.entries()) {
+            if (input.repeatColumn === undefined) continue;
+            if (!results[i].success) {
+                // Nothing was stored. An old server may lack the functions, and any real problem comes up again.
+                this.db.warn(`Could not look for rows that '${input.table}' already has, so all rows are added: ${results[i].error ?? "unknown error"}`);
+                results[i] = await this.db.runTransaction(buildMergeGroup(this.db, { ...input, repeatColumn: undefined }));
+                continue;
+            }
+            const repeated = input.data.length - (results[i].affectedRows ?? input.data.length);
+            const report = this.db.getReport();
+            if (repeated <= 0 || !report) continue;
+            report.repeatedRows += repeated;
+            this.db.warn(`${repeated} rows were already stored in '${input.table}' with the same "${input.repeatColumn}" and the same values, so they were not added again.`);
+        }
+        return results;
+    }
+
     async insertFromStagingTables(insertInput: InsertInput[], options?: { perRowFallback?: boolean }): Promise<QueryResult[]> {
-        const stagingInsertQueries = insertInput.map(input => buildMergeGroup(this.db, input));
-        const allInsertResults : QueryResult[] = await this.db.runTransactionsWithConcurrency(stagingInsertQueries);
+        const allInsertResults = await this.runMerges(insertInput, insertInput.map(input => buildMergeGroup(this.db, input)));
 
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
         const config = this.db.getConfig();
@@ -329,7 +349,7 @@ export class StagingPipeline {
             historyByTable.set(getTrueTableName(h.table, h.stagingPrefix, h.historyTableSuffix), h);
         }
         const groups = insertInput.map(input => buildMergeGroup(this.db, input, historyByTable.get(input.table)));
-        const allResults: QueryResult[] = await this.db.runTransactionsWithConcurrency(groups);
+        const allResults = await this.runMerges(insertInput, groups);
 
         this.handler['degradation'].throwIfFinal(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
@@ -340,6 +360,11 @@ export class StagingPipeline {
 
         for (let i = 0; i < allResults.length; i++) {
             if (allResults[i]?.success) continue;
+            // Without a key nothing is updated, so there is no history to keep in step with.
+            if (keysOf(insertInput[i].comparedMetaData?.updatedMetaData ?? insertInput[i].metaData).length === 0) {
+                allResults[i] = (await this.handler['degradation'].applyStagingPerRowFallback([insertInput[i]], [allResults[i]]))[0];
+                continue;
+            }
             allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], historyByTable.get(insertInput[i].table));
         }
         return allResults;

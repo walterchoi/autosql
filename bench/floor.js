@@ -26,9 +26,10 @@ const TABLE = "bench_floor";
     const clone = staging.find((q) => /^(CREATE TABLE|IF OBJECT_ID\(.*IS NULL)/s.test(text(q)));
     const inserts = staging.filter(isInsert);
     const merge = staging.find((q) => !isInsert(q) && /^\s*(INSERT INTO|MERGE)/.test(text(q)));
-    const drop = db.dropTableQuery(`temp_staging__${TABLE}`);
     const introspect = db.getTableMetaDataQuery("test_schema", TABLE);
     if (!clone || !merge || inserts.length !== Math.ceil(n / 100)) throw new Error("could not identify the essential statements");
+    // Every load names its own staging table.
+    const drop = db.dropTableQuery(/temp_staging__\w+/.exec(text(clone))[0]);
 
     // One pinned connection, so pool checkout isn't measured.
     let send, begin, commit;

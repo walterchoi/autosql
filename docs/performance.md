@@ -1,27 +1,29 @@
 # Performance
 
-Measured 2026-12-25 on one Windows 11 machine (24 threads, Node 26) against the Docker databases in
-`tests/docker-init`. "Before" is commit `e5a71e0`. Absolute times will differ elsewhere; compare ratios.
+"After" is 4.0.0, measured 2026-12-26 on one Windows 11 machine (24 threads, Node 26) against the Docker databases in
+`tests/docker-init`. "Before" is commit `e5a71e0`, measured there a day earlier. Something else used about 20% of the
+CPU during the 4.0.0 runs. Absolute times will differ elsewhere; compare ratios.
 
 ## End-to-end upsert (`autoSQL` defaults, median ms)
 
-Nine columns with one unique column besides the key. **Floor** is the bare driver replaying only the
-statements the default staging load needs, prebuilt, with no inference, conversion or conflict check.
+Nine columns, one of them unique besides the key. Since 4.0 that column gets no `UNIQUE` constraint by default, which
+saves the conflict check: part of the gain. **Floor** is the bare driver replaying only the statements the default
+staging load needs, prebuilt, with no inference or conversion. It is a separate run, so a few ms either way is noise.
 
 | Rows | Postgres before / after / floor | MySQL before / after / floor | SQL Server before / after / floor |
 |---|---|---|---|
-| 1 | 40 / 26 / 23 | 83 / 67 / 59 | 124 / 91 / 75 |
-| 100 | 53 / 29 / 25 | 99 / 72 / 58 | 509 / 105 / 80 |
-| 1,000 | 326 / 95 / 76 | 658 / 169 / 135 | 4,064 / 204 / 124 |
-| 10,000 | 15,019 / 691 / 656 | 44,505 / 979 / 636 | 51,247 / 802 / 616 |
-| 1,000 into a 100,000-row table | 7,534 / 155 / – | 42,268 / 153 / – | 17,625 / 213 / – |
+| 1 | 40 / 23 / 22 | 83 / 59 / 61 | 124 / 73 / 66 |
+| 100 | 53 / 26 / 26 | 99 / 68 / 62 | 509 / 77 / 72 |
+| 1,000 | 326 / 88 / 70 | 658 / 143 / 128 | 4,064 / 134 / 112 |
+| 10,000 | 15,019 / 611 / 527 | 44,505 / 841 / 651 | 51,247 / 730 / 662 |
+| 1,000 into a 100,000-row table | 7,534 / 86 / – | 42,268 / 154 / – | 17,625 / 174 / – |
 
-Creating a 100-row table: 84 → 46 (Postgres), 233 → 168 (MySQL), 530 → 161 (SQL Server). 100,000 rows on
-Postgres now take 6.9 s; there is no "before" figure, because the old check would have run for many minutes.
+Creating a 100-row table: 84 → 41 (Postgres), 233 → 138 (MySQL), 530 → 108 (SQL Server). 100,000 rows on
+Postgres now take 5.5 s; there is no "before" figure, because the old check would have run for many minutes.
 
-p99 (100 samples) at 1 row: 54 → 34, 108 → 88, 292 → 187. The "before" figures for the last two rows are
-single runs. First load in a fresh process, 1 row: 122 → 86, 375 → 250, 436 → 368. Peak memory is about
-level, except SQL Server at 10,000 rows (130 → 192 MB, over 7 loads rather than 1).
+p99 (100 samples) at 1 row: 54 → 29, 108 → 76, 292 → 186. The "before" figures for the last two rows are
+single runs. First load in a fresh process, 1 row: 122 → 62, 375 → 207, 436 → 323. Peak memory is about
+level, except SQL Server at 10,000 rows (130 → 168 MB, over more loads than the "before" run).
 
 ## Where the time goes, by dataset shape
 
@@ -31,17 +33,31 @@ autosql's own inference, conversion and overhead.
 
 | Shape | Postgres: total = staging + insert + merge + catalog + CPU | MySQL | SQL Server |
 |---|---|---|---|
-| 1 x 8 | 27 = 13 + 2 + 4 + 9 + 0 | 70 = 58 + 1 + 1 + 6 + 1 | 97 = 32 + 4 + 14 + 21 + 23 |
-| 1 x 60 | 53 = 14 + 2 + 5 + 33 + 0 | 86 = 67 + 2 + 2 + 11 + 3 | 216 = 34 + 7 + 81 + 42 + 26 |
-| 100 x 8 | 28 = 13 + 4 + 4 + 7 + 0 | 80 = 63 + 3 + 3 + 6 + 4 | 109 = 30 + 6 + 14 + 31 + 26 |
-| 100 x 60 | 75 = 16 + 11 + 18 + 21 + 7 | 120 = 70 + 15 + 5 + 15 + 15 | 233 = 32 + 16 + 50 + 80 + 32 |
-| 5,000 x 8 | 359 = 23 + 139 + 145 + 15 + 37 | 480 = 77 + 243 + 99 + 34 + 41 | 458 = 28 + 186 + 81 + 95 + 63 |
-| 5,000 x 8, all text | 418 = 18 + 124 + 184 + 16 + 75 | 584 = 76 + 243 + 134 + 51 + 90 | 517 = 28 + 190 + 92 + 104 + 105 |
-| 5,000 x 8, distinct timestamps | 533 = 25 + 151 + 231 + 22 + 105 | 746 = 88 + 250 + 103 + 75 + 226 | 711 = 34 + 217 + 98 + 254 + 135 |
-| 2,000 x 60 | 605 = 28 + 127 + 322 + 45 + 89 | 718 = 100 + 317 + 111 + 95 + 102 | 924 = 31 + 235 + 105 + 413 + 126 |
-| 2,000 x 8, long text | 394 = 29 + 237 + 88 + 14 + 12 | 821 = 181 + 505 + 91 + 21 + 15 | 835 = 29 + 519 + 131 + 97 + 54 |
+| 1 x 8 | 23 = 13 + 2 + 2 + 5 + 1 | 62 = 54 + 2 + 2 + 4 + 1 | 67 = 24 + 4 + 16 + 5 + 18 |
+| 1 x 60 | 29 = 13 + 2 + 2 + 11 + 2 | 70 = 60 + 2 + 2 + 4 + 2 | 104 = 27 + 7 + 40 + 8 + 20 |
+| 100 x 8 | 25 = 12 + 3 + 2 + 5 + 3 | 64 = 52 + 3 + 2 + 3 + 4 | 73 = 24 + 6 + 16 + 5 + 21 |
+| 100 x 60 | 62 = 17 + 14 + 8 + 10 + 12 | 103 = 63 + 15 + 5 + 4 + 16 | 118 = 28 + 16 + 34 + 7 + 31 |
+| 5,000 x 8 | 286 = 20 + 136 + 81 + 7 + 40 | 417 = 60 + 231 + 45 + 3 + 44 | 373 = 26 + 190 + 81 + 5 + 66 |
+| 5,000 x 8, all text | 354 = 20 + 118 + 122 + 7 + 83 | 447 = 60 + 244 + 63 + 4 + 81 | 414 = 24 + 186 + 88 + 5 + 104 |
+| 5,000 x 8, distinct timestamps | 410 = 20 + 127 + 93 + 7 + 165 | 708 = 61 + 244 + 94 + 4 + 309 | 503 = 24 + 201 + 87 + 5 + 186 |
+| 2,000 x 60 | 398 = 21 + 125 + 121 + 12 + 120 | 596 = 74 + 307 + 97 + 4 + 130 | 484 = 26 + 227 + 63 + 8 + 147 |
+| 2,000 x 8, long text | 307 = 25 + 193 + 52 + 7 + 25 | 573 = 113 + 401 + 34 + 3 + 16 | 731 = 26 + 498 + 139 + 5 + 48 |
 
 Stages are separate medians, so they don't add up exactly. Large shapes are 3-5 samples.
+
+## Tables without a key
+
+`autoSQL` looks for rows that such a table already has. Median ms for 1,000 rows into a 100,000-row table with a time column:
+
+| Load | Postgres | MySQL | SQL Server |
+|---|---|---|---|
+| Plain insert (`insertType: 'INSERT'`) | 74 | 140 | 121 |
+| New rows | 77 | 156 | 470 |
+| Rows sent again | 69 | 139 | 778 |
+| Rows sent again, all 100,000 with the same time | 344 | 1,563 | 7,520 |
+
+The last row is the worst case, because every stored row has to be compared. If most rows share one time, pass a
+`primaryKey`, or use `insertType: 'INSERT'` where nothing is sent twice.
 
 ## The bound
 
@@ -51,18 +67,18 @@ commit alone and the retry would store the rows twice.
 
 | 1 row | 9 x round trip | + server work | = floor | autosql |
 |---|---|---|---|---|
-| Postgres | 9 x 1.1 = 10 | 13 | 23 | 26 |
-| MySQL | 9 x 1 = 9 | 50, nearly all durable staging DDL | 59 | 67 |
-| SQL Server | 9 x 3.8 = 34 | 41 | 75 | 91 |
+| Postgres | 9 x 1.1 = 10 | 12 | 22 | 23 |
+| MySQL | 9 x 1.3 = 12 | 49, nearly all durable staging DDL | 61 | 59 |
+| SQL Server | 9 x 2.6 = 23 | 43 | 66 | 73 |
 
 - **Small loads are bound by round trips and staging DDL.** Going lower needs a different staging design
   (session temporary tables, or a reused staging table), which has not been tried. `useStagingInsert: false`
-  skips staging (8 ms on MySQL, 11 ms on Postgres for 1 row) but gives up the staged merge.
-- **Large loads are bound by the server.** At 10,000 rows on Postgres, inserting into staging (294 ms) and
-  merging (344 ms) are 97% of the 656 ms floor, and autosql is within about 5% of it.
-- **MySQL and SQL Server keep a 13-65% gap**, mostly the unique-conflict check and per-value conversion.
+  skips staging (12 ms on MySQL, 10 ms on Postgres for 1 row) but gives up the staged merge.
+- **Large loads are bound by the server.** At 10,000 rows on Postgres, inserting into staging (258 ms) and
+  merging (244 ms) are 95% of the 527 ms floor.
+- **From 1,000 rows, autosql adds 10-30% to the floor**, mostly type inference and per-value conversion.
 - **Avoid `useStagingInsert: false` for wide rows on SQL Server.** Past 2,098 values per statement (100 rows x 21
-  columns) each value is inlined: 100 rows x 30 columns takes ~9 s, as it did before. Lower `insertStack`, or
+  columns) each value is inlined: 100 rows x 30 columns takes 2.6 s, against 0.1 s with staging. Lower `insertStack`, or
   use the staged default.
 - **This is the floor for the default statement sequence, not for the hardware.** `bulkLoad: true` and a
   larger `insertStack` lower it; both stay opt-in.

@@ -4,6 +4,7 @@ import type { KeySource } from "../config/types";
 export class LoadReport {
     readonly warnings: string[] = [];
     rejectedRows = 0;
+    repeatedRows = 0;
     keySource: KeySource = "none";
 
     warn(message: string): void {
@@ -11,7 +12,7 @@ export class LoadReport {
         if (!this.warnings.includes(message)) this.warnings.push(message);
     }
 
-    summary(): { warnings: string[]; rejectedRows: number; keySource: KeySource } {
-        return { warnings: [...this.warnings], rejectedRows: this.rejectedRows, keySource: this.keySource };
+    summary(): { warnings: string[]; rejectedRows: number; repeatedRows: number; keySource: KeySource } {
+        return { warnings: [...this.warnings], rejectedRows: this.rejectedRows, repeatedRows: this.repeatedRows, keySource: this.keySource };
     }
 }

@@ -44,7 +44,7 @@ export const inputValuesSuite = (config: DatabaseConfig) => describe(`input valu
     afterEach(async () => { await Promise.all(opened.splice(1).map(d => d.closeConnection())); });
     afterAll(async () => { await drop(); await Promise.all(opened.map(d => d.closeConnection())); });
 
-    describe.each(PATHS)("%s", (_label, options, load) => {
+    describe.each(PATHS)("%s", (label, options, load) => {
         const ok = async (rows: DataRow[], extra: Partial<DatabaseConfig> = {}) => {
             const r = await load(await open({ ...options, ...extra }), rows);
             expect(r.error).toBeUndefined();
@@ -122,6 +122,22 @@ export const inputValuesSuite = (config: DatabaseConfig) => describe(`input valu
             await ok(withIds([{ city: "A" }, { city: "B" }, { city: "C" }], "addr"));
             const rows = await run(`SELECT addr FROM ${ref} ORDER BY id`);
             expect(rows.map(r => typeof r.addr === "string" ? JSON.parse(r.addr) : r.addr)).toEqual([{ city: "A" }, { city: "B" }, { city: "C" }]);
+        });
+
+        test("later loads store nested objects and lists as JSON too", async () => {
+            const nested = [{ id: 1, addr: { city: "A" }, list: [1, 2] }, { id: 2, addr: { city: "B" }, list: [3] }];
+            await ok(nested);
+            await ok([{ id: 3, addr: { city: "a much longer city name" }, list: [{ a: 1 }, 5, 6, 7, 8, 9] }]);
+            const rows = await run(`SELECT addr, list FROM ${ref} WHERE id = 3`);
+            const parse = (v: unknown) => typeof v === "string" ? JSON.parse(v) : v;
+            expect([rows[0].addr, rows[0].list].map(parse)).toEqual([{ city: "a much longer city name" }, [{ a: 1 }, 5, 6, 7, 8, 9]]);
+        });
+
+        test("an object too long for a text column fails, and is never stored as [object Object]", async () => {
+            await ok([{ id: 1, note: "short" }]);
+            const r = await load(await open(options), [{ id: 2, note: { was: "text", now: "an object that is longer" } }]);
+            expect(r.success).toBe(label === "stream");
+            expect((await run(`SELECT note FROM ${ref}`)).map(r => String(r.note)).join()).not.toContain("[object");
         });
 
         test("a small first id doesn't stop larger ones later", async () => {

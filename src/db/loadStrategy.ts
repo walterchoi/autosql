@@ -8,6 +8,7 @@ import { buildKeyCollisionQuery } from "../helpers/keyCollision";
 import { getTempTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { prepareAbsentFields } from "../helpers/absentFields";
+import { findRepeatColumn } from "../helpers/repeatedRows";
 import { createLoadStagingPrefix } from "../helpers/stagingNames";
 
 export async function assertNoKeyCollision(db: Database, table: string, stagingTable: string, header: MetadataHeader, comparisons?: KeyComparisons): Promise<void> {
@@ -25,6 +26,8 @@ export interface LoadContext {
     insertInput: InsertInput[];
     table: string;
     label: string;
+    /** Only for a load that sends all its rows at once: a later chunk could repeat an earlier one's rows on purpose. */
+    leaveOutRepeats?: boolean;
 }
 
 export interface LoadStrategy {
@@ -50,7 +53,8 @@ export class RowStoreLoadStrategy implements LoadStrategy {
         const input = ctx.insertInput.map(i => {
             const header = i.comparedMetaData?.updatedMetaData ?? i.metaData;
             const { data, absentColumns } = prepareAbsentFields(i.data, header, i.insertType ?? config.insertType ?? DEFAULTS.insertType, config);
-            return { ...i, data, absentColumns, stagingPrefix };
+            const repeatColumn = ctx.leaveOutRepeats ? findRepeatColumn(i, config) ?? undefined : undefined;
+            return { ...i, data, absentColumns, stagingPrefix, repeatColumn };
         });
         const results = await this.loadStaged(input, ctx);
         // Only after a success: on a dead connection the lookup would retry for seconds.

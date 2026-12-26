@@ -3,6 +3,7 @@ import type { Database } from "./database";
 import type { InsertInput, MetadataHeader, QueryResult, AlterTableChanges } from "../config/types";
 import { getHistoryTableName, throwIfFailedResults } from "../helpers/utilities";
 import { writtenColumns } from "../helpers/mergeGroup";
+import { keysOf } from "../helpers/chooseKey";
 import {
     bootstrapSchemaHistoryTable,
     recordMigrationStart,
@@ -41,7 +42,7 @@ export class HistoryCoordinator {
         const eligibleInputs = uniqueTables.filter(table => historyTables.includes(table));
         if (eligibleInputs.length == 0) { return []; }
 
-        return Promise.all(
+        const historyInputs = await Promise.all(
             eligibleInputs.map(async (table) => {
               const matchingInput = insertInput.find(i => i.table === table);
               const historyName = getHistoryTableName(table, matchingInput?.historyTableSuffix);
@@ -54,6 +55,10 @@ export class HistoryCoordinator {
               const currentMetaData = currentStatus.currentMetaData;
               const currentHistoryMetaData = historyStatus.currentMetaData;
 
+              if (currentMetaData && keysOf(currentMetaData).length === 0) {
+                this.db.warn(`History is not kept for '${table}': it has no primary key, so its rows are never updated.`);
+                return null;
+              }
               if (!currentMetaData) {
                 throw new Error(`Could not find structure of ${table} for history table creation`);
               }
@@ -89,6 +94,7 @@ export class HistoryCoordinator {
               };
             })
         );
+        return historyInputs.filter(input => input !== null);
     }
 
     async insertHistory(insertInput: InsertInput[]): Promise<QueryResult[]> {

@@ -31,8 +31,9 @@ export const guessedKeysSuite = (config: DatabaseConfig) => describe(`guessed ke
         expect(Object.keys(r.metaData).filter(c => r.metaData[c].primary)).toEqual(["order_id"]);
     });
 
-    test("updating on a guessed key that names something else is reported, unless the caller confirms it", async () => {
-        await load([{ customer_id: 1, status: "new" }, { customer_id: 2, status: "new" }]);
+    test("updating on an old guessed key that names something else is reported, unless the caller confirms it", async () => {
+        // As 3.x would have keyed it.
+        await load([{ customer_id: 1, status: "new" }, { customer_id: 2, status: "new" }], ["customer_id"]);
         expect(await key()).toEqual(["customer_id"]);
         const guessed = await load([{ customer_id: 1, status: "paid" }]);
         expect(guessed.warnings.join()).toMatch(/customer_id replace each other[\s\S]*primaryKey/);

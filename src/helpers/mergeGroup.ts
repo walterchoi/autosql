@@ -3,6 +3,7 @@ import type { DatabaseConfig, DataRow, InsertInput, QueryInput, QueryWithParams 
 import { escapeIdentifier } from "../db/utils/escape";
 import { insertColumns, primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import { ABSENT_MARKER } from "./absentFields";
+import { buildInsertNewRowsQuery } from "./repeatedRows";
 import { getTempTableName } from "./utilities";
 
 /** Copies stored values into the gaps in staging, and locks those rows so another load can't change them before the merge. */
@@ -41,7 +42,8 @@ export function buildMergeGroup(db: Database, input: InsertInput, historyInput?:
     const group: QueryInput[] = [];
     if (input.absentColumns?.length) group.push(buildFillAbsentQuery(input, db.getConfig(), pkFilter));
     if (historyInput) group.push(db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));
-    group.push(db.getInsertFromStagingQuery(input, undefined, undefined, pkFilter));
+    if (input.repeatColumn !== undefined) group.push(buildInsertNewRowsQuery(input, input.repeatColumn, db.getConfig()));
+    else group.push(db.getInsertFromStagingQuery(input, undefined, undefined, pkFilter));
     return group;
 }
 

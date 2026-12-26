@@ -7,8 +7,8 @@
 
 ### ⚠️ Behavior changes
 - **`inferUnique` now defaults to `false`.** autosql no longer adds a `UNIQUE` constraint to every column whose values
-  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row. The
-  primary key is chosen as before, and existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
+  happened to differ in the first load. Those constraints made later loads fail or, on MySQL, overwrite another row.
+  Existing tables keep their constraints. Set `inferUnique: true` for the old behaviour.
 - **A row only ever updates the row with its own primary key.** On MySQL, a new row that shared any other unique value with
   a stored row overwrote it. On Postgres, a load without a key silently dropped such rows. Both now fail with the
   database's duplicate-key error, or go to `rejectedRowsTable` if you set one, as SQL Server already did. **Loads that
@@ -30,9 +30,21 @@
   key later. Its driver returns `BIGINT` values as text (`'1'`). An existing key that is too small now fails with the steps
   to widen it.
 - **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
-- **The guessed key of a new table is better.** `id` or the table's own id (`order_id` or `orderId` in `orders`) wins, whatever
-  the column order. An amount, quantity or time is never the key by itself. A later load uses the table's key instead of
-  guessing again, and warns if it updates rows on a guessed key that seems to identify something else. Existing keys stay.
+- **A new table gets a guessed key only if a column surely identifies a row:** `id`, the table's own id (`order_id` or
+  `orderId` in `orders`), or `uuid`/`guid`/`sid`/`uid`. What that id depends on joins it: an owner's id (`account_id`,
+  `tenant_id`), the parent's id in a child table (`order_id` in `order_lines`), a line number or line id (`order_id` +
+  `line_no`), and the id of a shop or place with one value throughout the first load. Other guesses, such as `customer_id`
+  in `orders` or `date` + `campaign`, overwrote rows. **Such a table now has no key: a corrected row is added beside the old one**, and `warnings` suggests the key to
+  pass. `autoSQL` leaves out exact repeats of stored rows that have their own id or a time of day (`repeatedRows`); chunks
+  and streams don't. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
+- **`primaryKey: []` now means no key.** It was treated as unset, so autosql still guessed one. Leave it out if you want the
+  guess. A table that already has a key keeps it, with a warning.
+- **Nested tables link to their parent by name.** With `addNested`, a parent's `id` is now stored as `order_id` in
+  `orders_items`, where it used to be stored as `id`, over the item's own. The key is the parent's plus the item's own id or
+  line number. A nested table from 3.x keeps working while its items have no `id`. If they have one, the load fails and asks
+  you to drop that table and load it again.
+- **`autoSplit` refuses a table without a key**, because its parts couldn't be joined again. History is skipped for one, with
+  a warning, where it used to fail the load.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
   a new one of the same shape, so old `city` values became `town` values. It no longer guesses: the old column keeps its
   data. `preview()` reports the new column instead of a rename.
@@ -81,10 +93,22 @@
   columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
   fraction, where `10:00:00.75` used to be rounded up to the next second.
 - **`'\N'` was read as null but stored as text.** It is now stored as null.
+- **Nested items lost their own `id`**, and items of one parent then replaced each other: of three orders with two items each,
+  MySQL kept three items and reported success, and Postgres failed. **Such nested tables need reloading.**
+- **`autoSQLChunked` loaded nested items from the first chunk only.** From the second on, it sent the parent rows to the
+  nested table instead, so the load failed, or stored rows without the items' values if those columns allowed null.
+- **A caller's `primaryKey` could gain an extra column.** `['day', 'campaign']` also took in `channel`, although the first two
+  were already unique, so a corrected `channel` was stored as a new row. Columns are now added only when they are needed.
+- **The load that added or widened a key with `updatePrimaryKey` didn't use it yet**, so it failed on rows already stored.
+- **SQL Server updated other rows when a load left out part of the key.** With the key `account_id` + `order_id`, a load of
+  only `order_id` changed that order in every account. Such a load now fails on every database and names the column.
+- **MySQL lost the primary key when a key change failed.** The old key now stays.
 - **`runAudit` stored MySQL times in the host's time zone**, not UTC, and its warning said a failed load had succeeded.
 - **The `booleanColumns` error and a JSON warning quoted row values.** They now give the row number or the cause only.
 - **JavaScript `Date` values failed to load.**
 - **A nested object failed the load**, because autosql tried to index its JSON column. JSON is never a key candidate now.
+- **SQL Server stored nested objects as `[object Object]` from the second load on**, and so did any database for an object
+  going into a text column. **Such rows need reloading.** They are now stored as JSON, and one too long for its column fails. A list in a text column is `[1,2]` instead of `1,2`.
 - **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
 - **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
 - **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because

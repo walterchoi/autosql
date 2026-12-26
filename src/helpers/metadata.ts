@@ -445,7 +445,7 @@ export function hasFraction(value: unknown): boolean {
     return value instanceof Date ? value.getTime() % 1000 !== 0 : typeof value === "string" && /:\d{2}\.\d*[1-9]/.test(value);
 }
 
-export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string) : Promise<MetadataHeader> {
+export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string, isParentKey = false) : Promise<MetadataHeader> {
     try {
         let validatedConfig: DatabaseConfig;
         let dbInstance: Database | undefined;
@@ -486,6 +486,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
                 excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
                 minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
                 table,
+                isParentKey,
             })
         } else {
             metaData = headers
@@ -717,6 +718,11 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
         updatedMetaData,
         untouched
     };
+}
+
+/** For the load that makes the change: it must merge on the key the table is about to have. */
+export function applyKeyChange(compared: { changes: AlterTableChanges; updatedMetaData: MetadataHeader }, config: DatabaseConfig): void {
+    if (config.updatePrimaryKey && !config.safeMode) applyPendingPrimaryKeyFlags(compared.updatedMetaData, compared.changes.primaryKeyChanges);
 }
 
 /** Mutates its input. Call ONLY when the PK ALTER is really being applied; `compareMetaData` explains why. */

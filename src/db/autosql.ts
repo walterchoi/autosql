@@ -4,7 +4,7 @@ import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
+import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
 import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError } from "../errors";
@@ -18,7 +18,9 @@ import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHea
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
-import { fitToTable } from "../helpers/fitToTable";
+import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
+import { keyNestedRows, keysOf, withKey } from "../helpers/chooseKey";
+import { linkColumns, linkRows, type NestedRows } from "../helpers/nestedRows";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -245,9 +247,9 @@ export class AutoSQLHandler {
                 const { currentMetaData, tableExists: exists } = await this.fetchTableMetadata(table);
                 tableExists = exists;
 
+                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig(), undefined, table);
                 // The surrogate key must match the existing table, which is only known at this point.
                 updatedMetadata = applySurrogateKey(updatedMetadata, currentMetaData, this.db.getConfig());
-                if (inferredHere) updatedMetadata = fitToTable(restrictInferredUniques(updatedMetadata, currentMetaData, this.db.getConfig()), data ?? [], currentMetaData, this.db.getConfig());
 
                 if (currentMetaData) {
                     const { changes, updatedMetaData: mergedMetadata } = compareMetaData(
@@ -263,7 +265,7 @@ export class AutoSQLHandler {
             }
             else if(isMetadataHeader(currentMetaDataOrTableChanges)) {
                 this.db.log("Comparing metadata for changes...");
-                if (inferredHere) newMetaData = restrictInferredUniques(newMetaData, currentMetaDataOrTableChanges, this.db.getConfig());
+                if (inferredHere) newMetaData = fitToTable(restrictInferredUniques(newMetaData, currentMetaDataOrTableChanges, this.db.getConfig()), data ?? [], currentMetaDataOrTableChanges, this.db.getConfig(), undefined, table);
                 const { changes, updatedMetaData: mergedMetadata } = compareMetaData(currentMetaDataOrTableChanges, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
                 tableChanges = changes;
                 updatedMetadata = mergedMetadata;
@@ -379,14 +381,18 @@ export class AutoSQLHandler {
             } else {
                 parsedSplitMetadata = { [table]: rawSplitMetadata as MetadataHeader };
             }
-            const newGroupedByTable = organizeSplitTable(table, metaData, parsedSplitMetadata, this.db.getDialectConfig())
+            // The unsplit table doesn't exist, so the key in metaData was guessed again and may not be the one the parts have.
+            const liveKey = Object.values(parsedSplitMetadata).map(keysOf).find(found => found.length > 0);
+            const keys = liveKey ?? keysOf(metaData);
+            if (keys.length === 0) throw new Error(`'${table}' is too wide for one table, and autoSplit needs a primary key to join its parts again. No column surely identifies a row, so pass primaryKey.`);
+            const newGroupedByTable = organizeSplitTable(table, withKey(metaData, keys), parsedSplitMetadata, this.db.getDialectConfig())
             const newGroupedData = organizeSplitData(data, newGroupedByTable)
             const transformedData = await Promise.all(
                 Object.keys(newGroupedByTable).map(async (tableName) => {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, undefined, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig());
+                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -461,9 +467,9 @@ export class AutoSQLHandler {
         return insertStatements;
     }
 
-    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions) {
+    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions, nested?: { existing: MetadataHeader | null; isList: boolean }) {
         // N1: `existingSchema` must carry the managed columns, or the timestamp step below re-adds them.
-        const currentMetaData = options?.existingSchema
+        const currentMetaData = nested ? nested.existing : options?.existingSchema
             ?? (await this.fetchTableMetadata(table)).currentMetaData;
 
         // A-4: `assumeSchema` is authoritative, so declaring every column skips per-value inference.
@@ -472,6 +478,7 @@ export class AutoSQLHandler {
         if (assumeSchema && Object.keys(assumeSchema).length > 0) {
             const provided = fillColumnDefaults(assumeSchema);
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
+                if (currentMetaData) assertKeySupplied(provided, currentMetaData, table);
                 newMetaData = provided;
             } else {
                 const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
@@ -479,13 +486,14 @@ export class AutoSQLHandler {
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
+            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
+            if (nested && primaryKey && primaryKey.length > 0) newMetaData = keyNestedRows(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table, nested.isList);
             newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
         const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
         const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
         const report = this.db.getReport();
-        if (report) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
+        if (report && !nested) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
         // Sticky to the existing table, so re-ingestion stays idempotent.
         newMetaData = applySurrogateKey(newMetaData, currentMetaData, this.db.getConfig());
         this.db.updateTableMetadata(table, newMetaData, "metaData");
@@ -496,6 +504,7 @@ export class AutoSQLHandler {
 
         if (currentMetaData) {
             initialComparedMetaData  = compareMetaData(currentMetaData, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
+            applyKeyChange(initialComparedMetaData, this.db.getConfig());
             changes = initialComparedMetaData .changes;
             mergedMetaData = initialComparedMetaData.updatedMetaData;
             this.db.updateTableMetadata(table, mergedMetaData, "metaData");
@@ -711,46 +720,30 @@ export class AutoSQLHandler {
             return []
         }
         const nestedInputs: InsertInput[] = [];
-        const nestedMap: Record<string, DataRow[]> = {};
-        const primaryMap: Record<string, string[]> = {};
+        const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[] }>();
 
-        for (const input of inputs) {
-          const { table, data, metaData } = input;
-          const primaryKeys = Object.keys(metaData).filter(k => metaData[k].primary);
-      
-          for (const row of data) {
-            for (const [key, value] of Object.entries<unknown>(row)) {
-                const nestedTable = `${table}_${key}`;
-                if(!this.db.getConfig().nestedTables?.includes(nestedTable)) { continue; }
-              if (value && typeof value === "object") {
-
-                const nestedObjects: DataRow[] = Array.isArray(value)
-                    ? value.filter((v: unknown): v is DataRow => typeof v === "object" && !Array.isArray(v))
-                    : [value];
-                
-                for (const nested of nestedObjects) {
-                    const newRow = {
-                      ...nested,
-                      ...Object.fromEntries(primaryKeys.map(pk => [pk, row[pk]]))
-                    };
-                
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key may not exist yet
-                    if (!nestedMap[nestedTable]) {
-                        nestedMap[nestedTable] = [];
-                    }
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key may not exist yet
-                    if(!primaryMap[nestedTable]) {
-                        primaryMap[nestedTable] = primaryKeys
-                    }
-                    nestedMap[nestedTable].push(newRow);
+        for (const { table, data, metaData } of inputs) {
+            const parentKey = keysOf(metaData);
+            for (const parent of data) {
+                for (const [key, value] of Object.entries<unknown>(parent)) {
+                    const nestedTable = `${table}_${key}`;
+                    if (!value || typeof value !== "object" || !this.db.getConfig().nestedTables?.includes(nestedTable)) continue;
+                    const items = (Array.isArray(value) ? value : [value]).filter((v: unknown): v is DataRow => typeof v === "object" && v !== null && !Array.isArray(v));
+                    if (items.length === 0) continue;
+                    const nested = found.get(nestedTable) ?? { parentTable: table, parentKey, isList: false, rows: [] };
+                    nested.isList ||= Array.isArray(value);
+                    for (const item of items) nested.rows.push({ item, parent });
+                    found.set(nestedTable, nested);
                 }
-              }
             }
-          }
         }
-      
-        for (const [nestedTable, nestedRows] of Object.entries(nestedMap)) {
-            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, primaryMap[nestedTable]);
+
+        for (const [nestedTable, { parentTable, parentKey, isList, rows }] of found) {
+            if (parentKey.length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
+            const existing = (await this.fetchTableMetadata(nestedTable)).currentMetaData;
+            const links = linkColumns(parentTable, parentKey, nestedTable, rows, existing);
+            const nestedRows = linkRows(rows, links);
+            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? Object.values(links) : undefined, undefined, { existing, isList });
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {
                 comparedMetaData = compareMetaData(currentMetaData || null, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
@@ -857,7 +850,7 @@ export class AutoSQLHandler {
             }
 
             const tLoad = perf();
-            const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL' });
+            const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL', leaveOutRepeats: true });
             phases.load = perf() - tLoad;
 
             const affectedRows = insertResults.reduce((sum, res) => sum + (res.affectedRows || 0), 0);
@@ -961,6 +954,7 @@ export class AutoSQLHandler {
                         const tPrepare = perf();
                         chunkInsertInput = await this.prepareInsertData(table, chunk, schema, primaryKey);
                         const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                        lockedInsertInput = chunkInsertInput;
                         chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
                         phases.prepare = perf() - tPrepare;
                         const tConfigure = perf();
@@ -969,7 +963,6 @@ export class AutoSQLHandler {
                     } finally {
                         if (useSchemaLock) await this.db.releaseSchemaLock(table);
                     }
-                    lockedInsertInput = chunkInsertInput;
                 } else {
                     // The first chunk's types may not hold later values: ids 1..100 infer tinyint, then 128 overflows.
                     const lockedMeta = lockedInsertInput[0].metaData;
@@ -1008,6 +1001,18 @@ export class AutoSQLHandler {
                     chunkInsertInput = lockedInsertInput.map((input, i) => i === 0 && absent.length > 0
                         ? { ...input, data: chunk, metaData: withoutColumns(input.metaData, absent), comparedMetaData: undefined }
                         : { ...input, data: chunk });
+
+                    // Nested rows are taken from each chunk: their table can be new, or need other columns.
+                    if (config.addNested) {
+                        if (useSchemaLock) await this.db.acquireSchemaLock(table, lockTimeout);
+                        try {
+                            const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                            if (nestedInputs.length > 0) await this.configureTables(nestedInputs);
+                            chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
+                        } finally {
+                            if (useSchemaLock) await this.db.releaseSchemaLock(table);
+                        }
+                    }
                 }
 
                 const tLoad = perf();
