@@ -1,7 +1,7 @@
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import { chooseKey, keysOf, withKey } from "./chooseKey";
-import { isStrongKey } from "./keyNames";
+import { identifiesRow } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
 
@@ -40,7 +40,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         config.logger?.warn?.(`${empty.map(key => `"${key}"`).join(" and ")} ${empty.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but some rows have no value for it, and a key can't be empty. If it doesn't identify a row, create the table again with the right primaryKey.`);
     }
     // dwh_created_at marks a table autosql made, whose key it may have guessed.
-    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && keys.length > 0 && !keys.some(key => existing[key].autoIncrement || isStrongKey(key, table))) {
+    if ("dwh_created_at" in existing && config.insertType !== "INSERT" && keys.length > 0 && !keys.some(key => existing[key].autoIncrement) && !identifiesRow(keys, table)) {
         config.logger?.warn?.(`Rows with the same ${keys.join(" + ")} replace each other in '${table ?? "this table"}'. If you didn't choose that key, autosql guessed it, and nothing in its name says it identifies a row. Pass primaryKey to confirm or correct it.`);
     }
     // One load can't show that the table's key is wrong, so it isn't guessed again.
@@ -48,7 +48,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     if (!config.updatePrimaryKey || keys.length === 0) return withKey(kept, keys);
     if (trustGuess) return kept;
     // A key that already identifies a row stays, and so does one that autosql didn't make: somebody chose it.
-    const settled = !("dwh_created_at" in existing) || keys.some(key => isStrongKey(key, table));
+    const settled = !("dwh_created_at" in existing) || identifiesRow(keys, table);
     return withKey(kept, settled ? keys : [...keys, ...chooseKey(kept, data, config, table, true)]);
 }
 

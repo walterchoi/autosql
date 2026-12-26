@@ -1,7 +1,7 @@
 import { DEFAULTS } from "../config/defaults";
 import type { MetadataHeader, ColumnDefinition, DatabaseConfig, DataRow } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { isIdName, isMeasure, isStrongKey } from "./keyNames";
+import { isIdName, isLineNumber, isMeasure, isStrongKey } from "./keyNames";
 import { generateCombinations, isCombinationUnique } from "../helpers/utilities";
 
 function surrogateColumnDefinition(): ColumnDefinition {
@@ -212,7 +212,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             // merely looks unique in this batch (a metric, a row-level id).
             const singleKeyFallback = (): string[] | null => {
                 if (potentialPrimaryKeys.length === 0) return null;
-                const candidates = potentialPrimaryKeys.filter(key => !isMeasure(key, headers[key]));
+                const candidates = potentialPrimaryKeys.filter(key => !isMeasure(key, headers[key]) && !isLineNumber(key));
                 const key = candidates.find(name => isStrongKey(name, inferenceOptions?.table))
                     ?? candidates.find(isIdName)
                     ?? candidates.reduce<string | undefined>((best, name) => best === undefined || name.length < best.length ? name : best, undefined);

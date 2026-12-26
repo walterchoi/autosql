@@ -2,6 +2,7 @@ import { Database } from "../utils/testConfig";
 import type { DatabaseConfig, DataRow } from "../../src/config/types";
 import { KEY_SHAPES, rows, type KeyShape } from "../fixtures/keyShapes";
 import { HELD_OUT_SHAPES, KNOWN_GAPS } from "../fixtures/keyShapesHeldOut";
+import { CHILD_GAPS, CHILD_SHAPES, HELD_OUT_CHILD_SHAPES } from "../fixtures/childShapes";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const text = (value: unknown) => value instanceof Date ? `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
@@ -55,17 +56,21 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         const columns = [...new Set([...shape.first, ...shape.second].flatMap(Object.keys))];
         return compare(expected, await stored(shape.table), columns);
     };
-    test.each([...KEY_SHAPES, ...HELD_OUT_SHAPES].map(s => [s.name, s] as const))("no row is lost: %s", async (_name, shape) => {
+    test.each([...KEY_SHAPES, ...HELD_OUT_SHAPES, ...HELD_OUT_CHILD_SHAPES].map(s => [s.name, s] as const))("no row is lost: %s", async (_name, shape) => {
         expect((await play(shape)).lost).toBe(0);
     });
     test("no row is lost when key changes are allowed either", async () => {
         const keyed = await connect({ updatePrimaryKey: true });
-        for (const shape of [...KEY_SHAPES, ...HELD_OUT_SHAPES]) expect([shape.name, (await play(shape, keyed)).lost]).toEqual([shape.name, 0]);
+        for (const shape of [...KEY_SHAPES, ...HELD_OUT_SHAPES, ...CHILD_SHAPES, ...HELD_OUT_CHILD_SHAPES]) expect([shape.name, (await play(shape, keyed)).lost]).toEqual([shape.name, 0]);
     });
     test.each(KEY_SHAPES.filter(s => ["order status changes", "amounts beside orderId", "customers move city"].includes(s.name)).map(s => [s.name, s] as const))("a strong key still updates: %s", async (_name, shape) => {
         expect(await play(shape)).toEqual({ lost: 0, extra: 0 });
     });
-    test.each(KNOWN_GAPS.map(s => [s.name, s] as const))("known gap, rows are still overwritten: %s", async (_name, shape) => {
+    test.each(CHILD_SHAPES.map(s => [s.name, s] as const))("child tables are keyed on what identifies a row: %s", async (_name, shape) => {
+        expect(await play(shape)).toEqual({ lost: 0, extra: 0 });
+        expect(await key(shape.table)).toBe(shape.key);
+    });
+    test.each([...KNOWN_GAPS, ...CHILD_GAPS].map(s => [s.name, s] as const))("known gap, rows are still overwritten: %s", async (_name, shape) => {
         expect((await play(shape)).lost).toBeGreaterThan(0);
     });
 
@@ -90,14 +95,14 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
     });
     test("an empty value in a key column is explained", async () => {
         await drop("tasks");
-        ok(await db.autoSQL("tasks", [{ task_id: 1, parent_id: 7, title: "a" }]));
-        expect(await key("tasks")).toBe("parent_id+task_id");
-        const r = await db.autoSQL("tasks", [{ task_id: 2, parent_id: null, title: "b" }]);
+        ok(await db.autoSQL("tasks", [{ task_id: 1, shop_id: 7, title: "a" }]));
+        expect(await key("tasks")).toBe("shop_id+task_id");
+        const r = await db.autoSQL("tasks", [{ task_id: 2, shop_id: null, title: "b" }]);
         expect(r.success).toBe(false);
-        expect(r.error).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
-        const some = await db.autoSQL("tasks", [{ task_id: 2, parent_id: null, title: "b" }, { task_id: 3, parent_id: 1, title: "c" }]);
+        expect(r.error).toMatch(/"shop_id" is part of the primary key of 'tasks'/);
+        const some = await db.autoSQL("tasks", [{ task_id: 2, shop_id: null, title: "b" }, { task_id: 3, shop_id: 1, title: "c" }]);
         expect(some.success).toBe(false);
-        expect(some.warnings.join()).toMatch(/"parent_id" is part of the primary key of 'tasks'/);
+        expect(some.warnings.join()).toMatch(/"shop_id" is part of the primary key of 'tasks'/);
         expect((await stored("tasks")).length).toBe(1);
     });
     test.each(["chunked", "stream", "direct"])("a table without a key keeps every row: %s", async path => {
