@@ -1,7 +1,7 @@
 // mysql2 rejects `ssl: true`, so it must become `{}`; pg takes `true` as is (SDH-598).
 
 jest.mock("mysql2/promise", () => ({ createPool: jest.fn(() => ({ pool: { config: {} } })) }));
-jest.mock("pg", () => ({ Pool: jest.fn(() => ({ options: {} })) }));
+jest.mock("pg", () => ({ Pool: jest.fn(() => ({ options: {}, on: jest.fn() })) }));
 
 import mysql from "mysql2/promise";
 import pg from "pg";

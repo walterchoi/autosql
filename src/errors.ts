@@ -4,6 +4,18 @@ export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
 /** The caller's `signal` fired before the load was committed. */
 export const ABORTED = 'AUTOSQL_ABORTED';
 
+/** No connection within `connectTimeoutMs`. Nothing was sent, so the call is safe to repeat. */
+export const CONNECT_TIMEOUT = 'AUTOSQL_CONNECT_TIMEOUT';
+
+/** `cause` is the driver's own error. */
+export class ConnectTimeoutError extends Error {
+    readonly code = CONNECT_TIMEOUT;
+    constructor(ms: number, cause: unknown) {
+        super(`Could not connect to the database within ${ms} ms (connectTimeoutMs). Check the host, the port and any firewall in between.`, { cause });
+        this.name = 'ConnectTimeoutError';
+    }
+}
+
 export class LoadAbortedError extends Error {
     readonly code = ABORTED;
     constructor() {

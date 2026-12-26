@@ -66,6 +66,7 @@ Database.create({ ...config, ssl: true });
 Database.create({ ...config, ssl: { rejectUnauthorized: false } });
 ```
 
+- ⚠ **MySQL: add `verifyIdentity: true`** to the `ssl` object. Without it, `mysql2` checks that the certificate is trusted but not that it belongs to your `host`, so `ssl: true` accepts another server's valid certificate. It needs `host` to be a name on the certificate, not an IP address. Postgres and SQL Server always check this, unless verification is off.
 - Omit `ssl` (or `ssl: false`) → unchanged plaintext/driver-default behaviour.
 - Pick **one** encrypted path — a direct TLS connection **or** an SSH tunnel (`sshConfig`), not both.
 - Works on **all three dialects**. MySQL/Postgres receive `ssl` as the driver's `ssl` object; **SQL Server** maps it automatically onto the `mssql` driver's `encrypt` / `trustServerCertificate` / `cryptoCredentialsDetails` (custom CA, mutual TLS, SNI) options — so the same `{ ca, rejectUnauthorized }` config works everywhere.
@@ -93,6 +94,7 @@ into a namespace you control. The guarantees:
 - **Non-destructive by default.** With the defaults `deleteColumns: false` and `updatePrimaryKey: false`, AutoSQL issues no `DROP COLUMN`, no primary-key drop, and no `TRUNCATE` against your table — the only tables it drops are its own `temp_staging__*` staging tables. A blocked column-drop / PK-change is logged, not applied. (There is no `TRUNCATE` anywhere in AutoSQL.)
 - **No implicit schema creation.** `autoSQL()` assumes `config.schema` already exists — it does not run `CREATE SCHEMA`/`CREATE DATABASE`. A least-privilege user that can write inside a pre-created schema but has no `CREATE SCHEMA` privilege works fine. (Create the schema yourself first via the exported `createSchema()` only if you hold the privilege.)
 - **No `FILE` privilege needed by default.** The default load path is parameterised multi-row `INSERT`. `LOAD DATA LOCAL INFILE` (MySQL) / `COPY` (Postgres) run **only** when you opt into `bulkLoad: true`.
+- **`runQuery()` runs one statement at most, but isn't a sandbox.** It refuses text holding a second statement, and on Postgres the server does too. T-SQL needs no `;` between statements, so on SQL Server a second one can still get through. Never pass it SQL from someone you don't trust without a database user limited to what they may do.
 - **Errors identify the missing grant.** A failed query returns the driver's message on `error` **and** its structured code on `errorCode` (mysql2 `code` / Postgres SQLSTATE / SQL Server error number), so you can tell exactly which `GRANT` is missing.
 - **Connection budget is respected.** `connectionLimit` caps the pool (set it low — 1–2 — for a small/shared DB), and `closeConnection()` fully drains it, leaving no lingering connections.
 - **Identifier limits are enforced up front.** A table/column name that would exceed the dialect's identifier limit (MySQL 64 chars, Postgres 63 bytes, SQL Server 128 chars) throws a clear error at generation time rather than failing mid-load or being silently truncated by Postgres.

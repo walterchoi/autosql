@@ -2,7 +2,7 @@ import type { MySQLDatabase } from "./mysql";
 import type { PostgresDatabase } from "./pgsql";
 import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
-import { driverErrorCode } from "./database";
+import { driverErrorCode, errorWithCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
 import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
@@ -149,7 +149,7 @@ export class AutoSQLHandler {
                 const checkTableExistsQuery = this.db.getTableExistsQuery(this.db.getConfig().schema || this.db.getConfig().database || "", table);
                 const checkTableExists = await this.db.runQuery(checkTableExistsQuery);
                 if (!checkTableExists.success || !checkTableExists.results) {
-                    throw new Error(`Failed to check schema existence: ${checkTableExists.error ?? "unknown error"}`);
+                    throw errorWithCode(`Failed to check schema existence: ${checkTableExists.error ?? "unknown error"}`, checkTableExists.errorCode);
                 }
                 tableExists = Boolean(Number(checkTableExists.results[0]?.count));
             }
@@ -177,7 +177,7 @@ export class AutoSQLHandler {
                 const checkTableExistsQuery = this.db.getTableExistsQuery(this.db.getConfig().schema || this.db.getConfig().database || "", table);
                 const checkTableExists = await this.db.runQuery(checkTableExistsQuery);
                 if (!checkTableExists.success || !checkTableExists.results) {
-                    throw new Error(`Failed to check schema existence: ${checkTableExists.error ?? "unknown error"}`);
+                    throw errorWithCode(`Failed to check schema existence: ${checkTableExists.error ?? "unknown error"}`, checkTableExists.errorCode);
                 }
                 tableExists = Boolean(Number(checkTableExists.results[0]?.count));
             }
@@ -340,7 +340,7 @@ export class AutoSQLHandler {
         const currentMetaDataResults = await this.db.runQuery(currentMetaDataQuery);
 
         if (!currentMetaDataResults.success) {
-            throw new Error(`Failed to retrieve existing meta data for table ${table}: ${currentMetaDataResults.error ?? "unknown error"}`);
+            throw errorWithCode(`Failed to retrieve existing meta data for table ${table}: ${currentMetaDataResults.error ?? "unknown error"}`, currentMetaDataResults.errorCode);
         }
 
         const rows = currentMetaDataResults.results ?? [];
@@ -370,7 +370,7 @@ export class AutoSQLHandler {
         try {
             const splitQuery = this.db.getSplitTablesQuery(table);
             const currentSplitResults = await this.db.runQuery(splitQuery);
-            if(!currentSplitResults.success || !currentSplitResults.results) { throw new Error(currentSplitResults.error || `Error while retrieving existing split table information for: ${table}`)}
+            if(!currentSplitResults.success || !currentSplitResults.results) { throw errorWithCode(currentSplitResults.error || `Error while retrieving existing split table information for: ${table}`, currentSplitResults.errorCode)}
             const currentSplit = currentSplitResults.results
             const rawSplitMetadata = parseDatabaseMetaData(currentSplit, this.db.getDialectConfig());
             let parsedSplitMetadata: Record<string, MetadataHeader>;
@@ -1081,7 +1081,7 @@ export class AutoSQLHandler {
         // Surfaces auth and connection errors before the first write.
         const ping = await this.db.runQuery({ query: 'SELECT 1', params: [] });
         if (!ping.success) {
-            throw new Error(`openStream: cannot connect to database — ${ping.error ?? "unknown error"}`);
+            throw errorWithCode(`openStream: cannot connect to database — ${ping.error ?? "unknown error"}`, ping.errorCode);
         }
 
         const config = this.db.getConfig();
@@ -1125,7 +1125,7 @@ export class AutoSQLHandler {
         const config = this.db.getConfig();
         const result = await this.db.runQuery(buildStagingColumnsQuery(stagingTable, config));
         if (!result.success) {
-            throw new Error(`openStream: failed to inspect existing staging table '${stagingTable}': ${result.error ?? "unknown error"}`);
+            throw errorWithCode(`openStream: failed to inspect existing staging table '${stagingTable}': ${result.error ?? "unknown error"}`, result.errorCode);
         }
         if (!result.results?.length) return { adoptedColumns: null, recordsNulls: true };
         const columns = result.results.map((r: DataRow) => (r.column_name ?? r.COLUMN_NAME) as string);

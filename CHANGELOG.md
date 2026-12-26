@@ -1,3 +1,41 @@
+## [4.1.0] - Unreleased
+
+### ✨ New
+- **`connectTimeoutMs`** limits how long one attempt to connect may take, on all three databases. Unset, nothing changes:
+  `pg` has no limit of its own, so a Postgres host that never answers could hold a load for minutes. It covers the
+  network connection, TLS and the login, but not queries, or waiting for a free connection in a busy pool.
+  - A failure has the code `AUTOSQL_CONNECT_TIMEOUT`, on `errorCode` or on the `code` of a thrown `ConnectTimeoutError`.
+    Nothing was sent, so the call is safe to repeat.
+  - Most calls try three times, one second apart: allow three times the setting plus two seconds. A load can take
+    longer, because it also tries to clean up. See `docs/configuration.md`.
+  - A host that dies during a load ends it, instead of every row being tried on its own.
+
+### 🔒 Security
+- **SQL Server: `testQuery()` no longer runs the statement it checks.** It parsed and then executed it.
+- **SQL Server: three ways to inject SQL through a name are closed.** A quote in a schema name passed to `createSchema`, a quote in a
+  table name when its key changes, and a look-alike bracket (`］`) in a table name when a column's type changes. Table names
+  can come from JSON keys when `addNested` is on.
+- **`runQuery()` can no longer be tricked into running a second statement on Postgres**, and is harder to trick on SQL Server. It
+  misread some quotes, comments and names. On Postgres the server now refuses it too. T-SQL needs no `;` between
+  statements, so **on SQL Server this check can't make untrusted SQL safe**. See `docs/security.md`.
+- **MySQL: `mysql2` doesn't check that a TLS certificate belongs to your host** unless you set the new `ssl.verifyIdentity: true`.
+  The default is unchanged.
+
+### 🐛 Bug fixes
+- **Postgres and SQL Server: losing an idle connection no longer ends the Node process.** When the server closed a pooled
+  connection, in a restart or failover for example, the driver raised an `error` event that nothing listened for. It is now a
+  warning, and the next query opens a new connection.
+- **`testConnection()` returns `false` when the connection fails.** It always returned `true`.
+- **A column that turns into text keeps the values already stored.** The new column only had room for the new text, so SQL Server
+  cut a stored `2026-01-02` down to `2` without an error. Postgres failed such a load for any number, date or boolean, and
+  MySQL for a date. **Text columns on SQL Server that began as dates may hold cut values:** reload them.
+- **Postgres: a table with a time column can be loaded more than once.** The second load failed.
+- **SQL Server: tables with names outside the database's code page work**, such as `注文`. Changing a column failed, and staging
+  tables were left behind.
+- **SQL Server: one schema can hold several `schemaHistoryTable`s.** Creating the second one failed.
+- **Connection errors keep the driver's code** (`ECONNREFUSED`, for example) through `checkSchemaExists`, `openStream`,
+  `autoSQL` and `establishConnection`, which used to drop it.
+
 ## [4.0.0] - 2026-12-26
 
 > **Data-safety release. Read "Behavior changes" before you upgrade:** some loads that used to report success now fail.

@@ -1,3 +1,4 @@
+import { isText } from "../config/groupings";
 import type { DatabaseConfig, DataRow } from '../config/types';
 import { isNullValue, normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
 import { GROUPINGS, isNumeric } from '../config/groupings';
@@ -531,6 +532,9 @@ export function keepBlankColumns(inferred: MetadataHeader, data: DataRow[], exis
 }
 
 /** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
+/** Enough for any number, date, time or boolean once it is text. */
+const STORED_TEXT_WIDTH = 40;
+
 export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader; untouched: MetadataHeader } {
     if(!oldHeadersOriginal) {
         return { 
@@ -626,7 +630,9 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 } else {
                     // A decimal's length counts digits only; as text it also needs its sign and dot.
                     const width = (length: number, decimal: number) => decimal > 0 ? length + 2 : length;
-                    modifiedColumn.length = Math.max(width(oldLength, oldDecimal), width(newLength, newDecimal));
+                    // Room for the values already stored: SQL Server would cut a date short without an error, and the others fail.
+                    const stored = isText(recommendedType) && !isText(oldType) ? STORED_TEXT_WIDTH : 0;
+                    modifiedColumn.length = Math.max(width(oldLength, oldDecimal), width(newLength, newDecimal), stored);
                     delete modifiedColumn.decimal;
                 }                
             }

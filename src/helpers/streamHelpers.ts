@@ -389,7 +389,7 @@ export function buildMergeFromStreamQuery(
         const matches = (config.nullValues ?? NULL_VALUES).map(text => {
             const literal = escapeLiteral(text, dialect);
             return dialect === 'mysql' ? `CAST(${cell} AS BINARY) = CAST(${literal} AS BINARY)`
-                : dialect === 'sqlserver' ? `(${cell} = N${literal} COLLATE Latin1_General_BIN2 AND DATALENGTH(${cell}) = ${text.length * 2})`
+                : dialect === 'sqlserver' ? `(${cell} = ${literal} COLLATE Latin1_General_BIN2 AND DATALENGTH(${cell}) = ${text.length * 2})`
                 : `${cell} = ${literal}`;
         });
         return `CASE WHEN ${matches.join(' OR ')} THEN NULL ELSE ${cell} END`;

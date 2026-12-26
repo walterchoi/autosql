@@ -54,12 +54,12 @@ describe("Postgres USING cast — date/time conversions (previously untested)", 
         expect(getUsingClause("c", "varchar", "time")).toBe(`TO_TIME(NULLIF("c", ''), 'HH24:MI:SS')`);
     });
 
-    test("date -> text: TO_CHAR with the full datetime format", () => {
-        expect(getUsingClause("c", "date", "varchar")).toBe(`TO_CHAR("c", 'YYYY-MM-DD HH24:MI:SS')`);
+    test("date -> text keeps fractions of a second, which TO_CHAR dropped", () => {
+        expect(getUsingClause("c", "date", "varchar")).toBe(`"c"::TEXT`);
     });
 
-    test("time -> text: TO_CHAR with the time-only format, distinct from date's", () => {
-        expect(getUsingClause("c", "time", "varchar")).toBe(`TO_CHAR("c", 'HH24:MI:SS')`);
+    test("numbers and times -> text: no NULLIF, which fails on them", () => {
+        for (const type of ["time", "smallint", "bigint", "decimal"]) expect(getUsingClause("c", type, "varchar")).toBe(`"c"::TEXT`);
     });
 });
 

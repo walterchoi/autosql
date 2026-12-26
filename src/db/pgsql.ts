@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
-import { Database, isPlainTextBatch } from "./database";
+import { Database, driverErrorCode, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
 import { PGSQL_PERMANENT_ERRORS } from './permanentErrors/pgsql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
@@ -44,7 +44,15 @@ export class PostgresDatabase extends Database {
             const ssl = this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             const sshStream = this.config.sshStream;
-            this.connection = new Pg.Pool({
+            const connectionTimeoutMillis = this.config.connectTimeoutMs;
+            // On the pool, the same setting would also fail a load that is only waiting for a free connection.
+            // pg-pool makes `password` non-enumerable, so a spread alone would lose it.
+            const timedClient = connectionTimeoutMillis === undefined ? {} : {
+                Client: class extends Pg.Client {
+                    constructor(options: pg.ClientConfig = {}) { super({ ...options, password: options.password, connectionTimeoutMillis }); }
+                }
+            };
+            const pool = new Pg.Pool({
                 host: this.config.host,
                 user: this.config.user,
                 password: this.config.password,
@@ -55,11 +63,24 @@ export class PostgresDatabase extends Database {
                 client_encoding: this.config.encoding || DIALECT_CONFIG.encoding || "UTF8",
                 // `ssl: false` means the same as omitting it: plaintext.
                 ...(ssl ? { ssl } : {}),
-                stream: sshStream ? () => sshStream : undefined
+                stream: sshStream ? () => sshStream : undefined,
+                ...timedClient
             });
+            pool.on("error", this.ignoreLostConnection);
+            // The pool listens only while a client is idle. For one in use, the next query reports the loss.
+            pool.on("connect", client => { client.on("error", () => undefined); });
+            this.connection = pool;
             return Promise.resolve();
         } catch (error) {
             return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+        }
+    }
+
+    private async checkout(): Promise<PoolClient> {
+        try {
+            return await (this.connection as Pool).connect();
+        } catch (error) {
+            throw this.connectError(error, driverErrorCode(error) === "ETIMEDOUT" || (error instanceof Error && error.message === "timeout expired"));
         }
     }
 
@@ -88,7 +109,7 @@ export class PostgresDatabase extends Database {
         const schemaPrefix = schema ? `${escapeIdentifier(schema, "pgsql")}.` : "";
         const colList = columns.map(c => escapeIdentifier(c, "pgsql")).join(", ");
         // COPY needs one client for the whole stream.
-        const client = await (this.connection as Pool).connect();
+        const client = await this.checkout();
         try {
             const stream: NodeJS.WritableStream = client.query(
                 copyFrom(`COPY ${schemaPrefix}${escapeIdentifier(table, "pgsql")} (${colList}) FROM STDIN`)
@@ -117,7 +138,7 @@ export class PostgresDatabase extends Database {
         if (!this.connection) await this.establishConnection();
         let client: PoolClient | undefined;
         try {
-            client = await (this.connection as Pool).connect();
+            client = await this.checkout();
             const deadline = Date.now() + timeoutSeconds * 1000;
             let acquired = false;
             while (Date.now() < deadline) {
@@ -175,7 +196,7 @@ export class PostgresDatabase extends Database {
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
     
-        if (!isValidSingleQuery(query)) {
+        if (!isValidSingleQuery(query, "pgsql")) {
             throw new Error("Each query in the transaction must be a single statement.");
         }
     
@@ -185,7 +206,7 @@ export class PostgresDatabase extends Database {
     
         let client: PoolClient | null = null;
         try {
-            client = await (this.connection as Pool).connect();
+            client = await this.checkout();
     
             if (
                 query.trim().toLowerCase().startsWith("select") ||
@@ -216,7 +237,7 @@ export class PostgresDatabase extends Database {
         if (!this.connection) {
             await this.establishConnection();
         }
-        return (this.connection as Pool).connect();
+        return this.checkout();
     }
 
     protected releaseConnection(client: PoolClient): void {
@@ -243,8 +264,12 @@ export class PostgresDatabase extends Database {
         const pinned = !!client;
         let conn: PoolClient | null = client ?? null;
         try {
-            if (!conn) conn = await (this.connection as Pool).connect();
-            const result = await conn.query<DataRow>(query, params);
+            if (!conn) conn = await this.checkout();
+            // Without parameters pg would use the simple protocol, which runs every statement in the text. In the extended one
+            // the server itself refuses a second statement. A pinned caller may send several on purpose.
+            const result = pinned || params.length > 0
+                ? await conn.query<DataRow>(query, params)
+                : await conn.query<DataRow>({ text: query, queryMode: "extended" } as pg.QueryConfig);
 
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- multi-statement simple-protocol results can lack `.rows`
             const rows = result.rows || [];

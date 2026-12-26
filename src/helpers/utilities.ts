@@ -80,6 +80,10 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
         if (merged.insertStack !== undefined && merged.insertStack <= 0) {
             throw new Error("insertStack must be greater than 0.");
         }
+        if (merged.connectTimeoutMs !== undefined
+            && (!Number.isInteger(merged.connectTimeoutMs) || merged.connectTimeoutMs < 1 || merged.connectTimeoutMs > 600000)) {
+            throw new Error("connectTimeoutMs must be a whole number of milliseconds from 1 to 600000 (ten minutes).");
+        }
         if (merged.maxWorkers !== undefined && merged.maxWorkers < 1) {
             throw new Error("maxWorkers must be at least 1.");
         }

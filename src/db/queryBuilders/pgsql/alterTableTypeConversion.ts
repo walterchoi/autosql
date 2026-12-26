@@ -1,4 +1,4 @@
-import { isNumeric, isInteger, isFloating, isText, isBoolean, isDate, isTime } from "../../../config/groupings";
+import { isNumeric, isInteger, isFloating, isText, isBoolean } from "../../../config/groupings";
 import { escapeIdentifier, assertSafeTypeToken } from "../../utils/escape";
 import { PGSQL_CONFIG } from "../../config/pgsqlConfig";
 
@@ -70,12 +70,9 @@ export function getUsingClause(columnName: string, oldType: string, newType: str
         return `TO_TIME(NULLIF(${q(columnName)}, ''), 'HH24:MI:SS')`;
     }
 
-    if (isDate(oldType) && isText(newType)) {
-        return `TO_CHAR(${q(columnName)}, 'YYYY-MM-DD HH24:MI:SS')`;
-    }
-
-    if (isTime(oldType) && isText(newType)) {
-        return `TO_CHAR(${q(columnName)}, 'HH24:MI:SS')`;
+    // Every other type has no '' for the NULLIF below to compare with. TO_CHAR would drop fractions of a second.
+    if (isText(newType) && !isText(oldType)) {
+        return newType === "json" ? `TO_JSONB(${q(columnName)})` : `${q(columnName)}::TEXT`;
     }
 
     return `NULLIF(${q(columnName)}, '')::${toServer(newType)}`;

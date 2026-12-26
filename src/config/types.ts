@@ -113,6 +113,9 @@ export interface DatabaseConfig {
       table?: string;
       /** Default 5. Raise for parallel or worker loads, but stay under the server's own limit. */
       connectionLimit?: number;
+      /** Milliseconds for one attempt to connect; most calls make three. Unset keeps the driver's own limit, and `pg` has none.
+       * Doesn't cover queries, waiting for a free connection, or the SSH handshake (`sshConfig.timeout`). */
+      connectTimeoutMs?: number;
 
       metaData?: {
         [tableName: string]: MetadataHeader;
@@ -284,6 +287,8 @@ export interface DatabaseConfig {
         key?: string;
         rejectUnauthorized?: boolean;
         servername?: string;
+        /** MySQL only: also checks that the certificate belongs to `host`. `mysql2` doesn't unless asked; the others always do. */
+        verifyIdentity?: boolean;
       };
       /** MySQL only. Lets `caching_sha2_password` log in without TLS on `mysql2` 3.26+. Prefer `ssl`; see docs/security.md. */
       allowPublicKeyRetrieval?: boolean;

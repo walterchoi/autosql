@@ -38,12 +38,12 @@ const ARRAY_INSERT_MIN_ROWS = 10;
 const MAX_RPC_PARAMETERS = 2098;
 
 const NAME = String.raw`(?:\[(?:[^\]]|\]\])+\]\.)?\[(?:[^\]]|\]\])+\]`;
-const TEXT = String.raw`'(?:[^']|'')+'`;
+const TEXT = String.raw`N'(?:[^']|'')+'`;
 /** Each is one statement and safe to repeat, so a transaction would add round trips without a guarantee. */
 const REPEATABLE_STAGING_STATEMENTS = [
     new RegExp(String.raw`^\s*IF OBJECT_ID\(${TEXT}, 'U'\) IS NOT NULL DROP TABLE ${NAME};\s*$`),
     new RegExp(String.raw`^\s*IF OBJECT_ID\(${TEXT}, 'U'\) IS NULL SELECT \* INTO ${NAME} FROM ${NAME} WHERE 1=0;\s*$`),
-    new RegExp(String.raw`^IF \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) \* \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) <= \d+ EXEC\(N${TEXT}\) ELSE EXEC\(N${TEXT}\);$`),
+    new RegExp(String.raw`^IF \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) \* \(SELECT SUM\(rows\) FROM sys\.partitions WHERE object_id = OBJECT_ID\(${TEXT}\) AND index_id IN \(0, 1\)\) <= \d+ EXEC\(${TEXT}\) ELSE EXEC\(${TEXT}\);$`),
 ];
 
 /** Unlike pg and mysql, a pinned client is an mssql `sql.Transaction`, not a pool connection. */
@@ -81,12 +81,14 @@ export class SqlServerDatabase extends Database {
             user: this.config.user,
             password: this.config.password,
             database: this.config.database,
+            ...(this.config.connectTimeoutMs !== undefined ? { connectionTimeout: this.config.connectTimeoutMs } : {}),
             pool: { max: this.config.connectionLimit || 5, min: 0, idleTimeoutMillis: 30000 },
             options: {
                 ...sslOptions,
                 enableArithAbort: true,
             },
         });
+        pool.on("error", this.ignoreLostConnection);
         try {
             await pool.connect();
         } catch (error) {
@@ -221,7 +223,7 @@ export class SqlServerDatabase extends Database {
 
     public async startTransaction(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("startTransaction requires a pinned connection; use runTransaction().");
-        await client.begin();
+        await this.begin(client);
     }
 
     public async commit(client: MssqlTransaction | undefined): Promise<void> {
@@ -250,19 +252,27 @@ export class SqlServerDatabase extends Database {
 
     async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
         const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-        if (!isValidSingleQuery(query)) {
+        if (!isValidSingleQuery(query, "sqlserver")) {
             throw new Error("Each query in the transaction must be a single statement.");
         }
-        const pool = await this.getPool();
-
-        // PARSEONLY checks syntax without executing.
-        const request = pool.request();
+        // Each SET needs a batch of its own: SQL Server applies PARSEONLY while parsing, so ON and OFF in one batch
+        // cancel out and the statement runs. The transaction keeps all three on one connection, and is rolled back.
+        const tx = await this.acquireConnection();
+        await this.begin(tx);
+        const send = (sql: string) => new this.sql.Request(tx).batch(sql);
         try {
-            await request.batch(`SET PARSEONLY ON; ${query}; SET PARSEONLY OFF;`);
+            await send("SET PARSEONLY ON;");
+            try {
+                await send(query);
+            } finally {
+                await send("SET PARSEONLY OFF;");
+            }
             return { success: true };
         } catch (error) {
             this.error(`SQL Server testQuery failed: ${error instanceof Error ? error.message : String(error)}`);
             throw this.normalizeError(error);
+        } finally {
+            await tx.rollback().catch(() => {});
         }
     }
 
@@ -272,7 +282,14 @@ export class SqlServerDatabase extends Database {
         if (typeof error === "object" && error !== null && "number" in error && error.number !== undefined) {
             try { (error as { code?: string }).code = stringifyScalar(error.number as number); } catch { /* frozen error; ignore */ }
         }
-        return error;
+        // A slow query has the same code, but is a RequestError.
+        const { name, code } = (error ?? {}) as { name?: string; code?: string };
+        return this.connectError(error, name === "ConnectionError" && code === "ETIMEOUT");
+    }
+
+    // A pool connection is opened by the first statement on it, which is BEGIN.
+    private async begin(tx: MssqlTransaction): Promise<void> {
+        try { await tx.begin(); } catch (error) { throw this.normalizeError(error); }
     }
 
     protected async executeQuery(queryOrParams: QueryInput, client?: MssqlTransaction): Promise<{ rows: DataRow[]; affectedRows: number }> {
@@ -316,7 +333,7 @@ export class SqlServerDatabase extends Database {
         const pool = await this.getPool();
         const resource = this.getLockResource(table);
         const tx = new this.sql.Transaction(pool);
-        await tx.begin();
+        await this.begin(tx);
         try {
             const request = new this.sql.Request(tx);
             request.input("res", this.sql.NVarChar(255), resource);
@@ -361,7 +378,7 @@ export class SqlServerDatabase extends Database {
         const s = escapeLiteral(schemaName, "sqlserver");
         // CREATE SCHEMA must be the first statement in its batch, hence the EXEC.
         return {
-            query: `IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = ${s}) EXEC('CREATE SCHEMA ${escapeIdentifier(schemaName, "sqlserver")}');`,
+            query: `IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = ${s}) EXEC(${escapeLiteral(`CREATE SCHEMA ${escapeIdentifier(schemaName, "sqlserver")}`, "sqlserver")});`,
             params: [],
         };
     }

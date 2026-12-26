@@ -5,7 +5,7 @@ import { normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../h
 import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
-import { ABORTED, COMMIT_UNKNOWN, LoadAbortedError } from '../errors';
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError } from '../errors';
 import { LoadReport } from '../helpers/loadReport';
 
 // Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to.
@@ -20,6 +20,10 @@ export function driverErrorCode(err: unknown): string | undefined {
     if (typeof code === "string") return code !== "" ? code : undefined;
     if (typeof code === "number") return String(code);
     return undefined;
+}
+
+export function errorWithCode(message: string, code: string | undefined, cause?: unknown): Error {
+    return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), code === undefined ? {} : { code });
 }
 
 /** Anything unrecognised counts as a write: a wrong guess then fails a load instead of storing its rows twice. */
@@ -126,9 +130,20 @@ export abstract class Database {
         });
     }
 
+    /** Only with `connectTimeoutMs`, so callers without it keep seeing the driver's own error. */
+    protected connectError(error: unknown, timedOut: boolean): unknown {
+        const limit = this.config.connectTimeoutMs;
+        return timedOut && limit !== undefined ? new ConnectTimeoutError(limit, error) : error;
+    }
+
+    /** Drivers report a dropped idle connection as an "error" event, and Node ends the process if nothing listens for it. */
+    protected ignoreLostConnection = (error: unknown): void => {
+        this.warn(`A pooled database connection was lost: ${this.describe(error)} The next query opens a new one.`);
+    };
+
     /** The database's own text can quote row values ("Duplicate entry 'ann@x.com'"). */
     protected describe(error: unknown): string {
-        if (!this.config.redactErrors || error instanceof LoadAbortedError) return caughtErrorMessage(error);
+        if (!this.config.redactErrors || error instanceof LoadAbortedError || error instanceof ConnectTimeoutError) return caughtErrorMessage(error);
         return `Database error ${driverErrorCode(error) ?? "without a code"}. Its message is hidden because redactErrors is on.`;
     }
 
@@ -167,7 +182,7 @@ export abstract class Database {
     protected async getDropDuplicatedUniquesQueries(table: string, columns: string[]): Promise<QueryInput[]> {
         const result = await this.runQuery(this.getUniqueIndexesQuery(table));
         if (!result.success || !result.results) {
-            throw new Error(`Failed to fetch unique indexes for table ${table}: ${result.error ?? "unknown error"}`);
+            throw errorWithCode(`Failed to fetch unique indexes for table ${table}: ${result.error ?? "unknown error"}`, result.errorCode);
         }
         return result.results
             .map(row => normalizeResultKeys(row))
@@ -229,6 +244,7 @@ export abstract class Database {
     public async establishConnection(): Promise<void> {
         let attempts = 0;
         const maxAttempts = MAX_QUERY_ATTEMPTS;
+        let lastError: unknown;
 
         while (attempts < maxAttempts) {
             try {
@@ -240,6 +256,7 @@ export abstract class Database {
                 await this.establishDatabaseConnection();
                 return;
             } catch (error) {
+                lastError = error;
                 this.error(`Database connection attempt ${attempts + 1} failed: ${error instanceof Error ? error.message : String(error)}`);
 
                 // Otherwise each failed attempt leaks an SSH connection.
@@ -262,13 +279,14 @@ export abstract class Database {
             }
         }
 
-        throw new Error("Database connection failed after multiple attempts.");
+        if (lastError instanceof ConnectTimeoutError) throw lastError;
+        throw errorWithCode(`Database connection failed after multiple attempts. Last error: ${this.describe(lastError)}`, driverErrorCode(lastError), lastError);
     }
 
     public async testConnection(): Promise<boolean> {
         try {
             const result = await this.runQuery({ query: "SELECT 1 AS solution;"});
-            return !!result;
+            return result.success;
         } catch (error) {
             this.error(`Test connection failed: ${error instanceof Error ? error.message : String(error)}`);
             return false;
@@ -281,7 +299,7 @@ export abstract class Database {
 
         // A failed query can't tell whether the schema exists, and `false` could make a caller re-create it.
         if (!result.success) {
-            throw new Error(`checkSchemaExists: could not determine schema existence — ${result.error ?? "unknown error"}`);
+            throw errorWithCode(`checkSchemaExists: could not determine schema existence — ${result.error ?? "unknown error"}`, result.errorCode);
         }
 
         const resultsArray = result.results ?? [];
@@ -302,7 +320,7 @@ export abstract class Database {
         try {
             result = await this.runQuery(this.getCreateSchemaQuery(schemaName));
         } catch (error) {
-            throw new Error(`Failed to create schema "${schemaName}": ${error instanceof Error ? error.message : String(error)}`);
+            throw errorWithCode(`Failed to create schema "${schemaName}": ${error instanceof Error ? error.message : String(error)}`, driverErrorCode(error));
         }
         // runQuery reports a SQL error as success:false instead of throwing.
         if (!result.success) {
@@ -387,7 +405,7 @@ export abstract class Database {
 
         const query: QueryInput = typeof queryOrParams === "string" ? { query: queryOrParams, params: [] } : queryOrParams;
 
-        if (!isValidSingleQuery(query.query)) {
+        if (!isValidSingleQuery(query.query, this.config.sqlDialect)) {
             return { start, end: new Date(), duration: 0, success: false, error: "Multiple SQL statements detected. Use transactions instead." };
         }
 
@@ -417,6 +435,8 @@ export abstract class Database {
                 }
     
                 attempts++;
+                // Still no connection means establishConnection made its own three tries.
+                if (error instanceof ConnectTimeoutError && !this.connection) attempts = maxAttempts;
                 if (attempts < maxAttempts) {
                     await new Promise(res => setTimeout(res, 1000));
                 } else {
@@ -435,7 +455,7 @@ export abstract class Database {
         if (queries.every(q => !q.query.trim())) return true;
         return queries.length === 1
             && /^\s*(select|create|alter|drop|truncate|rename)\b/i.test(queries[0].query)
-            && isValidSingleQuery(queries[0].query);
+            && isValidSingleQuery(queries[0].query, this.config.sqlDialect);
     }
 
     protected executeAutocommit(query: QueryInput, client: unknown): Promise<{ rows: DataRow[]; affectedRows: number }> {
@@ -585,7 +605,7 @@ export abstract class Database {
             const end = new Date();
             return { start, end, duration: end.getTime() - start.getTime(), affectedRows, success: true, results: rows };
         } catch (error) {
-            lost = !(error instanceof LoadAbortedError) && !this.isServerRefusal(error);
+            lost = !(error instanceof LoadAbortedError || error instanceof ConnectTimeoutError) && !this.isServerRefusal(error);
             return lost && !canReplay(query)
                 ? failed(commitUnknownMessage(this.describe(error)), COMMIT_UNKNOWN)
                 : failed(this.describe(error), driverErrorCode(error));
@@ -604,7 +624,7 @@ export abstract class Database {
         } catch (error) {
             const now = new Date();
             const msg = error instanceof Error ? error.message : String(error);
-            return queryGroups.map(() => ({ start: now, end: now, duration: 0, success: false, error: msg }));
+            return queryGroups.map(() => ({ start: now, end: now, duration: 0, success: false, error: msg, errorCode: driverErrorCode(error) }));
         }
         const results: QueryResult[] = [];
         const running: Promise<void>[] = [];
@@ -627,7 +647,8 @@ export abstract class Database {
               end: new Date(),
               duration: 0,
               success: false,
-              error: (error instanceof Error ? error.message : String(error)) || "Unknown error"
+              error: (error instanceof Error ? error.message : String(error)) || "Unknown error",
+              errorCode: driverErrorCode(error)
             };
           }
       
@@ -652,7 +673,7 @@ export abstract class Database {
             // runQuery doesn't throw, so a failed probe would otherwise pass silently as an absent table (A19).
             // The COUNT(*) key's casing varies by dialect, hence the first value below.
             if (!exists.success) {
-                throw new Error(`Failed to check whether ${schema}.${table} exists: ${exists.error ?? "unknown error"}`);
+                throw errorWithCode(`Failed to check whether ${schema}.${table} exists: ${exists.error ?? "unknown error"}`, exists.errorCode);
             }
             const countRow = exists.results?.[0];
             const tableExists = countRow ? Number(Object.values(countRow)[0] ?? 0) > 0 : false;
@@ -661,7 +682,7 @@ export abstract class Database {
             const metaQuery = this.getTableMetaDataQuery(schema, table);
             const result = await this.runQuery(metaQuery);
             if (!result.success || !result.results) {
-                throw new Error(`Failed to fetch metadata: ${result.error ?? "unknown error"}`);
+                throw errorWithCode(`Failed to fetch metadata: ${result.error ?? "unknown error"}`, result.errorCode);
             }
     
             const parsedMetadata = parseDatabaseMetaData(result.results, this.getDialectConfig());
@@ -674,6 +695,8 @@ export abstract class Database {
             throw new Error("Unexpected metadata format: Multiple tables returned for a single-table query.");
         } catch (error) {
             this.error(`Error fetching table metadata: ${error instanceof Error ? error.message : String(error)}`);
+            // Null means there is no such table, and the caller would go on to create one.
+            if (driverErrorCode(error) === CONNECT_TIMEOUT) throw error;
             return null;
         }
     }
