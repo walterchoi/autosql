@@ -184,7 +184,7 @@ export function buildSelectFromStreamStagingQuery(
     config: DatabaseConfig
 ): QueryInput {
     const tableRef = refFor(stagingTable, config);
-    return { query: `SELECT * FROM ${tableRef}`, params: [] };
+    return { query: `SELECT * FROM ${tableRef} ORDER BY ${qi(STAGING_SEQ_COLUMN, config.sqlDialect)}`, params: [] };
 }
 
 export function buildDropStreamStagingTableQuery(

@@ -1,9 +1,10 @@
 import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import { errorMessage } from "../errors";
 import type { Database } from "./database";
+import { StagedSample, buildCountStagedKeysQuery, canSample } from '../helpers/stagedSample';
 import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
-import type { MetadataHeader, QueryResult, QueryStats, DataRow, OpenStreamOptions } from "../config/types";
+import type { DatabaseConfig, MetadataHeader, QueryResult, QueryStats, QueryWithParams, DataRow, OpenStreamOptions } from "../config/types";
 import { assertKeyIntegrity } from "../helpers/keyValidation";
 import { applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
@@ -25,7 +26,6 @@ import {
     isStagingMetaColumn,
     needsConversion,
     STAGING_COLUMN_PREFIX,
-    STAGING_SEQ_COLUMN,
     STAGING_NULLS_COLUMN,
 } from '../helpers/streamHelpers';
 
@@ -36,6 +36,9 @@ function restoreRow(staged: DataRow, keepNulls: boolean): DataRow {
     return Object.fromEntries(Object.entries(staged).filter(([column, value]) =>
         !isStagingMetaColumn(column) && (keepNulls || value !== null || nulls.has(column))));
 }
+
+/** `keyCount` is how many rows the load comes to, if not all of them are here. */
+interface StagedRows { rows: DataRow[]; complete: boolean; keyCount?: number }
 
 export class AutoSQLStreamHandle {
     private handler: AutoSQLHandler;
@@ -219,16 +222,19 @@ export class AutoSQLStreamHandle {
                 return { start, end: new Date(), success: true, duration: 0, affectedRows: 0, table: this.table };
             }
 
-            const selectQ = buildSelectFromStreamStagingQuery(this.stagingTable, config);
-            const selectResult = await this.db.runQuery(selectQ);
-            if (!selectResult.success || !selectResult.results) {
-                this.failWithCode(`autoSQLStream: failed to read staging data: ${selectResult.error ?? "unknown error"}`, selectResult.errorCode);
-            }
-            // Only our own sequence orders staged rows reliably (staged_at ties on MySQL).
-            const seq = (row: DataRow) => Number(row[STAGING_SEQ_COLUMN] ?? 0);
-            const sent = [...selectResult.results].sort((a, b) => seq(a) - seq(b)).map(row => restoreRow(row, config.absentFields === 'null'));
+            const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
+            const staged = await this.readStaged(config, currentMetaData);
+            let sent = staged.rows;
             // Before inference, not just at merge: a re-sent page repeats keys, so `id` would infer as `(id, name)`.
-            const stagingRows = this.resumable && this.primaryKey?.length ? mergeRepeatedKeys(sent, this.primaryKey) : sent;
+            const combine = (rows: DataRow[]) => this.resumable && this.primaryKey?.length ? mergeRepeatedKeys(rows, this.primaryKey) : rows;
+            let stagingRows = combine(sent);
+            const rowCount = staged.keyCount ?? stagingRows.length;
+            // For the few steps that send rows from here instead of merging in the database.
+            const readTheRest = async () => {
+                if (staged.complete) return;
+                sent = (await this.readAllStaged(config)).rows;
+                stagingRows = combine(sent);
+            };
             if (stagingRows.length === 0) {
                 // Nothing to lose, so drop it now rather than leave it to the orphan sweeper.
                 promoted = true;
@@ -245,7 +251,6 @@ export class AutoSQLStreamHandle {
             const converted = <T>(fn: () => T) => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, fn));
 
             const tPrepare = perf();
-            const { currentMetaData } = await this.handler.fetchTableMetadata(this.table);
             const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table);
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             applyKeyChange({ changes, updatedMetaData }, config);
@@ -304,7 +309,9 @@ export class AutoSQLStreamHandle {
             const nullTextColumns = this.requireColumns().filter(column => sent.some(row => typeof row[column] === 'string' && isNullValue(row[column], config)));
             const mergeQ = buildMergeFromStreamQuery(this.table, this.stagingTable, updatedMetaData, insertType, config, this.resumable, { stagedColumns: this.requireColumns(), absentColumns, comparisons, nullTextColumns });
             // The SQL merge takes each row whole, so a key that repeats with gaps is combined here and sent again.
-            const mergeResult = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig)
+            const sendsRows = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig);
+            if (sendsRows) await readTheRest();
+            const mergeResult = sendsRows
                 ? await converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType))
                 : await this.db.runTransaction([mergeQ]);
 
@@ -312,6 +319,7 @@ export class AutoSQLStreamHandle {
 
             if (!mergeResult.success) {
                 this.handler['degradation'].throwIfFinal([{ ...mergeResult, table: this.table }]);
+                await readTheRest();
                 // The separators let sqlize normalise values that the DB cast rejected.
                 affectedRows = await converted(() =>
                     this._perRowMerge(stagingRows, updatedMetaData, insertType, maxRetries));
@@ -322,10 +330,10 @@ export class AutoSQLStreamHandle {
             const durationMs = end.getTime() - start.getTime();
             const stats: QueryStats = {
                 table: this.table,
-                rows: stagingRows.length,
+                rows: rowCount,
                 affectedRows,
                 durationMs,
-                rowsPerSecond: durationMs > 0 ? Math.round((stagingRows.length / durationMs) * 1000) : 0,
+                rowsPerSecond: durationMs > 0 ? Math.round((rowCount / durationMs) * 1000) : 0,
                 phases: {
                     prepare: Math.round(phases.prepare),
                     configure: Math.round(phases.configure),
@@ -335,7 +343,7 @@ export class AutoSQLStreamHandle {
                 bulkLoad: !!config.bulkLoad,
             };
             try { config.logger?.stats?.(stats); } catch { /* a metrics sink must never break a load */ }
-            await writeRunAudit(this.db, { table: this.table, success: true, rows: stagingRows.length, affectedRows, durationMs, rowsPerSecond: stats.rowsPerSecond, phases: stats.phases, staged: true, bulkLoad: !!config.bulkLoad });
+            await writeRunAudit(this.db, { table: this.table, success: true, rows: rowCount, affectedRows, durationMs, rowsPerSecond: stats.rowsPerSecond, phases: stats.phases, staged: true, bulkLoad: !!config.bulkLoad });
             promoted = true;
             return { start, end, success: true, duration: durationMs, affectedRows, table: this.table, stats };
         } catch (error) {
@@ -359,6 +367,35 @@ export class AutoSQLStreamHandle {
             this.handler.releaseStreamStaging(this.stagingTable);
         }
       });
+    }
+
+    /** In the order they were sent. */
+    private async readAllStaged(config: DatabaseConfig): Promise<StagedRows> {
+        const result = await this.db.runQuery(buildSelectFromStreamStagingQuery(this.stagingTable, config));
+        if (!result.success || !result.results) {
+            this.failWithCode(`autoSQLStream: failed to read staging data: ${result.error ?? "unknown error"}`, result.errorCode);
+        }
+        return { rows: result.results.map(row => restoreRow(row, config.absentFields === 'null')), complete: true };
+    }
+
+    /** Only the rows that decide something, if those are enough. The merge itself runs in the database. */
+    private async readStaged(config: DatabaseConfig, existing: MetadataHeader | null): Promise<StagedRows> {
+        if (!canSample(config, this.primaryKey, existing)) return this.readAllStaged(config);
+        const sample = new StagedSample(config, this.requireColumns());
+        const { query } = buildSelectFromStreamStagingQuery(this.stagingTable, config) as QueryWithParams;
+        for await (const rows of this.db.queryStream(query, { signal: this.signal })) {
+            for (const row of rows) sample.add(restoreRow(row, config.absentFields === 'null'));
+            if (sample.needsAll && !sample.complete) return this.readAllStaged(config);
+        }
+        if (sample.complete) return { rows: sample.rows, complete: true };
+
+        const keys = this.primaryKey ?? config.primaryKey ?? primaryKeysOf(existing ?? {});
+        if (keys.length === 0) return { rows: sample.rows, complete: false, keyCount: sample.total };
+        const counted = await this.db.runQuery(buildCountStagedKeysQuery(this.stagingTable, keys, config));
+        const different = Number(Object.values(counted.results?.[0] ?? {})[0] ?? 0);
+        // Rows that repeat a key can fill each other's gaps, and a key that isn't unique can change what is inferred.
+        if (!counted.success || (different < sample.total && (!this.resumable || sample.hasGaps))) return this.readAllStaged(config);
+        return { rows: sample.rows, complete: false, keyCount: this.resumable ? different : sample.total };
     }
 
     private async sendRows(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {

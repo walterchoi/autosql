@@ -531,12 +531,12 @@ export function keepBlankColumns(inferred: MetadataHeader, data: DataRow[], exis
     return { ...inferred, ...Object.fromEntries(blank.map(column => [column, { ...existing[column], allowNull: true, unique: undefined }])) };
 }
 
-/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
 const INTEGER_DIGITS: Record<string, number> = { boolean: 1, tinyint: 3, smallint: 5, int: 10, bigint: 19 };
 
 /** Enough for any number, date, time or boolean once it is text. */
 const STORED_TEXT_WIDTH = 40;
 
+/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
 export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader; untouched: MetadataHeader } {
     if(!oldHeadersOriginal) {
         return { 
