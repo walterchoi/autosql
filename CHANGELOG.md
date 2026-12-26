@@ -5,6 +5,10 @@
   against. It closes the gap in which a second DNS lookup can lead to another server. It works the same on all three databases;
   before, only Postgres could do this, by hand.
 
+- **Items of a nested list no longer overwrite each other when they have no id or line number.** autosql guessed a key such as
+  order and product, so a second item with the same product replaced the first. A new nested table now gets
+  `autosql_position`, the item's place in its list. If the list gets shorter, the rows past its end are deleted. Tables made
+  before keep their key: drop and reload one to change it. See `addNested` in `docs/configuration.md`.
 - **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
   400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
 

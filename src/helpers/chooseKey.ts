@@ -2,7 +2,7 @@ import { primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { DEFAULTS } from "../config/defaults";
 import { GROUPINGS } from "../config/groupings";
-import { identifiesRow, isLineId, isLineNumber, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
+import { LIST_POSITION, identifiesRow, isLineId, isLineNumber, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
 import { createUniquenessChecker } from "./keys";
 
 // What an index can hold, in characters at the widest encoding: 900 bytes on SQL Server, 3072 on MySQL, about 2700 on Postgres.
@@ -38,15 +38,20 @@ export function keyNestedRows(header: MetadataHeader, data: DataRow[], existing:
     const current = primaryKeysOf(existing ?? {});
     if (existing && (!isList || (current.length > parentKey.length && identifiesRow(current.filter(column => !parentKey.includes(column)).concat(parentKey), table)))) return withKey(header, current);
 
-    const columns = Object.keys(header).filter(column => !parentKey.includes(column) && !config.excludeKeyCandidates?.includes(column)).sort();
-    const strong = columns.filter(column => strongKeyRank(column, table) > 0).sort((a, b) => strongKeyRank(a, table) - strongKeyRank(b, table));
-    const line = lineColumn(columns, header, strong);
-    const own = isList ? [...strong, ...(line === undefined ? [] : [line])].map(column => [...parentKey, column]) : [parentKey];
-    const key = existing ? [] : firstUsable(own, header, data, config);
+    const key = existing ? [] : isList ? listItemKey(header, data, config, parentKey, table) : firstUsable([parentKey], header, data, config);
     return key.length > 0 ? withKey(header, key) : header;
 }
 
+/** What tells the items of a list apart, or none. */
+export function listItemKey(header: MetadataHeader, data: DataRow[], config: DatabaseConfig, parentKey: string[], table: string): string[] {
+    const columns = Object.keys(header).filter(column => !parentKey.includes(column) && !config.excludeKeyCandidates?.includes(column)).sort();
+    const strong = columns.filter(column => strongKeyRank(column, table) > 0).sort((a, b) => strongKeyRank(a, table) - strongKeyRank(b, table));
+    const line = lineColumn(columns, header, strong);
+    return firstUsable([...strong, ...(line === undefined ? [] : [line])].map(column => [...parentKey, column]), header, data, config);
+}
+
 function lineColumn(columns: string[], header: MetadataHeader, strong: string[]): string | undefined {
+    if (columns.includes(LIST_POSITION)) return LIST_POSITION;
     const others = columns.filter(column => !strong.includes(column));
     return others.find(isLineId) ?? others.find(column => isLineNumber(column) && GROUPINGS.intGroup.includes(header[column].type ?? ""));
 }
