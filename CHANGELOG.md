@@ -12,8 +12,8 @@
 - **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
   400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
 - **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
-  new. With 150,000 rows on Postgres, 208 MB of extra memory became 22 MB, and `end()` took 7.3 seconds instead of 10.8. **A new
-  table only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
+  new. With 150,000 rows on Postgres, 208 MB of extra memory became 35 MB or less. **A new table
+  only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
 - **`preview` includes the tables made by `addNested`**, with their columns, key and DDL. It still writes nothing.
 - **A better key suggestion for reports.** The warning that a table has no primary key now suggests the date and every dimension, such as
   `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
