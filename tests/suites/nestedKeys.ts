@@ -159,4 +159,27 @@ export const nestedKeysSuite = (config: DatabaseConfig) => describe(`keys of nes
         expect(await stored("orders_items", "order_id", "id")).toEqual(rows(9, i => ({ i: i + 1 })).flatMap(({ i }) => [`${i}/${100 + Number(i)}`, `${i}/${200 + Number(i)}`]).sort());
         expect(await stored("orders_notes", "order_id", "id")).toEqual(["4/1", "5/1", "6/1"]);
     });
+    test("preview shows nested tables and changes nothing", async () => {
+        await drop("plans", "plans_steps");
+        const n = await connect(["plans_steps"]);
+        const plans = (...steps: string[]) => [{ id: 1, name: "a", steps: steps.map(task => ({ task })) }];
+        const seen = async (data: DataRow[]) => (await n.preview("plans", data)).tables.map((t: any) => ({ table: t.table, action: t.action, ddl: t.ddl.join(), schema: t.inferredSchema }));
+
+        const [parent, steps, ...rest] = await seen(plans("x", "y", "z"));
+        expect(rest).toEqual([]);
+        expect([parent.table, parent.action, steps.table, steps.action]).toEqual(["plans", "create", "plans_steps", "create"]);
+        expect(steps.schema).toMatchObject({ plan_id: { primary: true }, autosql_position: { primary: true }, task: { primary: false } });
+        expect(steps.ddl).toMatch(/CREATE TABLE[\s\S]*autosql_position/);
+        for (const table of ["plans", "plans_steps"]) expect(await db.getTableMetaData("nested_keys", table)).toBeNull();
+
+        // What a preview saw must not mislead the load that follows on the same connection.
+        ok(await n.autoSQL("plans", plans("x", "y", "z")));
+        expect(await stored("plans_steps", "autosql_position", "task")).toEqual(["1/x", "2/y", "3/z"]);
+        expect((await seen(plans("w"))).map((t: any) => t.action)).toEqual(["noop", "noop"]);
+        const wider = (await n.preview("plans", [{ id: 1, name: "a", steps: [{ task: "w", owner: "me" }] }])).tables[1];
+        expect(wider).toMatchObject({ table: "plans_steps", action: "alter", changes: { addColumns: { owner: {} } } });
+        await n.preview("plans", plans());
+        expect(await stored("plans_steps", "autosql_position", "task")).toEqual(["1/x", "2/y", "3/z"]);
+        expect(await db.getTableMetaData("nested_keys", "plans_steps")).not.toHaveProperty("owner");
+    });
 });

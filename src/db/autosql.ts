@@ -95,7 +95,8 @@ export class AutoSQLHandler {
         const separators = this.resolveSeparatorConsensus(data);
         const dateOrders = resolveDateOrders(data, this.db.getConfig());
         return this.db.runWithReport(report => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
-            const insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
+            const loaded = await this.prepareInsertData(table, data, schema, primaryKey, options);
+            const insertInput = [...loaded, ...(await this.extractNestedInputs(loaded)).nestedInputs];
             const config = this.db.getConfig();
             const numberFormat = (config.thousandsSeparator !== undefined && config.decimalSeparator !== undefined)
                 ? { thousands: config.thousandsSeparator, decimal: config.decimalSeparator }

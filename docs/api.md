@@ -159,7 +159,9 @@ plan.numberFormat;              // { thousands: '.', decimal: ',' } when a forma
 plan.rowCount;                  // number of input rows
 ```
 
-Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` applies; tables made by `addNested` are not included), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do to those tables.
+Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` applies, or when `addNested` makes tables, which come after their parent), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do to those tables.
+
+**Nested tables:** `autosql_position` appears among a new table's columns if the load would add it. Where a table has it, a load also deletes the rows past the end of each list it is sent. `preview` doesn't list those rows, and leaves out a nested table whose lists are all empty.
 
 **`preview` vs `safeMode`:** `safeMode` runs a load but **skips DDL** (inserts into whatever the table already supports); `preview` runs **no** load and executes **no** DDL — it only reports what would happen.
 
