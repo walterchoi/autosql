@@ -1,4 +1,4 @@
-## [4.1.0] - Unreleased
+## [4.1.0] - 2026-12-26
 
 ### ✨ New
 - **`connectTimeoutMs`** limits how long one attempt to connect may take, on all three databases. Unset, nothing changes:
@@ -35,6 +35,9 @@
 - **SQL Server: one schema can hold several `schemaHistoryTable`s.** Creating the second one failed.
 - **Connection errors keep the driver's code** (`ECONNREFUSED`, for example) through `checkSchemaExists`, `openStream`,
   `autoSQL` and `establishConnection`, which used to drop it.
+
+### 🧹 Internal
+- **Code that was copied for each database is now shared**, about 800 lines less. The SQL autosql generates is unchanged.
 
 ## [4.0.0] - 2026-12-26
 
