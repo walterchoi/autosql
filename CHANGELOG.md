@@ -37,6 +37,8 @@
   in `orders` or `date` + `campaign`, overwrote rows. **Such a table now has no key: a corrected row is added beside the old one**, and `warnings` suggests the key to
   pass. `autoSQL` leaves out exact repeats of stored rows that have their own id or a time of day (`repeatedRows`); chunks
   and streams don't. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
+- **`primaryKey: []` now means no key.** It was treated as unset, so autosql still guessed one. Leave it out if you want the
+  guess. A table that already has a key keeps it, with a warning.
 - **Nested tables link to their parent by name.** With `addNested`, a parent's `id` is now stored as `order_id` in
   `orders_items`, where it used to be stored as `id`, over the item's own. The key is the parent's plus the item's own id or
   line number. A nested table from 3.x keeps working while its items have no `id`. If they have one, the load fails and asks

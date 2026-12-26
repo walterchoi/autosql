@@ -117,6 +117,30 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         expect(await key(table)).toBe("");
         expect((await stored(table)).length).toBe(60);
     });
+    test.each(["staged", "direct", "chunked", "stream", "from config"])("primaryKey: [] means no key: %s", async path => {
+        await drop("orders");
+        const users = (amount: number) => rows(4, i => ({ order_id: i, uid: `u${i}`, amount }));
+        const loader = path === "direct" ? await connect({ useStagingInsert: false }) : path === "from config" ? await connect({ primaryKey: [], updatePrimaryKey: true, preferCompositeKeys: true }) : db;
+        for (const amount of [20, 50]) {
+            let r: any;
+            if (path === "stream") { const s = await loader.openStream("orders", undefined, []); await s.write(users(amount)); r = await s.end(); }
+            else if (path === "chunked") r = await loader.autoSQLChunked("orders", (async function* () { yield users(amount).slice(0, 2); yield users(amount).slice(2); })(), undefined, []);
+            else r = await loader.autoSQL("orders", users(amount), undefined, path === "from config" ? undefined : []);
+            ok(r);
+            // The caller chose this, so there is nothing to warn about.
+            expect((r.warnings ?? []).join()).not.toMatch(/primary key/);
+            if (path !== "chunked") expect(r.keySource).toBe("none");
+        }
+        expect(await key("orders")).toBe("");
+        expect((await stored("orders")).length).toBe(8);
+    });
+    test("primaryKey: [] can't take the key off a table that has one, and says so", async () => {
+        await drop("orders");
+        ok(await db.autoSQL("orders", [{ order_id: 1, status: "open" }]));
+        const r = ok(await db.autoSQL("orders", [{ order_id: 1, status: "paid" }], undefined, []));
+        expect(r.warnings.join()).toMatch(/'orders' already has the primary key order_id/);
+        expect(await key("orders")).toBe("order_id");
+    });
     test("history and rejected rows work on a table without a key", async () => {
         await drop("visits", "visits__history", "rejects");
         const h = await connect({ addHistory: true, historyTables: ["visits"], rejectedRowsTable: "rejects" });

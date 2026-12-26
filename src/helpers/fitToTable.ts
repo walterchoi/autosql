@@ -10,12 +10,15 @@ const SQL_SERVER_KEY_CHARACTERS = 450;
 
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like. */
 export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string): MetadataHeader {
-    const given = primaryKey ?? config.primaryKey ?? [];
+    const declared = primaryKey ?? config.primaryKey;
+    const given = declared ?? [];
+    // An empty list says that nothing identifies a row, so there is nothing to guess or to warn about.
+    const noKey = declared?.length === 0;
     // Asking for combinations accepts the guess as it is.
     const trustGuess = given.length > 0 || config.preferCompositeKeys === true;
     if (!existing) {
-        const key = trustGuess ? keysOf(inferred) : chooseKey(inferred, data, config, table);
-        if (key.length === 0) warnKeyless(keysOf(inferred), config, table);
+        const key = noKey ? [] : trustGuess ? keysOf(inferred) : chooseKey(inferred, data, config, table);
+        if (key.length === 0 && !noKey) warnKeyless(keysOf(inferred), config, table);
         return fitNewTable(withKey(inferred, key), data, config, given);
     }
 
@@ -33,7 +36,10 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     assertKeySupplied(inferred, existing, table);
     if (given.length > 0) return kept;
     const keys = keysOf(existing);
-    if (keys.length === 0 && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
+    if (noKey && config.insertType !== "INSERT" && keys.some(key => !existing[key].autoIncrement)) {
+        config.logger?.warn?.(`'${table ?? "This table"}' already has the primary key ${keys.join(" + ")}, so rows with the same key still replace each other. primaryKey: [] only applies when autosql creates the table.`);
+    }
+    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
 
     const empty = keys.filter(key => !existing[key].autoIncrement && data.some(row => (row[key] ?? null) === null));
     if (empty.length > 0) {
@@ -45,7 +51,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     }
     // One load can't show that the table's key is wrong, so it isn't guessed again.
     // Nor is a missing key added: stored rows may already repeat it.
-    if (!config.updatePrimaryKey || keys.length === 0) return withKey(kept, keys);
+    if (!config.updatePrimaryKey || keys.length === 0 || noKey) return withKey(kept, keys);
     if (trustGuess) return kept;
     // A key that already identifies a row stays, and so does one that autosql didn't make: somebody chose it.
     const settled = !("dwh_created_at" in existing) || identifiesRow(keys, table);

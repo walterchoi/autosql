@@ -743,7 +743,7 @@ export class AutoSQLHandler {
             const existing = (await this.fetchTableMetadata(nestedTable)).currentMetaData;
             const links = linkColumns(parentTable, parentKey, nestedTable, rows, existing);
             const nestedRows = linkRows(rows, links);
-            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, Object.values(links), undefined, { existing, isList });
+            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? Object.values(links) : undefined, undefined, { existing, isList });
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {
                 comparedMetaData = compareMetaData(currentMetaData || null, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);

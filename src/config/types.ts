@@ -121,6 +121,7 @@ export interface DatabaseConfig {
         [tableName: string]: MetadataHeader;
       };
       updatePrimaryKey?: boolean;
+      /** Unset: autosql guesses one for a new table. `[]`: the table gets no key. */
       primaryKey?: string[];
 
       /** Default false, used only when no natural key is found. Such a table appends on every load, never upserts.
