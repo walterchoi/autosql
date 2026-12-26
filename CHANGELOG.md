@@ -11,6 +11,10 @@
   - A host that dies during a load ends it, instead of every row being tried on its own.
 
 ### 🐛 Bug fixes
+- **Postgres and SQL Server: losing an idle connection no longer ends the Node process.** When the server closed a pooled
+  connection, in a restart or failover for example, the driver raised an `error` event that nothing listened for. It is now a
+  warning, and the next query opens a new connection.
+- **`testConnection()` returns `false` when the connection fails.** It always returned `true`.
 - **Connection errors keep the driver's code** (`ECONNREFUSED`, for example) through `checkSchemaExists`, `openStream`,
   `autoSQL` and `establishConnection`, which used to drop it.
 

@@ -66,6 +66,9 @@ export class PostgresDatabase extends Database {
                 stream: sshStream ? () => sshStream : undefined,
                 ...timedClient
             });
+            pool.on("error", this.ignoreLostConnection);
+            // The pool listens only while a client is idle. For one in use, the next query reports the loss.
+            pool.on("connect", client => { client.on("error", () => undefined); });
             this.connection = pool;
             return Promise.resolve();
         } catch (error) {

@@ -88,6 +88,7 @@ export class SqlServerDatabase extends Database {
                 enableArithAbort: true,
             },
         });
+        pool.on("error", this.ignoreLostConnection);
         try {
             await pool.connect();
         } catch (error) {

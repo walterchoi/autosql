@@ -136,6 +136,11 @@ export abstract class Database {
         return timedOut && limit !== undefined ? new ConnectTimeoutError(limit, error) : error;
     }
 
+    /** Drivers report a dropped idle connection as an "error" event, and Node ends the process if nothing listens for it. */
+    protected ignoreLostConnection = (error: unknown): void => {
+        this.warn(`A pooled database connection was lost: ${this.describe(error)} The next query opens a new one.`);
+    };
+
     /** The database's own text can quote row values ("Duplicate entry 'ann@x.com'"). */
     protected describe(error: unknown): string {
         if (!this.config.redactErrors || error instanceof LoadAbortedError || error instanceof ConnectTimeoutError) return caughtErrorMessage(error);
@@ -281,7 +286,7 @@ export abstract class Database {
     public async testConnection(): Promise<boolean> {
         try {
             const result = await this.runQuery({ query: "SELECT 1 AS solution;"});
-            return !!result;
+            return result.success;
         } catch (error) {
             this.error(`Test connection failed: ${error instanceof Error ? error.message : String(error)}`);
             return false;

@@ -83,6 +83,11 @@ export const connectTimeoutSuite = (config: DatabaseConfig) => describe(`connect
         expect(Math.max(load.ms, stream.ms)).toBeLessThan(2 * (3 * T + 2000) + 1500);
     }, 20000);
 
+    test("testConnection says no", async () => {
+        const { db } = await open(true);
+        expect(await db.testConnection()).toBe(false);
+    });
+
     test("the database's own error text stays hidden, ours doesn't", async () => {
         const { db } = await open(true, { redactErrors: true });
         expect((await db.runQuery("SELECT 1", 1)).error).toContain("connectTimeoutMs");
@@ -120,4 +125,14 @@ export const connectTimeoutSuite = (config: DatabaseConfig) => describe(`connect
         const result = await db.runWriteOnce({ query: "INSERT INTO test_schema.nowhere (id) VALUES (1)", params: [] });
         expect({ code: result.errorCode, error: result.error }).toMatchObject({ code: CODE });
     }, 20000);
+
+    test("losing an idle connection doesn't end the process, and the next query works", async () => {
+        const warnings: string[] = [];
+        const { gate, db } = await open(false, { connectTimeoutMs: undefined, logger: { warn: m => { warnings.push(m); } } });
+        expect((await db.runQuery("SELECT 1 AS one")).success).toBe(true);
+        gate.drop();
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect((await db.runQuery("SELECT 1 AS one")).success).toBe(true);
+        if (config.sqlDialect === "pgsql") expect(warnings.join()).toContain("connection was lost");
+    });
 });

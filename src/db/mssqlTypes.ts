@@ -35,6 +35,7 @@ export interface MssqlPool {
     connect(): Promise<unknown>;
     close(): Promise<unknown>;
     request(): MssqlRequest;
+    on(event: "error", listener: (error: unknown) => void): unknown;
 }
 
 export interface MssqlModule {
