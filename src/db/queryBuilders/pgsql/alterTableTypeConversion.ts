@@ -1,4 +1,4 @@
-import { isNumeric, isInteger, isFloating, isText, isBoolean } from "../../../config/groupings";
+import { isNumeric, isInteger, isFloating, isText, isBoolean, isDate } from "../../../config/groupings";
 import { escapeIdentifier, assertSafeTypeToken } from "../../utils/escape";
 import { PGSQL_CONFIG } from "../../config/pgsqlConfig";
 
@@ -75,5 +75,10 @@ export function getUsingClause(columnName: string, oldType: string, newType: str
         return newType === "json" ? `TO_JSONB(${q(columnName)})` : `${q(columnName)}::TEXT`;
     }
 
-    return `NULLIF(${q(columnName)}, '')::${toServer(newType)}`;
+    if (isDate(oldType) && newType === "datetimetz") {
+        // Without a zone these are UTC. A plain cast would read them in the session's zone.
+        return `${q(columnName)}::timestamp AT TIME ZONE 'UTC'`;
+    }
+
+    return isText(oldType) ? `NULLIF(${q(columnName)}, '')::${toServer(newType)}` : `${q(columnName)}::${toServer(newType)}`;
 }

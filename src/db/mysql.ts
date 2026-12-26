@@ -277,8 +277,8 @@ export class MySQLDatabase extends Database {
         return { query: `CREATE SCHEMA IF NOT EXISTS ${escapeIdentifier(schemaName, "mysql")};` };
     }
 
-    protected async orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): Promise<QueryInput[]> {
-        const queries = [...dropUniques, ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig())];
+    protected async orderAlterQueries({ table, changes, dropIndexes, changesKey }: AlterPlan): Promise<QueryInput[]> {
+        const queries = [...dropIndexes, ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig())];
         const relaxed = columnsToRelax(changes, this.getConfig());
         if (relaxed.length > 0) {
             const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));

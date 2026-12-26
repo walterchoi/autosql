@@ -414,9 +414,9 @@ export function parseDatabaseMetaData(rows: DataRow[], dialectConfig?: DialectCo
         // Only COLUMN_TYPE tells them apart; mapping every tinyint to boolean would collapse values to 0/1.
         const columnType = String(normalizedRow["column_type"] || "").toLowerCase();
         const isNonBooleanTinyint = serverType === "tinyint" && columnType !== "" && columnType !== "tinyint(1)";
-        const dataType = isNonBooleanTinyint
-            ? "tinyint"
-            : (dialectConfig?.translate.serverToLocal[serverType] || serverType);
+        const localType = isNonBooleanTinyint ? "tinyint" : (dialectConfig?.translate.serverToLocal[serverType] || serverType);
+        // nvarchar(MAX) has no length. Left as a varchar, a copy of the column would be nvarchar, which means nvarchar(1).
+        const dataType = dialectConfig?.dialect === "sqlserver" && localType === "varchar" && lengthInfo.length === undefined ? "text" : localType;
         const columnKey = ((normalizedRow["column_key"] || "") as string).toUpperCase();
 
         let normalizedLength: number | undefined = lengthInfo.length;
@@ -976,6 +976,8 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
         }
 
         const isNumberLike = GROUPINGS.intGroup.includes(columnType) || GROUPINGS.specialIntGroup.includes(columnType);
+        // Alike what a boolean column's stored values become when the column turns into a number.
+        if (isNumberLike && /^(true|false)$/i.test(strValue)) return /^t/i.test(strValue) ? "1" : "0";
         if (isNumberLike) {
             const normalised = normalizeNumber(value, databaseConfig?.thousandsSeparator, databaseConfig?.decimalSeparator) || strValue;
             const precision = databaseConfig?.decimalMaxLength ?? dialectConfig.maxDecimalScale;

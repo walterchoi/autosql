@@ -4,6 +4,7 @@ import { escapeIdentifier, escapeLiteral, assertSafeLength, placeholder, qualify
 import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
+import { isNumeric } from '../config/groupings';
 import { NULL_VALUES, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
@@ -195,7 +196,7 @@ export function buildDropStreamStagingTableQuery(
 }
 
 const MYSQL_NUMERIC = ['int', 'bigint', 'smallint', 'tinyint', 'mediumint'];
-const MYSQL_FLOAT   = ['float', 'double'];
+// float and double go in as text, which MySQL converts exactly. Its DECIMAL has no decimals unless told, so 12.5 became 13.
 const MYSQL_DATE    = ['date'];
 const MYSQL_DATETIME = ['datetime', 'datetimetz', 'timestamp'];
 const MYSQL_TIME    = ['time'];
@@ -236,7 +237,6 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
         decimalTarget: (len, dec) => `DECIMAL(${len},${dec})`,
         groups: [
             { types: MYSQL_NUMERIC, target: 'SIGNED' },
-            { types: MYSQL_FLOAT, target: 'DECIMAL' },
             { types: MYSQL_DATETIME, target: 'DATETIME' },
             { types: MYSQL_DATE, target: 'DATE' },
             { types: MYSQL_TIME, target: 'TIME' },
@@ -280,6 +280,8 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
     const cfg = CAST_DIALECTS[dialect];
     const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
+    // An existing Postgres NUMERIC can have no limits, and a default scale would round its values.
+    if (t === 'decimal' && colDef.length === undefined && dialect === 'pgsql') return cfg.wrap(q, 'DECIMAL');
     if (t === 'decimal') {
         const len = assertSafeLength(colDef.length  ?? 10, 'length');
         const dec = assertSafeLength(colDef.decimal ?? 2, 'decimal');
@@ -297,6 +299,7 @@ export function needsConversion(rows: DataRow[], metaData: MetadataHeader, confi
     if (config.thousandsSeparator === '.') return true;
     return Object.keys(metaData).some(column => {
         const { type, fractionDigits } = metaData[column];
+        if (isNumeric(type ?? '')) return rows.some(row => /^(true|false)$/i.test(String(row[column])));
         if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
         if (config.columnDateOrders && column in config.columnDateOrders) return true;
         const cutsFractions = config.sqlDialect === 'mysql' ? !fractionDigits : fractionDigits !== undefined;

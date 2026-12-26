@@ -3,7 +3,8 @@ import { escapeIdentifier, escapeLiteral } from "./utils/escape";
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
 import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
-import { isMetadataHeader, normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
+import { isText } from '../config/groupings';
+import { generateSafeConstraintName, isMetadataHeader, normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { DEFAULTS, MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import { applyPendingPrimaryKeyFlags, compareMetaData } from "../helpers/metadata";
 import type { AutoSQLHandler } from "./autosql";
@@ -15,7 +16,7 @@ export function asQuery(query: QueryInput): QueryWithParams {
     return typeof query === "string" ? { query, params: [] } : query;
 }
 
-export interface AlterPlan { table: string; changes: AlterTableChanges; dropUniques: QueryInput[]; isStagingTable: boolean; changesKey: boolean; }
+export interface AlterPlan { table: string; changes: AlterTableChanges; dropIndexes: QueryInput[]; isStagingTable: boolean; changesKey: boolean; }
 
 /** mysql2 `code`, Postgres SQLSTATE, or SQL Server error number. */
 export function driverErrorCode(err: unknown): string | undefined {
@@ -193,6 +194,24 @@ export abstract class Database {
             .map(row => normalizeResultKeys(row))
             .filter(row => columns.includes(row.columns as string))
             .map(row => this.getDropUniqueConstraintQuery(table, row.index_name as string));
+    }
+
+    /** autosql indexed the column while its values were short. Once they aren't, the database refuses the column or its rows.
+     * Only indexes it named itself: one made by hand is not ours to drop. */
+    private async getDropOutgrownIndexesQueries(table: string, changes: AlterTableChanges): Promise<QueryInput[]> {
+        const limit = this.config.maxKeyLength ?? DEFAULTS.maxKeyLength;
+        const outgrown = Object.entries(changes.modifyColumns).filter(([, { type, length }]) =>
+            isText(type ?? "") && (type !== "varchar" || (length ?? 0) >= limit)).map(([column]) => column);
+        if (outgrown.length === 0) return [];
+        const found = await this.runQuery(this.builders.index.getUniqueIndexesQuery(table, undefined, this.getConfig().schema, false));
+        if (!found.success) throw errorWithCode(`Failed to read the indexes of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
+        const indexes = new Set((found.results ?? []).map(row => normalizeResultKeys(row)).map(row => `${String(row.index_name)}|${String(row.columns)}`));
+        return outgrown.flatMap(column => {
+            const name = generateSafeConstraintName(table, column, "index");
+            if (!indexes.has(`${name}|${column}`)) return [];
+            this.warn(`Dropping autosql's index on '${column}' in '${table}': its text is now too long to index.`);
+            return [this.getDropUniqueConstraintQuery(table, name)];
+        });
     }
 
     /** Otherwise a change held back by an opt-in flag that defaults to false would go unnoticed (R9). */
@@ -792,15 +811,16 @@ export abstract class Database {
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         const dropUniques = changes.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints
             ? await this.getDropDuplicatedUniquesQueries(table, changes.noLongerUnique) : [];
-        return this.orderAlterQueries({ table, changes, dropUniques, isStagingTable, changesKey: mayChangeKey && changes.primaryKeyChanges.length > 0 });
+        const dropIndexes = isStagingTable ? [] : await this.getDropOutgrownIndexesQueries(table, changes);
+        return this.orderAlterQueries({ table, changes, dropIndexes: [...dropUniques, ...dropIndexes], isStagingTable, changesKey: mayChangeKey && changes.primaryKeyChanges.length > 0 });
     }
 
     /** The old key goes before the column changes, and the new one comes after them. No COMMIT in between: a failure after one
      * would leave the table with no primary key (A9). */
-    protected orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
+    protected orderAlterQueries({ table, changes, dropIndexes, changesKey }: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
         return [
             ...(changesKey && changes.primaryKeyExistedBefore !== false ? [this.getDropPrimaryKeyQuery(table)] : []),
-            ...dropUniques,
+            ...dropIndexes,
             ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig()),
             ...(changesKey ? [this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges)] : []),
         ];

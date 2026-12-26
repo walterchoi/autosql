@@ -22,7 +22,8 @@ describe("collateTypes function", () => {
         expect(collateTypes(["date", "date"])).toBe("date");
         expect(collateTypes(["datetime", "datetime"])).toBe("datetime");
         expect(collateTypes(["datetimetz", "datetime"])).toBe("datetimetz");
-        expect(collateTypes(["date", "time"])).toBe("datetime");
+        // As a datetime, the database would make up the missing half.
+        expect(collateTypes(["date", "time"])).toBe("varchar");
     });
 
     test("collates text-based types correctly", async () => {
@@ -34,7 +35,9 @@ describe("collateTypes function", () => {
     test("handles conflicting or unknown types gracefully", async () => {
         expect(collateTypes(["int", "varchar"])).toBe("varchar");
         expect(collateTypes(["boolean", "datetime"])).toBe("varchar");
-        expect(collateTypes(["json", "int"])).toBe("varchar");
+        expect(collateTypes(["json", "int"])).toBe("text");
+        expect(collateTypes(["json", "varchar"])).toBe("text");
+        expect(collateTypes(["longtext", "json"])).toBe("longtext");
     });
 
     test("handles empty and null cases correctly", async () => {

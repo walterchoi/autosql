@@ -1,3 +1,24 @@
+## [4.2.0] - Unreleased
+
+### 🐛 Bug fixes
+Found by loading one kind of value and then another into the same column, for every pair of 28 kinds, on every load path.
+- **MySQL and Postgres: streams no longer round decimals.** A streamed `12.5` going into a MySQL floating-point column was stored
+  as `13`, and into a Postgres `NUMERIC` without a scale it kept two decimals. **Check values streamed into such columns.**
+- **A time and a date in one column are kept as text.** MySQL and SQL Server added a made-up day, so `13:14:15` became
+  `2026-12-26 13:14:15` or `1900-01-01 13:14:15`. Postgres failed the load.
+- **Postgres: a date column takes a datetime, and a datetime column one with a time zone.** The load failed.
+- **`true` and `false` can go into a number column**, as `1` and `0`. The load failed.
+- **Objects and lists can share a column with text or numbers.** The column became too short for them, and the load failed.
+- **A column can grow into long text after autosql indexed it.** MySQL and SQL Server refused. autosql now drops its own index on
+  that column, with a warning. It never drops an index you made.
+- **MySQL: a column of other values can take a datetime with fractions of a second.** The `ALTER` was invalid SQL.
+- **SQL Server: a whole-number column has room for its stored values when it turns into a decimal.** The load failed.
+- **Postgres: `addHistory` works on tables with an object or list column.** Every load failed.
+- **SQL Server: history keeps long text whole.** The history column was created one character wide, so later loads failed.
+
+### ⚠ Known gaps
+- If the whole key is a date and time, and the column later turns into text, re-sent rows are added instead of updated.
+
 ## [4.1.0] - 2026-12-26
 
 ### ✨ New

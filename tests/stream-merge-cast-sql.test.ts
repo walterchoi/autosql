@@ -29,7 +29,7 @@ describe("buildMergeFromStreamQuery — per-dialect CAST clauses (pre-dedup char
         const d: supportedDialects = "mysql";
         expect(selectListOf(d, metaData)).toBe([
             `CAST(${q("a_int", d)} AS SIGNED)`,
-            `CAST(${q("a_float", d)} AS DECIMAL)`,
+            q("a_float", d),
             `CAST(${q("a_decimal", d)} AS DECIMAL(12,4))`,
             `CAST(${q("a_datetime", d)} AS DATETIME)`,
             `CAST(${q("a_date", d)} AS DATE)`,
