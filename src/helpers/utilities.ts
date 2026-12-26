@@ -4,6 +4,7 @@ import { GROUPINGS } from "../config/groupings";
 import crypto from 'crypto';
 import { fitTableName } from './stagingNames';
 import { toIsoDate } from './dateOrder';
+import { isIP } from 'net';
 import { COMMIT_UNKNOWN, errorMessage } from '../errors';
 export function isObject(val: unknown): boolean {
     return val !== null && typeof val === "object";
@@ -79,6 +80,13 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
 
         if (merged.insertStack !== undefined && merged.insertStack <= 0) {
             throw new Error("insertStack must be greater than 0.");
+        }
+        if (merged.dialAddress !== undefined) {
+            if (typeof merged.dialAddress !== "string" || isIP(merged.dialAddress) === 0) throw new Error("dialAddress must be an IP address.");
+            if (merged.sshConfig || merged.sshStream) throw new Error("dialAddress can't be combined with an SSH tunnel, which has its own destination_address.");
+            if (!merged.host || (isIP(merged.host) !== 0 && merged.host !== merged.dialAddress)) {
+                throw new Error("dialAddress needs `host` to be the server's name, which its TLS certificate is checked against.");
+            }
         }
         if (merged.connectTimeoutMs !== undefined
             && (!Number.isInteger(merged.connectTimeoutMs) || merged.connectTimeoutMs < 1 || merged.connectTimeoutMs > 600000)) {

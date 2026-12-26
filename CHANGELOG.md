@@ -1,5 +1,10 @@
 ## [4.2.0] - Unreleased
 
+### ✨ New
+- **`dialAddress`** connects to an IP address you have already checked, while `host` stays the name that TLS checks the certificate
+  against. It closes the gap in which a second DNS lookup can lead to another server. It works the same on all three databases;
+  before, only Postgres could do this, by hand.
+
 ### 🐛 Bug fixes
 Found by loading one kind of value and then another into the same column, for every pair of 28 kinds, on every load path.
 - **MySQL and Postgres: streams no longer round decimals.** A streamed `12.5` going into a MySQL floating-point column was stored

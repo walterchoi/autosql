@@ -1,5 +1,7 @@
 import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import crypto from "crypto";
+import { once } from "events";
+import type { Socket } from "net";
 import { Database, asQuery, isPlainTextBatch } from "./database";
 import type { AlterPlan, ArrayInsertBuilder } from "./database";
 import type { MssqlModule, MssqlPool, MssqlTransaction } from "./mssqlTypes";
@@ -84,6 +86,7 @@ export class SqlServerDatabase extends Database {
             options: {
                 ...sslOptions,
                 enableArithAbort: true,
+                ...(this.config.dialAddress ? { connector: () => this.dialled() } : {}),
             },
         });
         pool.on("error", this.ignoreLostConnection);
@@ -94,6 +97,18 @@ export class SqlServerDatabase extends Database {
             throw this.normalizeError(error);
         }
         this.connection = pool;
+    }
+
+    /** tedious waits for a connected socket, and doesn't close one that is still connecting when its time runs out. */
+    private async dialled(): Promise<Socket> {
+        const socket = this.dial(1433);
+        const timer = setTimeout(() => { socket.destroy(new Error("connect timeout")); }, this.config.connectTimeoutMs ?? 15000);
+        try {
+            await once(socket, "connect");
+            return socket;
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** Omitting `ssl` means no forced TLS and a trusted self-signed cert, the local-dev default.

@@ -1,6 +1,8 @@
 import type { QueryBuilders } from "./queryBuilders/shared/queryBuilders";
 import { escapeIdentifier, escapeLiteral } from "./utils/escape";
 import { AsyncLocalStorage } from 'async_hooks';
+import { connect } from 'net';
+import type { Socket } from 'net';
 import { isValidSingleQuery } from './utils/validateQuery';
 import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
 import { isText } from '../config/groupings';
@@ -134,6 +136,11 @@ export abstract class Database {
                 (error: unknown) => { reject(signal.aborted ? new LoadAbortedError() : error as Error); })
                 .finally(() => { clearTimeout(fallback); signal.removeEventListener("abort", stop); });
         });
+    }
+
+    /** A socket to `dialAddress`, set up as the drivers set up their own. */
+    protected dial(defaultPort: number): Socket {
+        return connect({ host: this.config.dialAddress, port: this.config.port || defaultPort, noDelay: true, keepAlive: true });
     }
 
     /** Only with `connectTimeoutMs`, so callers without it keep seeing the driver's own error. */

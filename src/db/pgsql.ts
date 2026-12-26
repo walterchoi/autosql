@@ -38,7 +38,10 @@ export class PostgresDatabase extends Database {
                 throw new Error("Missing required dependency 'pg'. Please install it to use PgDatabase.");
             }
 
-            const ssl = this.config.ssl;
+            const { dialAddress, host } = this.config;
+            // pg takes the name for TLS from `host`, unless it is told.
+            const ssl = this.config.ssl && dialAddress && dialAddress !== host
+                ? { servername: host, ...(this.config.ssl === true ? {} : this.config.ssl) } : this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             const sshStream = this.config.sshStream;
             const connectionTimeoutMillis = this.config.connectTimeoutMs;
@@ -50,7 +53,7 @@ export class PostgresDatabase extends Database {
                 }
             };
             const pool = new Pg.Pool({
-                host: this.config.host,
+                host: dialAddress ?? host,
                 user: this.config.user,
                 password: this.config.password,
                 database: this.config.database,

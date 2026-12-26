@@ -74,7 +74,7 @@ export class MySQLDatabase extends Database {
                 // mysql2 rejects `ssl: true`; `{}` enables TLS with default verification.
                 ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
                 ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
-                ...(this.config.sshStream ? { stream: this.config.sshStream } : {})
+                ...(this.config.sshStream ? { stream: this.config.sshStream } : this.config.dialAddress ? { stream: () => this.dial(3306) } : {})
             });
             return Promise.resolve();
         } catch (error) {

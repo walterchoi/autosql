@@ -206,6 +206,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 
 Config fields are listed here; full behavior (including the least-privilege/BYOD guarantees) is in [Security & safe operation](security.md).
 
+- `dialAddress?: string` — an IP address to connect to instead of looking up `host`. `host` stays the server's name: TLS checks the certificate against it and sends it as SNI. Use it when you have resolved and checked the address yourself, so that a second lookup can't lead somewhere else (DNS rebinding). Can't be combined with an SSH tunnel. On MySQL, set `ssl.verifyIdentity: true` as well, or the name isn't checked.
 - `connectTimeoutMs?: number` — the longest one attempt to connect may take, in milliseconds (1 to 600000). Unset keeps the driver's own limit: none for `pg`, 10 seconds for `mysql2` and 15 seconds for `mssql`. A failure has the code `AUTOSQL_CONNECT_TIMEOUT`.
   - **Most calls try three times, one second apart,** so a host that never answers costs three times this setting plus two seconds. With `7000` that is 23 seconds. A load or stream can take longer, because it also tries to clean up.
   - It covers the network connection, TLS and the login. It doesn't cover queries, or waiting for a free connection in a busy pool. An SSH tunnel has its own limit, `sshConfig.timeout`.
