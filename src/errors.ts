@@ -1,3 +1,8 @@
+/** Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to. */
+export function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
 /** The connection dropped during COMMIT, so the rows may or may not be stored. Only a keyed upsert is retried by itself. */
 export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
 

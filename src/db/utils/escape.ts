@@ -43,6 +43,16 @@ export function escapeIdentifier(name: string, dialect: supportedDialects): stri
     return `${quote}${name.split(quote).join(quote + quote)}${quote}`;
 }
 
+/** Quotes schema and table separately, so a dot in either stays part of the name (A13). */
+export function qualify(table: string, dialect: supportedDialects, schema?: string): string {
+    return `${schema ? `${escapeIdentifier(schema, dialect)}.` : ""}${escapeIdentifier(table, dialect)}`;
+}
+
+/** `position` counts from 1. mssql's names count from 0. */
+export function placeholder(dialect: supportedDialects, position: number): string {
+    return dialect === "mysql" ? "?" : dialect === "pgsql" ? `$${position}` : `@p${position - 1}`;
+}
+
 /** Only for values that can't be parameter-bound, such as a column DEFAULT.
  * Backslashes are escaped for MySQL only: Postgres treats `\` literally with standard_conforming_strings on (default). */
 export function escapeLiteral(value: string | number | boolean, dialect: supportedDialects): string {

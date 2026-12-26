@@ -1,26 +1,23 @@
 import crypto from "crypto";
 import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
-import { Database, driverErrorCode, isPlainTextBatch } from "./database";
+import { Database, asQuery, driverErrorCode, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
 import { PGSQL_PERMANENT_ERRORS } from './permanentErrors/pgsql';
-import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
 import { PGSQL_CONFIG } from "./config/pgsqlConfig";
-import { isValidSingleQuery } from './utils/validateQuery';
-import { escapeIdentifier, escapeLiteral } from './utils/escape';
-import { compareMetaData, applyPendingPrimaryKeyFlags } from '../helpers/metadata';
+import { escapeIdentifier, qualify } from './utils/escape';
 import { PostgresTableQueryBuilder } from "./queryBuilders/pgsql/tableBuilder";
 import { PostgresIndexQueryBuilder } from "./queryBuilders/pgsql/indexBuilder";
 import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { isMetadataHeader } from "../helpers/utilities";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
-import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = PGSQL_CONFIG
 
 const ARRAY_INSERT_MIN_ROWS = 300;
 
 export class PostgresDatabase extends Database {
+    protected readonly builders = { table: PostgresTableQueryBuilder, index: PostgresIndexQueryBuilder, insert: PostgresInsertQueryBuilder };
     private schemaLockConnections: Map<string, PoolClient> = new Map();
 
     constructor(config: DatabaseConfig) {
@@ -77,6 +74,7 @@ export class PostgresDatabase extends Database {
     }
 
     private async checkout(): Promise<PoolClient> {
+        if (!this.connection) await this.establishConnection();
         try {
             return await (this.connection as Pool).connect();
         } catch (error) {
@@ -93,7 +91,6 @@ export class PostgresDatabase extends Database {
 
     public async bulkLoadRows(table: string, columns: string[], rows: unknown[][]): Promise<QueryResult> {
         const start = new Date();
-        if (!this.connection) await this.establishConnection();
         if (rows.length === 0) {
             return { start, end: new Date(), duration: 0, success: true, affectedRows: 0 };
         }
@@ -106,13 +103,12 @@ export class PostgresDatabase extends Database {
             throw new Error("Missing optional dependency 'pg-copy-streams' (required for bulkLoad on PostgreSQL).");
         }
         const schema = this.getConfig().schema;
-        const schemaPrefix = schema ? `${escapeIdentifier(schema, "pgsql")}.` : "";
         const colList = columns.map(c => escapeIdentifier(c, "pgsql")).join(", ");
         // COPY needs one client for the whole stream.
         const client = await this.checkout();
         try {
             const stream: NodeJS.WritableStream = client.query(
-                copyFrom(`COPY ${schemaPrefix}${escapeIdentifier(table, "pgsql")} (${colList}) FROM STDIN`)
+                copyFrom(`COPY ${qualify(table, "pgsql", schema)} (${colList}) FROM STDIN`)
             );
             await new Promise<void>((resolve, reject) => {
                 stream.on("error", reject);
@@ -135,7 +131,6 @@ export class PostgresDatabase extends Database {
 
     public async acquireSchemaLock(table: string, timeoutSeconds: number): Promise<void> {
         const [lockKey1, lockKey2] = this.getLockKey(table);
-        if (!this.connection) await this.establishConnection();
         let client: PoolClient | undefined;
         try {
             client = await this.checkout();
@@ -151,10 +146,7 @@ export class PostgresDatabase extends Database {
             }
             if (!acquired) {
                 // The catch below releases it; releasing here too would double-release on timeout.
-                throw new SchemaLockTimeoutError(
-                    `Could not acquire schema lock for table '${table}' within ${timeoutSeconds}s. ` +
-                    `Another process may be modifying this table's schema. Increase schemaLockTimeout or retry later.`
-                );
+                throw this.schemaLockTimeout(table, timeoutSeconds);
             }
             this.registerSchemaLockConnection(this.schemaLockConnections, table, client);
         } catch (error) {
@@ -164,19 +156,7 @@ export class PostgresDatabase extends Database {
     }
 
     public async releaseSchemaLock(table: string): Promise<void> {
-        const [lockKey1, lockKey2] = this.getLockKey(table);
-        const client = this.schemaLockConnections.get(table);
-        if (!client) return;
-        // Unregister before awaiting so a concurrent acquire/release can't see a half-torn-down entry.
-        this.schemaLockConnections.delete(table);
-        try {
-            await client.query('SELECT pg_advisory_unlock($1, $2)', [lockKey1, lockKey2]);
-            client.release();
-        } catch (error) {
-            // Destroy, don't pool, a client still holding the lock: Postgres frees session locks on session end.
-            this.warn(`releaseSchemaLock: failed to release schema lock for '${table}'; destroying the connection so a lock-holding connection is not returned to the pool — ${error instanceof Error ? error.message : String(error)}`);
-            try { client.release(true); } catch { /* connection already broken */ }
-        }
+        await this.unlockSchema(this.schemaLockConnections, table, client => client.query('SELECT pg_advisory_unlock($1, $2)', this.getLockKey(table)));
     }
 
     public getDialectConfig() {
@@ -193,52 +173,24 @@ export class PostgresDatabase extends Database {
         return typeof severity === "string" && !/^(08|57P|40003)/.test(code ?? "");
     }
 
-    async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-    
-        if (!isValidSingleQuery(query, "pgsql")) {
-            throw new Error("Each query in the transaction must be a single statement.");
-        }
-    
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-    
-        let client: PoolClient | null = null;
+    protected async checkSyntax(query: string): Promise<void> {
+        const client = await this.checkout();
         try {
-            client = await this.checkout();
-    
-            if (
-                query.trim().toLowerCase().startsWith("select") ||
-                query.trim().toLowerCase().startsWith("insert") ||
-                query.trim().toLowerCase().startsWith("update") ||
-                query.trim().toLowerCase().startsWith("delete")
-            ) {
+            if (/^\s*(select|insert|update|delete)/i.test(query)) {
                 await client.query(`PREPARE validate_stmt AS ${query}`);
                 await client.query(`DEALLOCATE validate_stmt`);
             } else {
                 // DDL can't be PREPAREd, so run it in a transaction and roll back.
                 await client.query("BEGIN;");
                 await client.query(query);
-                await client.query("ROLLBACK;");
             }
-    
-            return { success: true };
-        } catch (error) {
-            if(client) await client.query("ROLLBACK;");
-            this.error(`PostgreSQL testQuery failed: ${error instanceof Error ? error.message : String(error)}`);
-            throw error;
         } finally {
-            if (client) client.release();
+            await client.query("ROLLBACK;").catch(() => undefined);
+            client.release();
         }
-    }    
-
-    protected async acquireConnection(): Promise<PoolClient> {
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-        return this.checkout();
     }
+
+    protected acquireConnection(): Promise<PoolClient> { return this.checkout(); }
 
     protected releaseConnection(client: PoolClient): void {
         client.release();
@@ -254,13 +206,7 @@ export class PostgresDatabase extends Database {
     }
 
     protected async executeQuery(queryOrParams: QueryInput, client?: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number }> {
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-        const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
-
+        const { query, params = [] } = asQuery(queryOrParams);
         const pinned = !!client;
         let conn: PoolClient | null = client ?? null;
         try {
@@ -289,7 +235,7 @@ export class PostgresDatabase extends Database {
         // Costs a catalog lookup, so it only pays from a few statements up.
         if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
         const schema = this.getConfig().schema;
-        const target = `${schema ? `${escapeIdentifier(schema, "pgsql")}.` : ""}${escapeIdentifier(table, "pgsql")}`;
+        const target = qualify(table, "pgsql", schema);
         // Cast to the column's REAL type, as a VALUES placeholder would be; any other could round or reject differently.
         // Typmod -1 because format_type(bpchar, NULL) gives `character`, which as a cast means character(1).
         const result = await this.runQuery({
@@ -329,129 +275,5 @@ export class PostgresDatabase extends Database {
 
     getCreateSchemaQuery(schemaName: string): QueryInput {
         return { query: `CREATE SCHEMA IF NOT EXISTS ${escapeIdentifier(schemaName, "pgsql")};`};
-    }
-
-    getCheckSchemaQuery(schemaName: string | string[]): QueryInput {
-        if (Array.isArray(schemaName)) {
-            return { query: `SELECT ${schemaName
-                .map(
-                    (db) =>
-                        `(CASE WHEN EXISTS (SELECT NULL FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${escapeLiteral(db, "pgsql")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(db, "pgsql")}`
-                )
-                .join(", ")};`};
-        }
-        return { query: `SELECT (CASE WHEN EXISTS (SELECT NULL FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${escapeLiteral(schemaName, "pgsql")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(schemaName, "pgsql")};`};
-    }
-
-    getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
-            return PostgresTableQueryBuilder.getCreateTableQuery(table, headers, this.getConfig());
-        }
-    
-    async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
-        let alterTableChanges: AlterTableChanges;
-        let updatedMetaData: MetadataHeader
-        // Staging tables are cloned without keys, so DROP/ADD PRIMARY KEY against one would fail.
-        const stagingPrefix = this.getConfig().stagingPrefix ?? "temp_staging__";
-        const isStagingTable = table.startsWith(stagingPrefix);
-        const alterPrimaryKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
-
-        if (isMetadataHeader(alterTableChangesOrOldHeaders)) {
-                    if (!newHeaders) {
-                        throw new Error("Missing new headers for ALTER TABLE query");
-                    }
-                    ({ changes: alterTableChanges, updatedMetaData }  = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger));
-                    // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
-                    // target a constraint the live table doesn't have.
-                    if (alterPrimaryKey) applyPendingPrimaryKeyFlags(updatedMetaData, alterTableChanges.primaryKeyChanges);
-                    this.updateTableMetadata(table, updatedMetaData, "metaData")
-                } else {
-                    alterTableChanges = alterTableChangesOrOldHeaders;
-                }
-        const queries: QueryInput[] = [];
-
-        if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
-
-        // No COMMIT/BEGIN around the PK change: a failure after a mid-way COMMIT would leave the table with
-        // no primary key (A9).
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey && alterTableChanges.primaryKeyExistedBefore !== false) {
-            queries.push(this.getDropPrimaryKeyQuery(table));
-        }
-
-        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
-        if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
-        }
-        const alterQueries = PostgresTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
-        queries.push(...alterQueries);
-
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
-            queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
-        }
-
-        return queries;
-    }
-
-    getDropTableQuery(table: string): QueryInput {
-        return PostgresTableQueryBuilder.getDropTableQuery(table, this.getConfig().schema);
-    }
-
-    getTableExistsQuery(schema: string, table: string): QueryInput {
-        return PostgresTableQueryBuilder.getTableExistsQuery(schema, table);
-    }
-
-    getTableMetaDataQuery(schema: string, table: string): QueryInput {
-        return PostgresTableQueryBuilder.getTableMetaDataQuery(schema, table);
-    }
-
-    getPrimaryKeysQuery(table: string): QueryInput {
-        return PostgresIndexQueryBuilder.getPrimaryKeysQuery(table, this.getConfig().schema);
-    }
-
-    getForeignKeyConstraintsQuery(table: string): QueryInput {
-        return PostgresIndexQueryBuilder.getForeignKeyConstraintsQuery(table, this.getConfig().schema);
-    }
-
-    getViewDependenciesQuery(table: string): QueryInput {
-        return PostgresIndexQueryBuilder.getViewDependenciesQuery(table, this.getConfig().schema);
-    }
-
-    getDropPrimaryKeyQuery(table: string): QueryInput {
-        return PostgresIndexQueryBuilder.getDropPrimaryKeyQuery(table, this.getConfig().schema);
-    }
-
-    getDropUniqueConstraintQuery(table: string, indexName: string): QueryInput {
-        return PostgresIndexQueryBuilder.getDropUniqueConstraintQuery(table, indexName, this.getConfig().schema);
-    }
-
-    getAddPrimaryKeyQuery(table: string, primaryKeys: string[]): QueryInput {
-        return PostgresIndexQueryBuilder.getAddPrimaryKeyQuery(table, primaryKeys, this.getConfig().schema);
-    }
-
-    getUniqueIndexesQuery(table: string, column_name?: string): QueryInput {
-        return PostgresIndexQueryBuilder.getUniqueIndexesQuery(table, column_name, this.getConfig().schema);
-    }
-
-    getSplitTablesQuery(table: string): QueryInput {
-        return PostgresTableQueryBuilder.getSplitTablesQuery(table, this.getConfig().schema);
-    }
-
-    getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertInput?: "UPDATE"|"INSERT"): QueryInput {
-        return PostgresInsertQueryBuilder.getInsertStatementQuery(tableOrInput, data, metaData, this.getConfig(), insertInput)
-    }
-
-    getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertInput?: "UPDATE"|"INSERT", pkFilter?: DataRow): QueryInput {
-        return PostgresInsertQueryBuilder.getInsertFromStagingQuery(tableOrInput, metaData, this.getConfig(), insertInput, pkFilter)
-    }
-
-    getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput {
-        return PostgresInsertQueryBuilder.getInsertChangedRowsToHistoryQuery(tableOrInput, metaData, this.getConfig(), pkFilter)
-    }
-
-    getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput {
-        return PostgresTableQueryBuilder.getCreateTempTableQuery(table, this.getConfig().schema, stagingPrefix)
-    }
-
-    getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput {
-        return PostgresIndexQueryBuilder.generateConstraintConflictBreakdownQuery(table, structure, this.getConfig().schema, stagingPrefix)
     }
 }

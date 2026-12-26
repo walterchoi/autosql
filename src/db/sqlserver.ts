@@ -1,19 +1,16 @@
+import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import crypto from "crypto";
-import { Database, isPlainTextBatch } from "./database";
-import type { ArrayInsertBuilder } from "./database";
+import { Database, asQuery, isPlainTextBatch } from "./database";
+import type { AlterPlan, ArrayInsertBuilder } from "./database";
 import type { MssqlModule, MssqlPool, MssqlTransaction } from "./mssqlTypes";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
-import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, MetadataHeader, QueryResult, DataRow } from "../config/types";
 import { SQL_SERVER_CONFIG } from "./config/sqlServerConfig";
-import { isValidSingleQuery } from "./utils/validateQuery";
-import { escapeIdentifier, escapeLiteral } from "./utils/escape";
-import { compareMetaData, applyPendingPrimaryKeyFlags } from "../helpers/metadata";
+import { escapeIdentifier, qualify, escapeLiteral } from "./utils/escape";
 import { SqlServerTableQueryBuilder } from "./queryBuilders/sqlserver/tableBuilder";
 import { SqlServerIndexQueryBuilder } from "./queryBuilders/sqlserver/indexBuilder";
 import { SqlServerInsertQueryBuilder } from "./queryBuilders/sqlserver/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { isMetadataHeader } from "../helpers/utilities";
-import { SchemaLockTimeoutError } from "../errors";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 
@@ -48,6 +45,7 @@ const REPEATABLE_STAGING_STATEMENTS = [
 
 /** Unlike pg and mysql, a pinned client is an mssql `sql.Transaction`, not a pool connection. */
 export class SqlServerDatabase extends Database {
+    protected readonly builders = { table: SqlServerTableQueryBuilder, index: SqlServerIndexQueryBuilder, insert: SqlServerInsertQueryBuilder };
     // `declare` emits no field, so it can't overwrite the `connection` the base constructor sets.
     protected declare connection: MssqlPool | null | undefined;
     // Set by establishDatabaseConnection, before anything can reach a pool or a transaction.
@@ -153,7 +151,7 @@ export class SqlServerDatabase extends Database {
 
         const sql = this.sql;
         const schema = this.getConfig().schema;
-        const qualified = `${schema ? `${escapeIdentifier(schema, "sqlserver")}.` : ""}${escapeIdentifier(table, "sqlserver")}`;
+        const qualified = qualify(table, "sqlserver", schema);
         const tvp = new sql.Table(qualified);
         tvp.create = false;
         const cells = rows.map(row => row.map(sqlServerBulkCoerce));
@@ -181,7 +179,7 @@ export class SqlServerDatabase extends Database {
             .then(r => Number(r.results?.[0]?.level ?? 0));
         if (await this.compatibilityLevel < 130) return null;
         const schema = this.getConfig().schema;
-        const target = `${schema ? `${escapeIdentifier(schema, "sqlserver")}.` : ""}${escapeIdentifier(table, "sqlserver")}`;
+        const target = qualify(table, "sqlserver", schema);
         const head = `INSERT INTO ${target} (${columns.map(c => escapeIdentifier(c, "sqlserver")).join(", ")}) SELECT ${columns.map((_, i) => `c${i}`).join(", ")} FROM OPENJSON(@p0) WITH (`;
         // Cells stay nvarchar until the INSERT converts them, exactly as nvarchar parameters would be.
         // nvarchar(4000) reads a longer cell as NULL, hence the per-batch width.
@@ -250,11 +248,7 @@ export class SqlServerDatabase extends Database {
         return typeof number === "number" || typeof originalError?.number === "number" || code === "EABORT" || code === "ENOTBEGUN";
     }
 
-    async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-        if (!isValidSingleQuery(query, "sqlserver")) {
-            throw new Error("Each query in the transaction must be a single statement.");
-        }
+    protected async checkSyntax(query: string): Promise<void> {
         // Each SET needs a batch of its own: SQL Server applies PARSEONLY while parsing, so ON and OFF in one batch
         // cancel out and the statement runs. The transaction keeps all three on one connection, and is rolled back.
         const tx = await this.acquireConnection();
@@ -267,9 +261,7 @@ export class SqlServerDatabase extends Database {
             } finally {
                 await send("SET PARSEONLY OFF;");
             }
-            return { success: true };
         } catch (error) {
-            this.error(`SQL Server testQuery failed: ${error instanceof Error ? error.message : String(error)}`);
             throw this.normalizeError(error);
         } finally {
             await tx.rollback().catch(() => {});
@@ -295,8 +287,7 @@ export class SqlServerDatabase extends Database {
     protected async executeQuery(queryOrParams: QueryInput, client?: MssqlTransaction): Promise<{ rows: DataRow[]; affectedRows: number }> {
         const pool = await this.getPool();
 
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-        const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
+        const { query, params = [] } = asQuery(queryOrParams);
 
         const request = client ? new this.sql.Request(client) : pool.request();
         if (client) this.running.set(client, request as unknown as { cancel: () => void });
@@ -348,9 +339,7 @@ export class SqlServerDatabase extends Database {
             const code = Number(result.recordset?.[0]?.code ?? 0);
             if (typeof code === "number" && code < 0) {
                 await tx.rollback().catch(() => {});
-                throw new SchemaLockTimeoutError(
-                    `Could not acquire schema lock for table '${table}' within ${timeoutSeconds}s (sp_getapplock code ${code}).`
-                );
+                throw this.schemaLockTimeout(table, timeoutSeconds);
             }
             const stale = this.schemaLockTx.get(table);
             if (stale && stale !== tx) await stale.rollback().catch(() => {});
@@ -383,131 +372,16 @@ export class SqlServerDatabase extends Database {
         };
     }
 
-    getCheckSchemaQuery(schemaName: string | string[]): QueryInput {
-        if (Array.isArray(schemaName)) {
-            return {
-                query: `SELECT ${schemaName
-                    .map((db) => `(CASE WHEN EXISTS (SELECT 1 FROM sys.schemas WHERE name = ${escapeLiteral(db, "sqlserver")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(db, "sqlserver")}`)
-                    .join(", ")};`,
-                params: [],
-            };
+    protected schemaLookup(name: string): string {
+        return `SELECT 1 FROM sys.schemas WHERE name = ${name}`;
+    }
+
+    protected orderAlterQueries(plan: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
+        const { table, changes, isStagingTable, changesKey } = plan;
+        const lockedKeys = primaryKeysOf(changes.modifyColumns);
+        if (lockedKeys.length > 0 && !isStagingTable && !changesKey) {
+            throw new Error(SqlServerTableQueryBuilder.explainLockedKey(table, lockedKeys.map(column => ({ column, definition: changes.modifyColumns[column] })), this.getConfig().schema));
         }
-        return {
-            query: `SELECT (CASE WHEN EXISTS (SELECT 1 FROM sys.schemas WHERE name = ${escapeLiteral(schemaName, "sqlserver")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(schemaName, "sqlserver")};`,
-            params: [],
-        };
-    }
-
-    getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
-        return SqlServerTableQueryBuilder.getCreateTableQuery(table, headers, this.getConfig());
-    }
-
-    async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
-        let alterTableChanges: AlterTableChanges;
-        let updatedMetaData: MetadataHeader;
-        const stagingPrefix = this.getConfig().stagingPrefix ?? "temp_staging__";
-        const isStagingTable = table.startsWith(stagingPrefix);
-        const alterPrimaryKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
-
-        if (isMetadataHeader(alterTableChangesOrOldHeaders)) {
-            if (!newHeaders) throw new Error("Missing new headers for ALTER TABLE query");
-            ({ changes: alterTableChanges, updatedMetaData } = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger));
-            // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
-            // target a constraint the live table doesn't have.
-            if (alterPrimaryKey) applyPendingPrimaryKeyFlags(updatedMetaData, alterTableChanges.primaryKeyChanges);
-            this.updateTableMetadata(table, updatedMetaData, "metaData");
-        } else {
-            alterTableChanges = alterTableChangesOrOldHeaders;
-        }
-        const queries: QueryInput[] = [];
-
-        if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
-
-        // The old key must go before the column changes, and the new one after them.
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey && alterTableChanges.primaryKeyExistedBefore !== false) {
-            queries.push(this.getDropPrimaryKeyQuery(table));
-        }
-
-        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
-        if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
-        }
-
-        const lockedKeys = Object.keys(alterTableChanges.modifyColumns).filter(column => alterTableChanges.modifyColumns[column].primary);
-        if (lockedKeys.length > 0 && !isStagingTable && !(alterPrimaryKey && alterTableChanges.primaryKeyChanges.length > 0)) {
-            throw new Error(SqlServerTableQueryBuilder.explainLockedKey(table, lockedKeys.map(column => ({ column, definition: alterTableChanges.modifyColumns[column] })), this.getConfig().schema));
-        }
-        const alterQueries = SqlServerTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
-        queries.push(...alterQueries);
-
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
-            queries.push(this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges));
-        }
-
-        return queries;
-    }
-
-    getDropTableQuery(table: string): QueryInput {
-        return SqlServerTableQueryBuilder.getDropTableQuery(table, this.getConfig().schema);
-    }
-
-    getTableExistsQuery(schema: string, table: string): QueryInput {
-        return SqlServerTableQueryBuilder.getTableExistsQuery(schema, table);
-    }
-
-    getTableMetaDataQuery(schema: string, table: string): QueryInput {
-        return SqlServerTableQueryBuilder.getTableMetaDataQuery(schema, table);
-    }
-
-    getPrimaryKeysQuery(table: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getPrimaryKeysQuery(table, this.getConfig().schema);
-    }
-
-    getForeignKeyConstraintsQuery(table: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getForeignKeyConstraintsQuery(table, this.getConfig().schema);
-    }
-
-    getViewDependenciesQuery(table: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getViewDependenciesQuery(table, this.getConfig().schema);
-    }
-
-    getDropPrimaryKeyQuery(table: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getDropPrimaryKeyQuery(table, this.getConfig().schema);
-    }
-
-    getDropUniqueConstraintQuery(table: string, indexName: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getDropUniqueConstraintQuery(table, indexName, this.getConfig().schema);
-    }
-
-    getAddPrimaryKeyQuery(table: string, primaryKeys: string[]): QueryInput {
-        return SqlServerIndexQueryBuilder.getAddPrimaryKeyQuery(table, primaryKeys, this.getConfig().schema);
-    }
-
-    getUniqueIndexesQuery(table: string, column_name?: string): QueryInput {
-        return SqlServerIndexQueryBuilder.getUniqueIndexesQuery(table, column_name, this.getConfig().schema);
-    }
-
-    getSplitTablesQuery(table: string): QueryInput {
-        return SqlServerTableQueryBuilder.getSplitTablesQuery(table, this.getConfig().schema);
-    }
-
-    getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertInput?: "UPDATE" | "INSERT"): QueryInput {
-        return SqlServerInsertQueryBuilder.getInsertStatementQuery(tableOrInput, data, metaData, this.getConfig(), insertInput);
-    }
-
-    getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertInput?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
-        return SqlServerInsertQueryBuilder.getInsertFromStagingQuery(tableOrInput, metaData, this.getConfig(), insertInput, pkFilter);
-    }
-
-    getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput {
-        return SqlServerInsertQueryBuilder.getInsertChangedRowsToHistoryQuery(tableOrInput, metaData, this.getConfig(), pkFilter);
-    }
-
-    getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput {
-        return SqlServerTableQueryBuilder.getCreateTempTableQuery(table, this.getConfig().schema, stagingPrefix);
-    }
-
-    getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput {
-        return SqlServerIndexQueryBuilder.generateConstraintConflictBreakdownQuery(table, structure, this.getConfig().schema, stagingPrefix);
+        return super.orderAlterQueries(plan);
     }
 }

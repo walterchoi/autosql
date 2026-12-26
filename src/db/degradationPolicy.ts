@@ -1,14 +1,15 @@
+import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, QueryResult, MetadataHeader, DataRow } from "../config/types";
 import { getInsertValues, tableChangesExist, throwIfFailedResults, createRowBinder } from "../helpers/utilities";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { headerForRow } from "../helpers/absentFields";
-import { keysOf, withKey } from "../helpers/chooseKey";
+import { withKey } from "../helpers/chooseKey";
 import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
-import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT } from "../errors";
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, errorMessage } from "../errors";
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -25,8 +26,8 @@ export class DegradationPolicy {
         if (report) report.rejectedRows += rows;
     }
 
-    /** Re-inserting every row cannot double-insert: the failed batch ran as a transaction and rolled back. */
-    async applyPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
+    /** Re-inserting every row can't insert twice: the failed batch or merge was a transaction, and rolled back. */
+    async applyPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[], step: "batch insert" | "staged merge"): Promise<QueryResult[]> {
         this.throwIfFinal(allInsertResults);
         const config = this.db.getConfig();
         const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
@@ -35,15 +36,14 @@ export class DegradationPolicy {
             const input = insertInput[i];
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the two arrays may differ in length
             if (!input?.data?.length || !input.metaData) {
-                throwIfFailedResults([allInsertResults[i]], "data insert queries");
+                throwIfFailedResults([allInsertResults[i]], step === "batch insert" ? "data insert queries" : "insert from staging table queries");
                 continue;
             }
-            const insertType = input.insertType ?? config.insertType ?? 'UPDATE';
             // Keeps widening re-inference from picking different keys for the failed rows.
-            const primaryKey = Object.keys(input.metaData).filter(col => input.metaData[col].primary);
-            this.db.warn(`autoSQL: batch insert for '${input.table}' failed (${allInsertResults[i]?.error ?? 'unknown error'}); retrying per-row with schema widening, diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
+            const primaryKey = primaryKeysOf(input.metaData);
+            this.db.warn(`autoSQL: ${step} for '${input.table}' failed (${allInsertResults[i]?.error ?? 'unknown error'}); retrying per-row with schema widening, diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
             const { inserted } = await this.perRowInsertWithRetry(
-                input.table, input.data, input.metaData, insertType, maxRetries,
+                input.table, input.data, input.metaData, input.insertType ?? config.insertType ?? 'UPDATE', maxRetries,
                 primaryKey.length ? primaryKey : undefined
             );
             allInsertResults[i] = { ...allInsertResults[i], success: true, affectedRows: inserted, error: undefined };
@@ -99,7 +99,7 @@ export class DegradationPolicy {
             if (round < maxRetries) {
                 const inferred = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey, table), workingMeta, config);
                 // The few rows left prove nothing about the key.
-                const failedMeta = primaryKey?.length ? inferred : withKey(inferred, keysOf(workingMeta));
+                const failedMeta = primaryKey?.length ? inferred : withKey(inferred, primaryKeysOf(workingMeta));
                 // The failed rows may lack columns that the rest of the table, and autosql's own bookkeeping, still need.
                 const { changes, updatedMetaData: widened } = compareMetaData(workingMeta, failedMeta, this.db.getDialectConfig(), config.logger);
                 const updatedMetaData = { ...workingMeta, ...widened };
@@ -115,7 +115,7 @@ export class DegradationPolicy {
                         historyTableSuffix: config.historyTableSuffix,
                     }];
                     await this.handler['configureTables'](widenInput).catch((e: unknown) => {
-                        this.db.warn(`${label}: schema widening attempt failed: ${e instanceof Error ? e.message : String(e)}`);
+                        this.db.warn(`${label}: schema widening attempt failed: ${errorMessage(e)}`);
                     });
                     workingMeta = updatedMetaData;
                 }
@@ -144,37 +144,13 @@ export class DegradationPolicy {
         return { inserted: totalInserted, rejected: pendingRows };
     }
 
-    /** The atomic merge rolled back, so nothing landed. */
-    async applyStagingPerRowFallback(insertInput: InsertInput[], allInsertResults: QueryResult[]): Promise<QueryResult[]> {
-        this.throwIfFinal(allInsertResults);
-        const config = this.db.getConfig();
-        const maxRetries = config.streamMaxRetries ?? DEFAULTS.streamMaxRetries;
-        for (let i = 0; i < allInsertResults.length; i++) {
-            if (allInsertResults[i]?.success) continue;
-            const input = insertInput[i];
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the two arrays may differ in length
-            if (!input?.data?.length || !input.metaData) {
-                throwIfFailedResults([allInsertResults[i]], 'insert from staging table queries');
-                continue;
-            }
-            const primaryKey = Object.keys(input.metaData).filter(col => input.metaData[col].primary);
-            this.db.warn(`autoSQL: staged merge for '${input.table}' failed (${allInsertResults[i]?.error ?? 'unknown error'}); retrying per-row, diverting unrecoverable rows to '${config.rejectedRowsTable ?? "(rejectedRowsTable not set)"}'.`);
-            const { inserted } = await this.perRowInsertWithRetry(
-                input.table, input.data, input.metaData, input.insertType ?? config.insertType ?? 'UPDATE', maxRetries,
-                primaryKey.length ? primaryKey : undefined
-            );
-            allInsertResults[i] = { ...allInsertResults[i], success: true, affectedRows: inserted, error: undefined };
-        }
-        return allInsertResults;
-    }
-
     /** Before-image and merge share ONE transaction per PK, so a violation leaves neither history nor data.
      * No widening: `configureTables` already fitted the schema, so a failure is a data problem. */
     async perPkAtomicStagingMerge(input: InsertInput, historyInput?: InsertInput): Promise<QueryResult> {
         const config = this.db.getConfig();
         const dialectConfig = this.db.getDialectConfig();
         const header = input.comparedMetaData?.updatedMetaData || input.metaData;
-        const pkCols = Object.keys(header).filter(col => header[col].primary);
+        const pkCols = primaryKeysOf(header);
         if (!pkCols.length) {
             throw new Error(`autoSQL: staged merge for '${input.table}' failed and cannot degrade per-row (no primary key to divert on).`);
         }

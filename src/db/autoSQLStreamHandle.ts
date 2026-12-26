@@ -1,3 +1,5 @@
+import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
+import { errorMessage } from "../errors";
 import type { Database } from "./database";
 import { driverErrorCode } from "./database";
 import type { AutoSQLHandler } from "./autosql";
@@ -342,14 +344,14 @@ export class AutoSQLStreamHandle {
             const errorCode = driverErrorCode(error);
             // The failure may precede the staging read, so the row count is unknown.
             await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
-            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode };
+            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: errorMessage(error), errorCode };
         } finally {
             // The failure may be transient, and dropping would lose rows staged by earlier runs.
             const keepForResume = this.resumable && !promoted;
             if (this.stagingCreated && !keepForResume) {
                 const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
                 await this.db.runWithSignal(undefined, () => this.db.runTransaction([dropQ])).catch((e: unknown) => {
-                    this.db.error(`autoSQLStream: failed to drop staging table '${this.stagingTable}': ${e instanceof Error ? e.message : String(e)}`);
+                    this.db.error(`autoSQLStream: failed to drop staging table '${this.stagingTable}': ${errorMessage(e)}`);
                 });
             } else if (keepForResume) {
                 this.db.warn(`autoSQLStream: end() did not promote staged rows for '${this.table}'; keeping resumable staging table '${this.stagingTable}' so the run can be retried. Call abort() to discard it.`);
@@ -360,7 +362,7 @@ export class AutoSQLStreamHandle {
     }
 
     private async sendRows(rows: DataRow[], metaData: MetadataHeader, insertType: 'UPDATE' | 'INSERT'): Promise<QueryResult> {
-        const keys = Object.keys(metaData).filter(column => metaData[column].primary);
+        const keys = primaryKeysOf(metaData);
         const queries = await this.handler.autoInsertData({ table: this.table, data: keys.length > 0 && insertType === 'UPDATE' ? mergeRepeatedKeys(rows, keys) : rows, metaData, previousMetaData: null, runQuery: false, insertType });
         return Array.isArray(queries) ? this.db.runTransaction(queries) : queries;
     }
@@ -435,7 +437,7 @@ export class AutoSQLStreamHandle {
             if (this.stagingCreated) {
                 const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
                 await this.db.runTransaction([dropQ]).catch((e: unknown) => {
-                    this.db.error(`autoSQLStream: failed to drop staging table during abort: ${e instanceof Error ? e.message : String(e)}`);
+                    this.db.error(`autoSQLStream: failed to drop staging table during abort: ${errorMessage(e)}`);
                 });
             }
             this.handler.releaseStreamStaging(this.stagingTable);

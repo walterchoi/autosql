@@ -1,7 +1,6 @@
 import type { DatabaseConfig, DataRow, InsertInput, MetadataHeader, QueryWithParams } from "../config/types";
-import { escapeIdentifier } from "../db/utils/escape";
-import { insertColumns } from "../db/queryBuilders/shared/insertBuilderShared";
-import { keysOf } from "./chooseKey";
+import { escapeIdentifier, qualify } from "../db/utils/escape";
+import { insertColumns, primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import { strongKeyRank } from "./keyNames";
 import { MANAGED_COLUMNS } from "./timestamps";
 import { getTempTableName } from "./utilities";
@@ -18,7 +17,7 @@ function hasTimeOfDay(value: unknown): boolean {
  * It must be indexed, because every stored row with the same value is read. */
 export function findRepeatColumn(input: InsertInput, config: DatabaseConfig): string | null {
     const header = headerOf(input);
-    if ((input.insertType ?? config.insertType ?? "UPDATE") !== "UPDATE" || keysOf(header).length > 0 || input.previousMetaData === null) return null;
+    if ((input.insertType ?? config.insertType ?? "UPDATE") !== "UPDATE" || primaryKeysOf(header).length > 0 || input.previousMetaData === null) return null;
     const usable = Object.keys(header).filter(column => !MANAGED_COLUMNS.includes(column) && (header[column].index || header[column].unique)).sort();
     const ids = usable.filter(column => strongKeyRank(column, input.table) > 0).sort((a, b) => strongKeyRank(a, input.table) - strongKeyRank(b, input.table));
     return ids.at(0) ?? usable.find(column => TIMED.includes(header[column].type ?? "") && input.data.some((row: DataRow) => hasTimeOfDay(row[column]))) ?? null;
@@ -31,8 +30,7 @@ export function buildInsertNewRowsQuery(input: InsertInput, column: string, conf
     const header = headerOf(input);
     const all: MetadataHeader = { ...(config.deleteColumns ? {} : input.comparedMetaData?.untouched), ...header };
     const compared = Object.keys(all).filter(name => !MANAGED_COLUMNS.includes(name) && !all[name].autoIncrement);
-    const prefix = config.schema ? `${q(config.schema)}.` : "";
-    const target = `${prefix}${q(input.table)}`, staging = `${prefix}${q(getTempTableName(input.table, input.stagingPrefix))}`;
+    const target = qualify(input.table, dialect, config.schema), staging = qualify(getTempTableName(input.table, input.stagingPrefix), dialect, config.schema);
     const written = insertColumns(header, config).map(q).join(", ");
 
     const fingerprint = (alias: string) => {

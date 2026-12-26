@@ -1,85 +1,41 @@
-import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig, DataRow } from "../../../config/types";
+import type { MetadataHeader, QueryInput, AlterTableChanges, ColumnDefinition, DatabaseConfig, DataRow } from "../../../config/types";
 import { MYSQL_CONFIG } from "../../config/mysqlConfig";
 import { getUsingClause } from "./alterTableTypeConversion";
 import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
-import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
+import { qualify, escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
+import { addedColumnRules, buildCreateIndexQueries, keyClauses, lengthSuffix, nullabilityAndDefault, requireType, serverTypeOf } from "../shared/tableBuilderShared";
 const DIALECT_CONFIG = MYSQL_CONFIG
 const q = (name: string) => escapeIdentifier(name, "mysql");
+const at = (table: string, schema?: string) => qualify(table, "mysql", schema);
+
+/** Name and type, alike in CREATE and ALTER, or a column would read back as another type. */
+function typedColumn(columnName: string, column: ColumnDefinition): string {
+    const type = serverTypeOf(requireType(columnName, column), DIALECT_CONFIG);
+    // MySQL has no boolean type. tinyint(1) is its convention for one, so any other tinyint gets no width.
+    if (column.type === "boolean") return `${q(columnName)} TINYINT(1)`;
+    const fraction = column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : "";
+    const length = column.length && !DIALECT_CONFIG.noLength.includes(type) && type !== "tinyint" ? lengthSuffix(column, type, DIALECT_CONFIG) : "";
+    return `${q(columnName)} ${type}${fraction}${length}`;
+}
 
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLTableQueryBuilder = {
     getCreateTableQuery(table: string, headers: MetadataHeader, databaseConfig?: DatabaseConfig): QueryInput[] {
-        const maxIndexCount = DIALECT_CONFIG.maxIndexCount || 64;
-        let remainingIndexSlots = maxIndexCount;
-        const sqlQueries: QueryInput[] = [];
         const schemaPrefix = databaseConfig?.schema ? `${q(databaseConfig.schema)}.` : "";
-        let sqlQuery = `CREATE TABLE IF NOT EXISTS ${schemaPrefix}${q(table)} (\n`;
-        const primaryKeys: string[] = [];
-        const uniqueKeys: string[] = [];
-        const indexes: string[] = [];
-    
-        for (const [columnName, column] of Object.entries(headers)) {
-            if (!column.type) throw new Error(`Missing type for column ${columnName}`);
-    
-            let columnType = column.type.toLowerCase();
-            if (DIALECT_CONFIG.translate.localToServer[columnType]) {
-                columnType = DIALECT_CONFIG.translate.localToServer[columnType];
+        const columns = Object.entries(headers).map(([columnName, column]) => {
+            const type = serverTypeOf(requireType(columnName, column), DIALECT_CONFIG);
+            if (column.autoIncrement && !["int", "bigint", "smallint", "tinyint"].includes(type)) {
+                throw new Error(`AUTO_INCREMENT is not supported on type ${type} in MySQL`);
             }
-    
-            assertSafeTypeToken(columnType);
-            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
+            return `${typedColumn(columnName, column)}${column.autoIncrement ? " AUTO_INCREMENT" : ""}${nullabilityAndDefault(column, DIALECT_CONFIG)}`;
+        });
+        const { clauses, indexes, remainingIndexSlots } = keyClauses("mysql", table, headers, DIALECT_CONFIG.maxIndexCount || 64);
 
-            // tinyint(1) is MySQL's boolean convention, so a width here would read back as boolean and re-type the column.
-            if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
-                columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
-            }
-
-            // MySQL has no native boolean type.
-            if (column.type === "boolean") {
-                columnDef = `${q(columnName)} TINYINT(1)`;
-            }
-
-            if (column.autoIncrement) {
-                if (["int", "bigint", "smallint", "tinyint"].includes(columnType)) {
-                    columnDef += " AUTO_INCREMENT";
-                } else {
-                    throw new Error(`AUTO_INCREMENT is not supported on type ${columnType} in MySQL`);
-                }
-            }
-    
-            if (!column.allowNull) columnDef += " NOT NULL";
-            if (column.default !== undefined) {
-                columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
-            }
-    
-            if (column.primary) primaryKeys.push(columnName);
-            if (column.unique) uniqueKeys.push(columnName);
-            if (column.index) indexes.push(columnName);
-    
-            sqlQuery += `${columnDef},\n`;
-        }
-    
-        if (primaryKeys.length) {
-            sqlQuery += `PRIMARY KEY (${primaryKeys.map(q).join(", ")}),\n`;
-            remainingIndexSlots--; // the primary key counts toward the limit
-        }
-        const includedUniqueKeys = uniqueKeys.slice(0, remainingIndexSlots);
-        if (includedUniqueKeys.length) {
-            sqlQuery += `${includedUniqueKeys.map((key) => `UNIQUE(${q(key)})`).join(", ")},\n`;
-            remainingIndexSlots -= includedUniqueKeys.length;
-        }
-    
-        sqlQuery = sqlQuery.slice(0, -2) + `) ENGINE=${databaseConfig?.engine || DIALECT_CONFIG.engine} 
-            DEFAULT CHARSET=${databaseConfig?.charset || DIALECT_CONFIG.charset} 
+        const query = `CREATE TABLE IF NOT EXISTS ${at(table, databaseConfig?.schema)} (\n${[...columns, ...clauses].join(",\n")}) ENGINE=${databaseConfig?.engine || DIALECT_CONFIG.engine}
+            DEFAULT CHARSET=${databaseConfig?.charset || DIALECT_CONFIG.charset}
             COLLATE=${databaseConfig?.collate || DIALECT_CONFIG.collate};`;
-
-        sqlQueries.push({query: sqlQuery, params: []});
-    
-        sqlQueries.push(...buildCreateIndexQueries("mysql", table, indexes, remainingIndexSlots, schemaPrefix));
-
-        return sqlQueries;
+        return [{ query, params: [] }, ...buildCreateIndexQueries("mysql", table, indexes, remainingIndexSlots, schemaPrefix)];
     },
 
     getAlterTableQuery(table: string, changes: AlterTableChanges, schema?: string, databaseConfig?: DatabaseConfig): QueryInput[] {
@@ -106,44 +62,11 @@ export const MySQLTableQueryBuilder = {
         });
     
         for (const [columnName, column] of Object.entries(changes.addColumns)) {
-            if(!column.type) { throw new Error(`Attempted to add a new column '${columnName}' without a type`)}
-            let columnType = column.type.toLowerCase()
-            if (DIALECT_CONFIG.translate.localToServer[columnType]) {
-                columnType = DIALECT_CONFIG.translate.localToServer[columnType];
-            }
-            assertSafeTypeToken(columnType);
-            // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
-            if (column.type === "boolean") {
-                columnDef = `${q(columnName)} TINYINT(1)`;
-            } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
-                columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
-            }
-            if (!column.allowNull) columnDef += " NOT NULL";
-            if (column.default !== undefined) {
-                columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
-            } else if (!column.allowNull && column.calculated) {
-                // Without a DEFAULT, adding a NOT NULL column fails on existing rows; their true creation time is unknown.
-                columnDef += ` DEFAULT CURRENT_TIMESTAMP`;
-            }
-
-            alterStatements.push(`ADD COLUMN ${columnDef}`);
+            alterStatements.push(`ADD COLUMN ${typedColumn(columnName, column)}${addedColumnRules(column, DIALECT_CONFIG)}`);
         };
 
         for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
-            if(!column.type) { throw new Error(`Attempted to add a new column '${columnName}' without a type`)}
-            let columnType = column.type.toLowerCase()
-            if (DIALECT_CONFIG.translate.localToServer[columnType]) {
-                columnType = DIALECT_CONFIG.translate.localToServer[columnType];
-            }
-            assertSafeTypeToken(columnType);
-            // Must match CREATE's boolean mapping, or the column reads back as a different type.
-            let columnDef = `${q(columnName)} ${columnType}${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""}`;
-            if (column.type === "boolean") {
-                columnDef = `${q(columnName)} TINYINT(1)`;
-            } else if (column.length && !DIALECT_CONFIG.noLength.includes(columnType) && columnType !== "tinyint") {
-                columnDef += `(${assertSafeLength(column.length)}${column.decimal && DIALECT_CONFIG.decimals.includes(columnType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
-            }
+            let columnDef = typedColumn(columnName, column);
 
             if (changes.nullableColumns.includes(columnName)) {
                 columnDef += " NULL";
@@ -155,7 +78,7 @@ export const MySQLTableQueryBuilder = {
                 columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
             }
 
-            if (column.previousType && column.previousType !== column.type) {
+            if (column.type && column.previousType && column.previousType !== column.type) {
                 const updateQuery = getUsingClause(columnName, column.previousType, column.type, table, schema);
                 if (updateQuery) {
                     queries.push({ query: updateQuery, params: [] });
@@ -165,10 +88,9 @@ export const MySQLTableQueryBuilder = {
             alterStatements.push(`MODIFY COLUMN ${columnDef}`);
         };
 
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
 
         if (alterStatements.length > 0) {
-            queries.push({ query: `ALTER TABLE ${schemaPrefix}${q(table)} ${alterStatements.join(", ")};`, params: [] });
+            queries.push({ query: `ALTER TABLE ${at(table, schema)} ${alterStatements.join(", ")};`, params: [] });
         }
     
         return queries;
@@ -198,19 +120,17 @@ export const MySQLTableQueryBuilder = {
                 d.comment ? `COMMENT ${lit(d.comment)}` : "",
             ].filter(Boolean).join(" ");
         });
-        return { query: `ALTER TABLE ${schema ? `${q(schema)}.` : ""}${q(table)} ${clauses.join(", ")};`, params: [] };
+        return { query: `ALTER TABLE ${at(table, schema)} ${clauses.join(", ")};`, params: [] };
     },
 
     getDropTableQuery(table: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        return {query: `DROP TABLE IF EXISTS ${schemaPrefix}${q(table)};`, params: []};
+        return {query: `DROP TABLE IF EXISTS ${at(table, schema)};`, params: []};
     },
 
     getCreateTempTableQuery(table: string, schema?: string, stagingPrefix?: string): QueryInput {
         const tempTableName = getTempTableName(table, stagingPrefix);
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        return {query: `CREATE TABLE IF NOT EXISTS ${schemaPrefix}${q(tempTableName)}
-        AS SELECT * FROM ${schemaPrefix}${q(table)} LIMIT 0;`, params: []};
+        return {query: `CREATE TABLE IF NOT EXISTS ${at(tempTableName, schema)}
+        AS SELECT * FROM ${at(table, schema)} LIMIT 0;`, params: []};
     },
 
     getTableExistsQuery(schema: string, table: string): QueryInput {

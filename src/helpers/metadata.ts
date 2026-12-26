@@ -1,3 +1,4 @@
+import { errorMessage } from "../errors";
 import { isText } from "../config/groupings";
 import type { DatabaseConfig, DataRow } from '../config/types';
 import { isNullValue, normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
@@ -36,7 +37,7 @@ export function initializeMetaData(headers: string[]): DataRow[] {
             }
         }));
     } catch (error) {
-        throw new Error(`Error in initializeMetaData: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`Error in initializeMetaData: ${errorMessage(error)}`);
     }
 }
 
@@ -503,7 +504,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         return metaData;
         
     } catch (error) {
-        throw new Error(`Error in getMetaData: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`Error in getMetaData: ${errorMessage(error)}`);
     }
 }
 

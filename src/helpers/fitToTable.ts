@@ -1,6 +1,7 @@
+import { primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { chooseKey, keysOf, withKey } from "./chooseKey";
+import { chooseKey, withKey } from "./chooseKey";
 import { identifiesRow } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
@@ -17,8 +18,8 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     // Asking for combinations accepts the guess as it is.
     const trustGuess = given.length > 0 || config.preferCompositeKeys === true;
     if (!existing) {
-        const key = noKey ? [] : trustGuess ? keysOf(inferred) : chooseKey(inferred, data, config, table);
-        if (key.length === 0 && !noKey) warnKeyless(keysOf(inferred), config, table);
+        const key = noKey ? [] : trustGuess ? primaryKeysOf(inferred) : chooseKey(inferred, data, config, table);
+        if (key.length === 0 && !noKey) warnKeyless(primaryKeysOf(inferred), config, table);
         return fitNewTable(withKey(inferred, key), data, config, given);
     }
 
@@ -35,11 +36,11 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     const kept = keepBlankColumns(inferred, data, existing, config);
     assertKeySupplied(inferred, existing, table);
     if (given.length > 0) return kept;
-    const keys = keysOf(existing);
+    const keys = primaryKeysOf(existing);
     if (noKey && config.insertType !== "INSERT" && keys.some(key => !existing[key].autoIncrement)) {
         config.logger?.warn?.(`'${table ?? "This table"}' already has the primary key ${keys.join(" + ")}, so rows with the same key still replace each other. primaryKey: [] only applies when autosql creates the table.`);
     }
-    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(keysOf(inferred), config, table);
+    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(primaryKeysOf(inferred), config, table);
 
     const empty = keys.filter(key => !existing[key].autoIncrement && data.some(row => (row[key] ?? null) === null));
     if (empty.length > 0) {
@@ -60,7 +61,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
 
 /** Matching on what is left of the key would update other rows, such as the same order id in every account. */
 export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader, table?: string): void {
-    const missing = keysOf(existing).filter(key => {
+    const missing = primaryKeysOf(existing).filter(key => {
         const { autoIncrement, default: value, ddlDefault } = existing[key];
         return !(key in sent) && !autoIncrement && value === undefined && (ddlDefault ?? null) === null;
     });

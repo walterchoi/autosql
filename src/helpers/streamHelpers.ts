@@ -1,15 +1,16 @@
 import crypto from 'crypto';
 import type { MetadataHeader, DatabaseConfig, QueryInput, supportedDialects, DataRow } from '../config/types';
-import { escapeIdentifier, escapeLiteral, assertSafeLength } from '../db/utils/escape';
+import { escapeIdentifier, escapeLiteral, assertSafeLength, placeholder, qualify } from '../db/utils/escape';
 import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
 import { NULL_VALUES, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
-import { isKeyedUpsert } from '../db/queryBuilders/shared/insertBuilderShared';
+import { isKeyedUpsert, primaryKeysOf } from '../db/queryBuilders/shared/insertBuilderShared';
 import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
 import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
+import { buildMerge, writtenKeys } from '../db/queryBuilders/sqlserver/insertBuilder';
 import { createStagingStamp, fitTableName, isExpiredStagingStamp } from './stagingNames';
 
 export function generateRunId(): string {
@@ -38,11 +39,8 @@ export function buildResumableStagingTableName(table: string, prefix: string, se
 /** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
 export function buildStagingColumnsQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
     const schema = config.schema || config.database || '';
-    const where = config.sqlDialect === 'mysql' ? '? AND table_name = ?'
-        : config.sqlDialect === 'sqlserver' ? '@p0 AND table_name = @p1'
-        : '$1 AND table_name = $2';
     return {
-        query: `SELECT column_name FROM information_schema.columns WHERE table_schema = ${where} ORDER BY ordinal_position`,
+        query: `SELECT column_name FROM information_schema.columns WHERE table_schema = ${placeholder(config.sqlDialect, 1)} AND table_name = ${placeholder(config.sqlDialect, 2)} ORDER BY ordinal_position`,
         params: [schema, stagingTable]
     };
 }
@@ -51,9 +49,10 @@ export function buildStagingColumnsQuery(stagingTable: string, config: DatabaseC
 function qi(name: string, dialect: supportedDialects): string {
     return escapeIdentifier(name, dialect);
 }
-function schemaPrefixFor(config: DatabaseConfig): string {
-    return config.schema ? `${escapeIdentifier(config.schema, config.sqlDialect)}.` : '';
+function refFor(table: string, config: DatabaseConfig): string {
+    return qualify(table, config.sqlDialect, config.schema);
 }
+const stagingTextType = (dialect: supportedDialects): string => dialect === 'mysql' ? 'LONGTEXT' : dialect === 'sqlserver' ? 'NVARCHAR(MAX)' : 'TEXT';
 
 /** Staging-only, never merged. `_autosql_seq` gives the order: cursors are opaque and staged_at ties on MySQL (1s). */
 export const STAGING_CURSOR_COLUMN = '_autosql_cursor';
@@ -75,10 +74,9 @@ export function buildCreateStreamStagingTableQuery(
     config: DatabaseConfig
 ): QueryInput {
     const dialect = config.sqlDialect;
-    const schemaPrefix = schemaPrefixFor(config);
-    const colType = dialect === 'mysql' ? 'LONGTEXT' : dialect === 'sqlserver' ? 'NVARCHAR(MAX)' : 'TEXT';
+    const colType = stagingTextType(dialect);
     const colDefs = columns.map(col => `${qi(col, dialect)} ${colType}`).join(',\n  ');
-    const tableRef = `${schemaPrefix}${qi(stagingTable, dialect)}`;
+    const tableRef = refFor(stagingTable, config);
 
     // DB clock, not the JS clock: a load spread across hosts would interleave their skew.
     const seq = qi(STAGING_SEQ_COLUMN, dialect);
@@ -101,7 +99,7 @@ export function buildCreateStreamStagingTableQuery(
 /** Ordered by each cursor's first seq; staged_at alone ties on MySQL's one-second resolution. */
 export function buildStagingStateQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
     const dialect = config.sqlDialect;
-    const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
+    const tableRef = refFor(stagingTable, config);
     const seq = qi(STAGING_SEQ_COLUMN, dialect);
     const cursor = qi(STAGING_CURSOR_COLUMN, dialect);
     const stagedAt = qi(STAGING_STAGED_AT_COLUMN, dialect);
@@ -120,12 +118,10 @@ export function buildAddStreamStagingColumnsQuery(
     config: DatabaseConfig
 ): QueryInput {
     const dialect = config.sqlDialect;
-    const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
-    const colType = dialect === 'mysql' ? 'LONGTEXT' : dialect === 'sqlserver' ? 'NVARCHAR(MAX)' : 'TEXT';
+    const tableRef = refFor(stagingTable, config);
+    const colType = stagingTextType(dialect);
     // SQL Server takes one ADD with a column list; MySQL and Postgres repeat ADD COLUMN.
-    const adds = dialect === 'pgsql'
-        ? newColumns.map(c => `ADD COLUMN ${qi(c, dialect)} ${colType}`).join(', ')
-        : dialect === 'sqlserver'
+    const adds = dialect === 'sqlserver'
         ? `ADD ${newColumns.map(c => `${qi(c, dialect)} ${colType}`).join(', ')}`
         : newColumns.map(c => `ADD COLUMN ${qi(c, dialect)} ${colType}`).join(', ');
     return { query: `ALTER TABLE ${tableRef} ${adds}`, params: [] };
@@ -152,7 +148,7 @@ export function buildInsertIntoStreamStagingQuery(
     recordNulls = false
 ): QueryInput {
     const dialect = config.sqlDialect;
-    const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, dialect)}`;
+    const tableRef = refFor(stagingTable, config);
     // seq and staged_at are DB-defaulted, so the cursor is the only one ever bound.
     const insertColumns = [
         ...columns,
@@ -170,36 +166,12 @@ export function buildInsertIntoStreamStagingQuery(
     };
     const escapedCols = insertColumns.map(c => qi(c, dialect)).join(', ');
 
+    // The caller chunks rows to stay under SQL Server's 2,100-parameter cap.
     const params: unknown[] = [];
-    const rowPlaceholders: string[] = [];
-
-    if (dialect === 'mysql') {
-        for (const row of rows) {
-            rowPlaceholders.push(`(${insertColumns.map(() => '?').join(', ')})`);
-            for (const col of insertColumns) {
-                params.push(cellFor(row, col));
-            }
-        }
-    } else if (dialect === 'sqlserver') {
-        // The caller chunks rows to stay under SQL Server's 2,100-parameter cap.
-        let paramIdx = 0;
-        for (const row of rows) {
-            const holders = insertColumns.map(() => `@p${paramIdx++}`);
-            rowPlaceholders.push(`(${holders.join(', ')})`);
-            for (const col of insertColumns) {
-                params.push(cellFor(row, col));
-            }
-        }
-    } else {
-        let paramIdx = 1;
-        for (const row of rows) {
-            const holders = insertColumns.map(() => `$${paramIdx++}`);
-            rowPlaceholders.push(`(${holders.join(', ')})`);
-            for (const col of insertColumns) {
-                params.push(cellFor(row, col));
-            }
-        }
-    }
+    const rowPlaceholders = rows.map(row => `(${insertColumns.map(col => {
+        params.push(cellFor(row, col));
+        return placeholder(dialect, params.length);
+    }).join(', ')})`);
     return {
         query: `INSERT INTO ${tableRef} (${escapedCols}) VALUES ${rowPlaceholders.join(', ')}`,
         params
@@ -210,7 +182,7 @@ export function buildSelectFromStreamStagingQuery(
     stagingTable: string,
     config: DatabaseConfig
 ): QueryInput {
-    const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, config.sqlDialect)}`;
+    const tableRef = refFor(stagingTable, config);
     return { query: `SELECT * FROM ${tableRef}`, params: [] };
 }
 
@@ -218,7 +190,7 @@ export function buildDropStreamStagingTableQuery(
     stagingTable: string,
     config: DatabaseConfig
 ): QueryInput {
-    const tableRef = `${schemaPrefixFor(config)}${qi(stagingTable, config.sqlDialect)}`;
+    const tableRef = refFor(stagingTable, config);
     return { query: `DROP TABLE IF EXISTS ${tableRef}`, params: [] };
 }
 
@@ -347,17 +319,15 @@ export function buildMergeFromStreamQuery(
     gaps?: { stagedColumns?: string[]; absentColumns?: string[]; comparisons?: KeyComparisons; nullTextColumns?: string[] }
 ): QueryInput {
     const dialect = config.sqlDialect;
-    const schemaPrefix = schemaPrefixFor(config);
     const replaySafe = isKeyedUpsert(insertType, metaData, config);
 
     const columns = Object.keys(metaData);
-    const primaryKeys = columns.filter(c => metaData[c].primary);
-    const mainRef    = `${schemaPrefix}${qi(table, dialect)}`;
-    const rawStagingRef = `${schemaPrefix}${qi(stagingTable, dialect)}`;
+    const mainRef = refFor(table, config);
+    const rawStagingRef = refFor(stagingTable, config);
 
     // A resumed run re-sends the page it died on, so staging can hold a key twice; the last-staged row wins.
     // Postgres and SQL Server reject duplicate source keys, only MySQL tolerates them.
-    const dedupKeys = Object.keys(metaData).filter(c => metaData[c].primary);
+    const dedupKeys = primaryKeysOf(metaData);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
     const dedupedRef = wantsDedup
         ? `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
@@ -405,44 +375,29 @@ export function buildMergeFromStreamQuery(
     };
     const colList  = columns.map(c => qi(c, dialect)).join(', ');
 
-    if (dialect === 'mysql') {
-        const castList = columns.map(c => valueOf(c)).join(', ');
-        let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
+    const castList = columns.map(c => valueOf(c)).join(', ');
 
-        if (replaySafe) q += mysqlUpsertTail(table, columns, metaData);
-        return { query: q, params: [], replaySafe };
-    } else if (dialect === 'sqlserver') {
-        const castList = columns.map(c => valueOf(c)).join(', ');
-        // A surrogate or missing PK leaves nothing to match on, so append (§3.7).
-        const mergeKeys = primaryKeys.filter(pk => columns.includes(pk));
+    if (dialect === 'sqlserver') {
+        const mergeKeys = writtenKeys(metaData, columns);
         if (insertType === 'UPDATE' && mergeKeys.length > 0) {
-            const onMatch = mergeKeys.map(pk => `target.${qi(pk, dialect)} = source.${qi(pk, dialect)}`).join(' AND ');
-            const updateCols = columns.filter(c => !mergeKeys.includes(c) && !(metaData[c].calculated && metaData[c].updatedCalculated === false));
-            // HOLDLOCK makes match and insert atomic against concurrent writers (A11).
-            let q = `MERGE INTO ${mainRef} WITH (HOLDLOCK) AS target USING (SELECT ${castList} FROM ${stagingRef}) AS source (${colList}) ON ${onMatch} `;
-            if (updateCols.length > 0) {
-                q += `WHEN MATCHED THEN UPDATE SET ${updateCols.map(c => `target.${qi(c, dialect)} = source.${qi(c, dialect)}`).join(', ')} `;
-            }
-            q += `WHEN NOT MATCHED THEN INSERT (${colList}) VALUES (${columns.map(c => `source.${qi(c, dialect)}`).join(', ')});`;
-            return { query: q, params: [], replaySafe };
+            const source = `USING (SELECT ${castList} FROM ${stagingRef}) AS source (${colList})`;
+            return { query: buildMerge(mainRef, source, columns, metaData, mergeKeys), params: [], replaySafe };
         }
         return { query: `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef};`, params: [] };
-    } else {
-        const castList = columns.map(c => valueOf(c)).join(', ');
-        let q = `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}`;
-
-        if (replaySafe) q += pgsqlUpsertTail(columns, metaData);
-        return { query: q, params: [], replaySafe };
     }
+    const upsertTail = dialect === 'mysql' ? mysqlUpsertTail : pgsqlUpsertTail;
+    const tail = replaySafe ? upsertTail(table, columns, metaData) : '';
+    return { query: `INSERT INTO ${mainRef} (${colList}) SELECT ${castList} FROM ${stagingRef}${tail}`, params: [], replaySafe };
+}
+
+function rejectedRowsRef(config: DatabaseConfig): string {
+    if (!config.rejectedRowsTable) throw new Error("rejectedRowsTable is required to build this query but is not configured.");
+    return qualify(config.rejectedRowsTable, config.sqlDialect, config.rejectedRowsSchema || config.schema);
 }
 
 export function buildBootstrapRejectedRowsQuery(config: DatabaseConfig): QueryInput[] {
-    const dialect   = config.sqlDialect;
-    const schema    = config.rejectedRowsSchema || config.schema;
-    if (!config.rejectedRowsTable) throw new Error("rejectedRowsTable is required to build this query but is not configured.");
-    const tableName = config.rejectedRowsTable;
-    const prefix    = schema ? `${escapeIdentifier(schema, dialect)}.` : '';
-    const tableRef  = `${prefix}${qi(tableName, dialect)}`;
+    const dialect = config.sqlDialect;
+    const tableRef = rejectedRowsRef(config);
 
     let ddl: string;
     if (dialect === 'mysql') {
@@ -480,47 +435,15 @@ export function buildInsertRejectedRowsQuery(
     targetTable: string,
     failures: { row: DataRow; error: string }[]
 ): QueryInput {
-    const dialect   = config.sqlDialect;
-    const schema    = config.rejectedRowsSchema || config.schema;
-    if (!config.rejectedRowsTable) throw new Error("rejectedRowsTable is required to build this query but is not configured.");
-    const tableName = config.rejectedRowsTable;
-    const prefix    = schema ? `${escapeIdentifier(schema, dialect)}.` : '';
-    const tableRef  = `${prefix}${qi(tableName, dialect)}`;
+    const dialect = config.sqlDialect;
+    const tableRef = rejectedRowsRef(config);
 
-    const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-
-    if (dialect === 'mysql') {
-        const placeholders = failures.map(() => '(?, ?, ?, ?)').join(', ');
-        const params: unknown[] = [];
-        for (const f of failures) {
-            params.push(targetTable, now, f.error, JSON.stringify(f.row));
-        }
-        return {
-            query: `INSERT INTO ${tableRef} (target_table, rejected_at, error_message, raw_data) VALUES ${placeholders}`,
-            params
-        };
-    } else if (dialect === 'sqlserver') {
-        let idx = 0;
-        const placeholders = failures.map(() => `(@p${idx++}, @p${idx++}, @p${idx++}, @p${idx++})`).join(', ');
-        const nowDate = new Date();
-        const params: unknown[] = [];
-        for (const f of failures) {
-            params.push(targetTable, nowDate, f.error, JSON.stringify(f.row));
-        }
-        return {
-            query: `INSERT INTO ${tableRef} (target_table, rejected_at, error_message, raw_data) VALUES ${placeholders}`,
-            params
-        };
-    } else {
-        let idx = 1;
-        const placeholders = failures.map(() => `($${idx++}, $${idx++}, $${idx++}, $${idx++}::jsonb)`).join(', ');
-        const params: unknown[] = [];
-        for (const f of failures) {
-            params.push(targetTable, new Date().toISOString(), f.error, JSON.stringify(f.row));
-        }
-        return {
-            query: `INSERT INTO ${tableRef} (target_table, rejected_at, error_message, raw_data) VALUES ${placeholders}`,
-            params
-        };
-    }
+    const now = new Date();
+    const rejectedAt = dialect === 'mysql' ? now.toISOString().slice(0, 19).replace('T', ' ') : dialect === 'sqlserver' ? now : now.toISOString();
+    const params = failures.flatMap(f => [targetTable, rejectedAt, f.error, JSON.stringify(f.row)]);
+    const values = failures.map((_, row) => {
+        const [table, at, error, data] = [1, 2, 3, 4].map(i => placeholder(dialect, row * 4 + i));
+        return `(${table}, ${at}, ${error}, ${data}${dialect === 'pgsql' ? '::jsonb' : ''})`;
+    }).join(', ');
+    return { query: `INSERT INTO ${tableRef} (target_table, rejected_at, error_message, raw_data) VALUES ${values}`, params };
 }

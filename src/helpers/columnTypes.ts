@@ -1,3 +1,4 @@
+import { errorMessage } from "../errors";
 import { REGEX_PATTERNS } from "../config/regex";
 import { GROUPINGS } from "../config/groupings";
 import { normalizeNumber, setToArray } from "./utilities";
@@ -151,7 +152,7 @@ export function predictType(data: unknown, thousandsSeparator?: string, decimalS
 
         return currentType;
     } catch (error) {
-        throw new Error(`Error in predictType: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`Error in predictType: ${errorMessage(error)}`);
     }
 }
 
