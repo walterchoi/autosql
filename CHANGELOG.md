@@ -6,11 +6,11 @@
   before, only Postgres could do this, by hand.
 - **Items of a nested list no longer overwrite each other when they have no id or line number.** autosql guessed a key such as
   order and product, so a second item with the same product replaced the first. A new nested table now gets
-  `autosql_position`, the item's place in its list. If the list gets shorter, the rows past its end are deleted. Tables made
-  before keep their key: drop and reload one to change it. See `addNested` in `docs/configuration.md`.
+  `autosql_position`, the item's place in its list. If the list gets shorter, the rows past its end are deleted, which needs
+  the `DELETE` right. Tables made before keep their key: drop and reload one to change it. See `addNested` in
+  `docs/configuration.md`.
 - **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
   400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
-
 - **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
   new. With 150,000 rows on Postgres, 208 MB of extra memory became 22 MB, and `end()` took 7.3 seconds instead of 10.8. **A new
   table only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
