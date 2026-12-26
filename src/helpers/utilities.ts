@@ -337,12 +337,8 @@ export function normalizeNumber(input: unknown, thousandsIndicatorOverride?: str
     if (thousandsIndicator) {
         const thousandsSplit = preDecimal.split(thousandsIndicator);
     
-        if(thousandsSplit.length == 1) {
-            const part = thousandsSplit[0];
-            if(part.length > 3) {
-                return null;
-            }
-        } else {
+        // Nobody has to group: "1000" is a number in a load that also has "1,234.5".
+        if (thousandsSplit.length > 1) {
             const isWesternFormat = thousandsSplit.length > 1 && thousandsSplit.every((part, i) =>
                 (i === 0 ? part.length <= 3 : part.length === 3)
             );
