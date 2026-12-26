@@ -31,11 +31,16 @@
   to widen it.
 - **A declared key that looks like a decimal is stored as text in a new table.** As a number, `'1.10'` replaced `'1.1'`.
 - **A new table gets a guessed key only if a column surely identifies a row:** `id`, the table's own id (`order_id` or
-  `orderId` in `orders`), or `uuid`/`guid`. An owner's id (`account_id`, `tenant_id`) joins it, and so does an id with one
-  value throughout the first load. Other guesses, such as `customer_id` in `orders` or `date` + `campaign`, overwrote
-  rows. **Such a table now has no key: a corrected row is added beside the old one**, and `warnings` suggests the key to
+  `orderId` in `orders`), or `uuid`/`guid`/`sid`/`uid`. What that id depends on joins it: an owner's id (`account_id`,
+  `tenant_id`), the parent's id in a child table (`order_id` in `order_lines`), a line number or line id (`order_id` +
+  `line_no`), and the id of a shop or place with one value throughout the first load. Other guesses, such as `customer_id`
+  in `orders` or `date` + `campaign`, overwrote rows. **Such a table now has no key: a corrected row is added beside the old one**, and `warnings` suggests the key to
   pass. `autoSQL` leaves out exact repeats of stored rows that have their own id or a time of day (`repeatedRows`); chunks
   and streams don't. `preferCompositeKeys: true` accepts the guess instead. Existing keys stay; a weak one is reported.
+- **Nested tables link to their parent by name.** With `addNested`, a parent's `id` is now stored as `order_id` in
+  `orders_items`, where it used to be stored as `id`, over the item's own. The key is the parent's plus the item's own id or
+  line number. A nested table from 3.x keeps working while its items have no `id`. If they have one, the load fails and asks
+  you to drop that table and load it again.
 - **`autoSplit` refuses a table without a key**, because its parts couldn't be joined again. History is skipped for one, with
   a warning, where it used to fail the load.
 - **A renamed source field becomes a new column.** With a cached `existingSchema`, autosql could rename a missing column to
@@ -86,6 +91,10 @@
   columns are `DATETIME(6)` or `TIMESTAMP(6)` when the data has fractions. An existing column without them cuts the
   fraction, where `10:00:00.75` used to be rounded up to the next second.
 - **`'\N'` was read as null but stored as text.** It is now stored as null.
+- **Nested items lost their own `id`**, and items of one parent then replaced each other: of three orders with two items each,
+  MySQL kept three items and reported success, and Postgres failed. **Such nested tables need reloading.**
+- **`autoSQLChunked` loaded nested items from the first chunk only.** From the second on, it sent the parent rows to the
+  nested table instead, so the load failed, or stored rows without the items' values if those columns allowed null.
 - **A caller's `primaryKey` could gain an extra column.** `['day', 'campaign']` also took in `channel`, although the first two
   were already unique, so a corrected `channel` was stored as a new row. Columns are now added only when they are needed.
 - **The load that added or widened a key with `updatePrimaryKey` didn't use it yet**, so it failed on rows already stored.
