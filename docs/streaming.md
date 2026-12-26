@@ -218,6 +218,7 @@ async function* pageRows() {
 const result = await db.autoSQLChunked('events', pageRows());
 ```
 
-The first non-empty chunk runs the full inference + DDL pipeline. All subsequent chunks skip
-directly to insert — no repeated schema work. Compatible with `useSchemaLock: true` and
+The first non-empty chunk runs the full inference + DDL pipeline and settles the primary key, so make it a
+representative one or pass `primaryKey`. Later chunks change the table only if their data needs a wider or new
+column. Nested tables (`addNested`) are loaded from every chunk. Compatible with `useSchemaLock: true` and
 `useStagingInsert: true`.
