@@ -51,10 +51,12 @@ export const hostileSqlSuite = (config: DatabaseConfig) => describe(`hostile nam
     });
 
     test("a schema name can't end its quotes", async () => {
-        await db.createSchema(`hostile'${quote}) ${DROP} --`).catch(() => undefined);
-        for (const sql of dialect === "sqlserver"
-            ? ["DECLARE @s NVARCHAR(300) = (SELECT TOP 1 QUOTENAME(name) FROM sys.schemas WHERE name LIKE 'hostile%'); IF @s IS NOT NULL EXEC(N'DROP SCHEMA ' + @s);"]
-            : [`DROP SCHEMA IF EXISTS ${quote}hostile'${quote}${quote}) ${DROP} --${quote}`]) await db.runTransaction([sql]);
+        const doubled = (name: string) => name.split(quote).join(quote + quote);
+        for (const name of [`hostile') ${DROP} --`, `hostile${quote}) ${DROP} --`]) {
+            await db.createSchema(name).catch(() => undefined);
+            expect({ name, survived: await exists(CANARY) }).toEqual({ name, survived: true });
+            await db.runTransaction([`DROP SCHEMA IF EXISTS ${dialect === "sqlserver" ? "[" : quote}${doubled(name)}${quote}`]);
+        }
     });
 
     // The full-width bracket turns into a real one when SQL Server converts it to a code page.
