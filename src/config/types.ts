@@ -105,6 +105,9 @@ export interface AlterTableChanges {
 export interface DatabaseConfig {
       sqlDialect: supportedDialects;
       host?: string;
+      /** Connect to this IP address instead of looking up `host`, which stays the name for TLS. For an address you have already
+       * checked, so that a second lookup can't lead somewhere else. */
+      dialAddress?: string;
       user?: string;
       password?: string;
       database?: string;

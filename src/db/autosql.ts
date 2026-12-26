@@ -20,8 +20,9 @@ import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
-import { keyNestedRows, withKey } from "../helpers/chooseKey";
-import { linkColumns, linkRows, type NestedRows } from "../helpers/nestedRows";
+import { keyNestedRows, listItemKey, withKey } from "../helpers/chooseKey";
+import { buildTrimQueries, linkColumns, linkRows, type ListLengths, type NestedRows } from "../helpers/nestedRows";
+import { LIST_POSITION } from "../helpers/keyNames";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -94,7 +95,8 @@ export class AutoSQLHandler {
         const separators = this.resolveSeparatorConsensus(data);
         const dateOrders = resolveDateOrders(data, this.db.getConfig());
         return this.db.runWithReport(report => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
-            const insertInput = await this.prepareInsertData(table, data, schema, primaryKey, options);
+            const loaded = await this.prepareInsertData(table, data, schema, primaryKey, options);
+            const insertInput = [...loaded, ...(await this.extractNestedInputs(loaded)).nestedInputs];
             const config = this.db.getConfig();
             const numberFormat = (config.thousandsSeparator !== undefined && config.decimalSeparator !== undefined)
                 ? { thousands: config.thousandsSeparator, decimal: config.decimalSeparator }
@@ -716,35 +718,48 @@ export class AutoSQLHandler {
         return allInsertResults;
     }
 
-    private async extractNestedInputs(inputs: InsertInput[]): Promise<InsertInput[]> {
-        if(!this.db.getConfig().addNested) { 
-            return []
-        }
-        const nestedInputs: InsertInput[] = [];
-        const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[] }>();
+    /** `lengths` is for `trimLists`, once the rows are in. */
+    private async extractNestedInputs(inputs: InsertInput[]): Promise<{ nestedInputs: InsertInput[]; lengths: ListLengths[] }> {
+        const nestedInputs: InsertInput[] = [], lengths: ListLengths[] = [];
+        if (!this.db.getConfig().addNested) return { nestedInputs, lengths };
+        const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[]; lists: { parent: DataRow; length: number }[] }>();
 
         for (const { table, data, metaData } of inputs) {
             const parentKey = primaryKeysOf(metaData);
             for (const parent of data) {
                 for (const [key, value] of Object.entries<unknown>(parent)) {
                     const nestedTable = `${table}_${key}`;
-                    if (!value || typeof value !== "object" || !this.db.getConfig().nestedTables?.includes(nestedTable)) continue;
+                    if (value === undefined || typeof value !== "object" || !this.db.getConfig().nestedTables?.includes(nestedTable)) continue;
                     const items = (Array.isArray(value) ? value : [value]).filter((v: unknown): v is DataRow => typeof v === "object" && v !== null && !Array.isArray(v));
-                    if (items.length === 0) continue;
-                    const nested = found.get(nestedTable) ?? { parentTable: table, parentKey, isList: false, rows: [] };
+                    const nested = found.get(nestedTable) ?? { parentTable: table, parentKey, isList: false, rows: [], lists: [] };
+                    // An empty list, or a null, still says that the stored items are gone.
+                    nested.lists.push({ parent, length: items.length });
                     nested.isList ||= Array.isArray(value);
-                    for (const item of items) nested.rows.push({ item, parent });
+                    for (const [i, item] of items.entries()) nested.rows.push({ item, parent, position: i + 1 });
                     found.set(nestedTable, nested);
                 }
             }
         }
 
-        for (const [nestedTable, { parentTable, parentKey, isList, rows }] of found) {
+        for (const [nestedTable, { parentTable, parentKey, isList, rows, lists }] of found) {
+            if (rows.length === 0 && parentKey.length === 0) continue;
             if (parentKey.length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
             const existing = (await this.fetchTableMetadata(nestedTable)).currentMetaData;
+            const hasPosition = existing?.[LIST_POSITION]?.primary === true;
+            if (rows.length === 0 && !hasPosition) continue;
             const links = linkColumns(parentTable, parentKey, nestedTable, rows, existing);
-            const nestedRows = linkRows(rows, links);
-            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? Object.values(links) : undefined, undefined, { existing, isList });
+            const linkNames = Object.values(links);
+            const trim = (input: InsertInput) => { if (hasPosition) lengths.push({ input, links: linkNames, lists: lists.map(({ parent, length }) => ({ row: linkRows([{ item: {}, parent, position: 0 }], links)[0], length })) }); };
+            if (rows.length === 0) {
+                trim({ table: nestedTable, data: [], metaData: existing ?? {}, previousMetaData: null, historyTableSuffix: this.db.getConfig().historyTableSuffix });
+                continue;
+            }
+            let nestedRows = linkRows(rows, links, hasPosition);
+            if (!existing && isList && parentKey.length > 0 && this.db.getConfig().autoIndexing !== false) {
+                const inferred = await getMetaData(this.db.getConfig(), nestedRows, linkNames, nestedTable, true);
+                if (listItemKey(inferred, nestedRows, this.db.getConfig(), linkNames, nestedTable).length === 0) nestedRows = linkRows(rows, links, true);
+            }
+            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? linkNames : undefined, undefined, { existing, isList });
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {
                 comparedMetaData = compareMetaData(currentMetaData || null, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
@@ -759,9 +774,20 @@ export class AutoSQLHandler {
                 historyTableSuffix: this.db.getConfig().historyTableSuffix,
             };
             nestedInputs.push(insertInput);
+            trim(insertInput);
         }
-        return nestedInputs;
-    } 
+        return { nestedInputs, lengths };
+    }
+
+    /** After the load, not in it: until then the leftovers are only out of date, and a failure here is put right by the next load. */
+    private async trimLists(lengths: ListLengths[]): Promise<void> {
+        const config = this.db.getConfig();
+        for (const list of lengths) {
+            const withHistory = !!config.addHistory && !!config.historyTables?.includes(list.input.table);
+            const results = await this.db.runTransactionsWithConcurrency(buildTrimQueries(list, config, this.db.getDialectConfig(), withHistory));
+            throwIfFailedResults(results, "queries that remove items no longer in their list");
+        }
+    }
     
     /** Adds what the load had to report, whether it succeeded or not. */
     withReport(signal: AbortSignal | undefined, load: () => Promise<QueryResult>): Promise<QueryResult> {
@@ -791,6 +817,7 @@ export class AutoSQLHandler {
 
         try {
             let insertInput: InsertInput[];
+            let lengths: ListLengths[] = [];
 
             // Monotonic and sub-millisecond, unlike the Date values used in the result.
             const perf = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -808,8 +835,9 @@ export class AutoSQLHandler {
                         assertKeyIntegrity(input.data, keyColumns, options, normalize);
                     }
                 }
-                const nestedInputs = await this.extractNestedInputs(insertInput);
-                insertInput = [...insertInput, ...nestedInputs];
+                const nested = await this.extractNestedInputs(insertInput);
+                lengths = nested.lengths;
+                insertInput = [...insertInput, ...nested.nestedInputs];
                 phases.prepare = perf() - tPrepare;
 
                 if (useHistory) {
@@ -852,6 +880,7 @@ export class AutoSQLHandler {
 
             const tLoad = perf();
             const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL', leaveOutRepeats: true });
+            await this.trimLists(lengths);
             phases.load = perf() - tLoad;
 
             const affectedRows = insertResults.reduce((sum, res) => sum + (res.affectedRows || 0), 0);
@@ -948,15 +977,17 @@ export class AutoSQLHandler {
                 Object.assign(dateOrders, resolveDateOrders(chunk, config, dateOrders));
 
                 let chunkInsertInput: InsertInput[];
+                let lengths: ListLengths[] = [];
 
                 if (lockedInsertInput === null) {
                     if (useSchemaLock) await this.db.acquireSchemaLock(table, lockTimeout);
                     try {
                         const tPrepare = perf();
                         chunkInsertInput = await this.prepareInsertData(table, chunk, schema, primaryKey);
-                        const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                        const nested = await this.extractNestedInputs(chunkInsertInput);
+                        lengths = nested.lengths;
                         lockedInsertInput = chunkInsertInput;
-                        chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
+                        chunkInsertInput = [...chunkInsertInput, ...nested.nestedInputs];
                         phases.prepare = perf() - tPrepare;
                         const tConfigure = perf();
                         await this.configureTables(chunkInsertInput);
@@ -1007,7 +1038,8 @@ export class AutoSQLHandler {
                     if (config.addNested) {
                         if (useSchemaLock) await this.db.acquireSchemaLock(table, lockTimeout);
                         try {
-                            const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                            const { nestedInputs, lengths: chunkLengths } = await this.extractNestedInputs(chunkInsertInput);
+                            lengths = chunkLengths;
                             if (nestedInputs.length > 0) await this.configureTables(nestedInputs);
                             chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
                         } finally {
@@ -1018,6 +1050,7 @@ export class AutoSQLHandler {
 
                 const tLoad = perf();
                 const insertResults = await this.strategy.load({ insertInput: chunkInsertInput, table, label: 'autoSQLChunked' });
+                await this.trimLists(lengths);
                 phases.load = (phases.load ?? 0) + (perf() - tLoad);
 
                 totalAffectedRows += insertResults.reduce((s, r) => s + (r.affectedRows || 0), 0);

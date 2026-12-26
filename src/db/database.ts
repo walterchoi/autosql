@@ -1,21 +1,26 @@
 import type { QueryBuilders } from "./queryBuilders/shared/queryBuilders";
 import { escapeIdentifier, escapeLiteral } from "./utils/escape";
 import { AsyncLocalStorage } from 'async_hooks';
+import { connect } from 'net';
+import type { Socket } from 'net';
 import { isValidSingleQuery } from './utils/validateQuery';
 import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
-import { isMetadataHeader, normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
+import { isText } from '../config/groupings';
+import { generateSafeConstraintName, isMetadataHeader, normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
 import { DEFAULTS, MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import { applyPendingPrimaryKeyFlags, compareMetaData } from "../helpers/metadata";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
-import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, QueryAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
 import { LoadReport } from '../helpers/loadReport';
+import { QueryStream, assertStreamOptions, limitRows, unlessGivenUp } from '../helpers/queryStream';
+import type { QueryStreamOptions, ReadProgress } from '../helpers/queryStream';
 
 export function asQuery(query: QueryInput): QueryWithParams {
     return typeof query === "string" ? { query, params: [] } : query;
 }
 
-export interface AlterPlan { table: string; changes: AlterTableChanges; dropUniques: QueryInput[]; isStagingTable: boolean; changesKey: boolean; }
+export interface AlterPlan { table: string; changes: AlterTableChanges; dropIndexes: QueryInput[]; isStagingTable: boolean; changesKey: boolean; }
 
 /** mysql2 `code`, Postgres SQLSTATE, or SQL Server error number. */
 export function driverErrorCode(err: unknown): string | undefined {
@@ -135,6 +140,11 @@ export abstract class Database {
         });
     }
 
+    /** A socket to `dialAddress`, set up as the drivers set up their own. */
+    protected dial(defaultPort: number): Socket {
+        return connect({ host: this.config.dialAddress, port: this.config.port || defaultPort, noDelay: true, keepAlive: true });
+    }
+
     /** Only with `connectTimeoutMs`, so callers without it keep seeing the driver's own error. */
     protected connectError(error: unknown, timedOut: boolean): unknown {
         const limit = this.config.connectTimeoutMs;
@@ -193,6 +203,24 @@ export abstract class Database {
             .map(row => normalizeResultKeys(row))
             .filter(row => columns.includes(row.columns as string))
             .map(row => this.getDropUniqueConstraintQuery(table, row.index_name as string));
+    }
+
+    /** autosql indexed the column while its values were short. Once they aren't, the database refuses the column or its rows.
+     * Only indexes it named itself: one made by hand is not ours to drop. */
+    private async getDropOutgrownIndexesQueries(table: string, changes: AlterTableChanges): Promise<QueryInput[]> {
+        const limit = this.config.maxKeyLength ?? DEFAULTS.maxKeyLength;
+        const outgrown = Object.entries(changes.modifyColumns).filter(([, { type, length }]) =>
+            isText(type ?? "") && (type !== "varchar" || (length ?? 0) >= limit)).map(([column]) => column);
+        if (outgrown.length === 0) return [];
+        const found = await this.runQuery(this.builders.index.getUniqueIndexesQuery(table, undefined, this.getConfig().schema, false));
+        if (!found.success) throw errorWithCode(`Failed to read the indexes of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
+        const indexes = new Set((found.results ?? []).map(row => normalizeResultKeys(row)).map(row => `${String(row.index_name)}|${String(row.columns)}`));
+        return outgrown.flatMap(column => {
+            const name = generateSafeConstraintName(table, column, "index");
+            if (!indexes.has(`${name}|${column}`)) return [];
+            this.warn(`Dropping autosql's index on '${column}' in '${table}': its text is now too long to index.`);
+            return [this.getDropUniqueConstraintQuery(table, name)];
+        });
     }
 
     /** Otherwise a change held back by an opt-in flag that defaults to false would go unnoticed (R9). */
@@ -467,6 +495,93 @@ export abstract class Database {
         end = new Date();
         return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : this.describe(_error), errorCode: driverErrorCode(_error) };
     }
+
+    /** Reads a result in batches, without holding all of it in memory. In a read-only transaction, which SQL Server doesn't have:
+     * there it is rolled back instead. Uses one connection until the loop ends, `break` included. */
+    public queryStream(query: string, options: QueryStreamOptions = {}): QueryStream {
+        assertStreamOptions(options);
+        if (!isValidSingleQuery(query, this.config.sqlDialect)) throw new Error("queryStream: only one SQL statement can be read.");
+        return new QueryStream(progress => this.readInBatches({ query, params: options.params ?? [] }, options, progress));
+    }
+
+    private async *readInBatches(query: QueryWithParams, options: QueryStreamOptions, progress: ReadProgress): AsyncGenerator<DataRow[], void, undefined> {
+        const deadline = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+        const signal = AbortSignal.any([options.signal, deadline].filter(s => s !== undefined));
+        const throwIfStopped = () => { if (signal.aborted) throw new QueryAbortedError(deadline?.aborted && !options.signal?.aborted ? options.timeoutMs : undefined); };
+        throwIfStopped();
+
+        const client = await this.beginRead(signal);
+        let fallback: NodeJS.Timeout | undefined;
+        // mysql2 says nothing to a query whose connection is closed here, so waiting for it would never end.
+        let giveUp: (error: Error) => void = () => undefined;
+        const gaveUp = new Promise<never>((_, reject) => { giveUp = reject; });
+        gaveUp.catch(() => undefined);
+        const stop = () => {
+            this.interrupt(client);
+            // As in abortable(): closing the connection is what's left if the server can't be asked, or doesn't answer.
+            fallback = setTimeout(() => { this.destroyConnection(client); giveUp(new QueryAbortedError()); }, 2000);
+        };
+        signal.addEventListener("abort", stop, { once: true });
+        const rows = this.readRows(client, query, options.batchSize ?? 1000);
+        let clean = false;
+        try {
+            for await (const batch of unlessGivenUp(limitRows(rows, options, progress), gaveUp)) {
+                throwIfStopped();
+                yield batch;
+                throwIfStopped();
+            }
+            throwIfStopped();
+            clean = true;
+        } catch (error) {
+            throwIfStopped();
+            throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+        } finally {
+            signal.removeEventListener("abort", stop);
+            clearTimeout(fallback);
+            await this.endRead(client, clean && !progress.truncated);
+        }
+    }
+
+    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. */
+    private async beginRead(signal: AbortSignal): Promise<unknown> {
+        for (let attempt = 1; ; attempt++) {
+            let client: unknown;
+            try {
+                client = await this.acquireConnection();
+                await this.startReadOnly(client);
+                return client;
+            } catch (error) {
+                if (client) this.destroyConnection(client);
+                const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
+                const connectedNever = error instanceof ConnectTimeoutError && !this.connection;
+                if (permanent || connectedNever || signal.aborted || attempt >= MAX_QUERY_ATTEMPTS) {
+                    throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+                }
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+        }
+    }
+
+    private async endRead(client: unknown, readToEnd: boolean): Promise<void> {
+        try {
+            if (!readToEnd) await this.discardRead(client);
+            await this.rollback(client);
+        } catch {
+            this.destroyConnection(client);
+            return;
+        }
+        this.releaseConnection(client);
+    }
+
+    protected async startReadOnly(client: unknown): Promise<void> {
+        await this.executeQuery("START TRANSACTION READ ONLY;", client);
+    }
+
+    /** `fetchSize` is a hint. */
+    protected abstract readRows(client: unknown, query: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined>;
+
+    /** Ends a read that stopped early. Throws if the connection can't be used again, and it is then closed. */
+    protected abstract discardRead(client: unknown): Promise<void>;
 
     /** A lone INSERT/UPDATE must not qualify: runTransaction retries, so without COMMIT it could apply twice (A15). */
     protected canAutocommit(queries: QueryWithParams[]): boolean {
@@ -792,15 +907,16 @@ export abstract class Database {
         // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
         const dropUniques = changes.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints
             ? await this.getDropDuplicatedUniquesQueries(table, changes.noLongerUnique) : [];
-        return this.orderAlterQueries({ table, changes, dropUniques, isStagingTable, changesKey: mayChangeKey && changes.primaryKeyChanges.length > 0 });
+        const dropIndexes = isStagingTable ? [] : await this.getDropOutgrownIndexesQueries(table, changes);
+        return this.orderAlterQueries({ table, changes, dropIndexes: [...dropUniques, ...dropIndexes], isStagingTable, changesKey: mayChangeKey && changes.primaryKeyChanges.length > 0 });
     }
 
     /** The old key goes before the column changes, and the new one comes after them. No COMMIT in between: a failure after one
      * would leave the table with no primary key (A9). */
-    protected orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
+    protected orderAlterQueries({ table, changes, dropIndexes, changesKey }: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
         return [
             ...(changesKey && changes.primaryKeyExistedBefore !== false ? [this.getDropPrimaryKeyQuery(table)] : []),
-            ...dropUniques,
+            ...dropIndexes,
             ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig()),
             ...(changesKey ? [this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges)] : []),
         ];

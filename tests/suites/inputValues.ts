@@ -133,11 +133,10 @@ export const inputValuesSuite = (config: DatabaseConfig) => describe(`input valu
             expect([rows[0].addr, rows[0].list].map(parse)).toEqual([{ city: "a much longer city name" }, [{ a: 1 }, 5, 6, 7, 8, 9]]);
         });
 
-        test("an object too long for a text column fails, and is never stored as [object Object]", async () => {
+        test("an object fits in a text column, and is never stored as [object Object]", async () => {
             await ok([{ id: 1, note: "short" }]);
-            const r = await load(await open(options), [{ id: 2, note: { was: "text", now: "an object that is longer" } }]);
-            expect(r.success).toBe(label === "stream");
-            expect((await run(`SELECT note FROM ${ref}`)).map(r => String(r.note)).join()).not.toContain("[object");
+            await ok([{ id: 2, note: { was: "text", now: "an object that is longer" } }]);
+            expect((await run(`SELECT note FROM ${ref} ORDER BY id`)).map(r => String(r.note).replace(/": /g, '":'))).toEqual(["short", expect.stringMatching(/"now":"an object that is longer"/)]);
         });
 
         test("a small first id doesn't stop larger ones later", async () => {

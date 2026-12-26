@@ -74,7 +74,7 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
     });
@@ -218,7 +218,7 @@ describe("autoSQLChunked — advisory lock sequencing", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
     });
@@ -264,7 +264,7 @@ describe("autoSQLChunked — lock skipped when useSchemaLock: false", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
 

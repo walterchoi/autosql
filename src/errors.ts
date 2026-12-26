@@ -29,6 +29,15 @@ export class LoadAbortedError extends Error {
     }
 }
 
+/** A `queryStream` stopped by its `signal` or `timeoutMs`. */
+export class QueryAbortedError extends Error {
+    readonly code = ABORTED;
+    constructor(timeoutMs?: number) {
+        super(timeoutMs === undefined ? 'The query was stopped by its signal.' : `The query was stopped because it took longer than ${timeoutMs} ms (timeoutMs).`);
+        this.name = 'QueryAbortedError';
+    }
+}
+
 /** With `onKeyCollision: 'error'`. Carries no key value, which may be personal data. */
 export class KeyCollisionError extends Error {
     readonly code = 'AUTOSQL_KEY_COLLISION';

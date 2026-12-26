@@ -12,9 +12,12 @@ import { PostgresIndexQueryBuilder } from "./queryBuilders/pgsql/indexBuilder";
 import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
+import { rowBytes } from "../helpers/queryStream";
 const DIALECT_CONFIG = PGSQL_CONFIG
 
 const ARRAY_INSERT_MIN_ROWS = 300;
+
+const FETCH_BYTES = 8 * 1024 * 1024;
 
 export class PostgresDatabase extends Database {
     protected readonly builders = { table: PostgresTableQueryBuilder, index: PostgresIndexQueryBuilder, insert: PostgresInsertQueryBuilder };
@@ -38,7 +41,10 @@ export class PostgresDatabase extends Database {
                 throw new Error("Missing required dependency 'pg'. Please install it to use PgDatabase.");
             }
 
-            const ssl = this.config.ssl;
+            const { dialAddress, host } = this.config;
+            // pg takes the name for TLS from `host`, unless it is told.
+            const ssl = this.config.ssl && dialAddress && dialAddress !== host
+                ? { servername: host, ...(this.config.ssl === true ? {} : this.config.ssl) } : this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             const sshStream = this.config.sshStream;
             const connectionTimeoutMillis = this.config.connectTimeoutMs;
@@ -50,7 +56,7 @@ export class PostgresDatabase extends Database {
                 }
             };
             const pool = new Pg.Pool({
-                host: this.config.host,
+                host: dialAddress ?? host,
                 user: this.config.user,
                 password: this.config.password,
                 database: this.config.database,
@@ -230,6 +236,23 @@ export class PostgresDatabase extends Database {
             if (!pinned && conn) conn.release();
         }
     }
+
+    protected async *readRows(client: PoolClient, { query, params = [] }: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined> {
+        // With parameters or not, the server refuses a second statement in the extended protocol.
+        await client.query({ text: `DECLARE _autosql_read NO SCROLL CURSOR FOR ${query}`, values: params, queryMode: "extended" } as pg.QueryConfig);
+        // A fetch arrives whole, so its size follows the width of the rows seen so far.
+        let next = Math.min(fetchSize, 50);
+        for (;;) {
+            const { rows } = await client.query<DataRow>(`FETCH ${next} FROM _autosql_read`);
+            yield* rows;
+            if (rows.length < next) return;
+            const width = Math.max(1, ...rows.slice(-50).map(rowBytes));
+            next = Math.max(1, Math.min(fetchSize, Math.floor(FETCH_BYTES / width)));
+        }
+    }
+
+    // Rolling back closes the cursor.
+    protected discardRead(): Promise<void> { return Promise.resolve(); }
 
     public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
         // Costs a catalog lookup, so it only pays from a few statements up.

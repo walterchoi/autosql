@@ -1,3 +1,50 @@
+## [4.2.0] - Unreleased
+
+### ✨ New
+- **`dialAddress`** connects to an IP address you have already checked, while `host` stays the name that TLS checks the certificate
+  against. It closes the gap in which a second DNS lookup can lead to another server. It works the same on all three databases;
+  before, only Postgres could do this, by hand.
+- **Items of a nested list no longer overwrite each other when they have no id or line number.** autosql guessed a key such as
+  order and product, so a second item with the same product replaced the first. A new nested table now gets
+  `autosql_position`, the item's place in its list. If the list gets shorter, the rows past its end are deleted, which needs
+  the `DELETE` right. Tables made before keep their key: drop and reload one to change it. See `addNested` in
+  `docs/configuration.md`.
+- **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
+  400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
+- **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
+  new. With 150,000 rows on Postgres, 208 MB of extra memory became 35 MB or less. **A new table
+  only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
+- **`preview` includes the tables made by `addNested`**, with their columns, key and DDL. It still writes nothing.
+- **A better key suggestion for reports.** The warning that a table has no primary key now suggests the date and every dimension, such as
+  `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
+  doesn't use such a key by itself, because two sales on one day look the same as a row and its correction.
+
+### 🐛 Bug fixes
+- **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
+  the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as
+  strings. New columns became text, and existing number columns were changed to text, keys included. On SQL Server, a load that
+  would change a key failed. **Columns that already turned into text stay text:** drop and reload the table, or change them by hand.
+- **SQL Server: a statement can take longer than 15 seconds.** The driver's default limit failed any longer step of a load, after
+  three tries. The other two databases never had one.
+
+Found by loading one kind of value and then another into the same column, for every pair of 28 kinds, on every load path.
+- **MySQL and Postgres: streams no longer round decimals.** A streamed `12.5` going into a MySQL floating-point column was stored
+  as `13`, and into a Postgres `NUMERIC` without a scale it kept two decimals. **Check values streamed into such columns.**
+- **A time and a date in one column are kept as text.** MySQL and SQL Server added a made-up day, so `13:14:15` became
+  `2026-12-26 13:14:15` or `1900-01-01 13:14:15`. Postgres failed the load.
+- **Postgres: a date column takes a datetime, and a datetime column one with a time zone.** The load failed.
+- **`true` and `false` can go into a number column**, as `1` and `0`. The load failed.
+- **Objects and lists can share a column with text or numbers.** The column became too short for them, and the load failed.
+- **A column can grow into long text after autosql indexed it.** MySQL and SQL Server refused. autosql now drops its own index on
+  that column, with a warning. It never drops an index you made.
+- **MySQL: a column of other values can take a datetime with fractions of a second.** The `ALTER` was invalid SQL.
+- **SQL Server: a whole-number column has room for its stored values when it turns into a decimal.** The load failed.
+- **Postgres: `addHistory` works on tables with an object or list column.** Every load failed.
+- **SQL Server: history keeps long text whole.** The history column was created one character wide, so later loads failed.
+
+### ⚠ Known gaps
+- If the whole key is a date and time, and the column later turns into text, re-sent rows are added instead of updated.
+
 ## [4.1.0] - 2026-12-26
 
 ### ✨ New

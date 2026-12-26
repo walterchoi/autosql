@@ -91,6 +91,65 @@ export const nestedKeysSuite = (config: DatabaseConfig) => describe(`keys of nes
         expect(r.error).toMatch(/'sales_items'.*"id".*holds the id of its parent/);
         expect(await stored("sales", "id")).toEqual(["3"]);
     });
+    describe("items with no id or line number are told apart by their place in the list", () => {
+        const cart = (id: number, ...skus: string[]) => ({ id, items: skus.map(sku => ({ sku, qty: 1 })) });
+        const items = () => stored("carts_items", "cart_id", "autosql_position", "sku", "qty");
+        beforeEach(() => drop("carts", "carts_items", "carts_items__history", "carts_items_rejects"));
+
+        test.each([["staged", {}], ["direct", { useStagingInsert: false }]])("%s: the same product twice, now or later", async (_name, extra) => {
+            const n = await connect(["carts_items"], extra);
+            ok(await n.autoSQL("carts", [cart(1, "A"), cart(2, "A")]));
+            expect(await key("carts_items")).toBe("autosql_position+cart_id");
+            ok(await n.autoSQL("carts", [cart(1, "A", "A", "B")]));
+            expect(await items()).toEqual(["1/1/A/1", "1/2/A/1", "1/3/B/1", "2/1/A/1"]);
+        });
+        test("an item that goes is removed, and only from its own list", async () => {
+            const n = await connect(["carts_items"]);
+            ok(await n.autoSQL("carts", [cart(1, "A", "B", "C"), cart(2, "X", "Y"), cart(3, "Z"), cart(4, "W")]));
+            ok(await n.autoSQL("carts", [cart(1, "A", "C"), { id: 2, items: [] }, { id: 3, items: null }, { id: 4, note: "no list sent" }]));
+            expect(await items()).toEqual(["1/1/A/1", "1/2/C/1", "4/1/W/1"]);
+        });
+        test("a load of only empty lists still empties them", async () => {
+            const n = await connect(["carts_items"]);
+            ok(await n.autoSQL("carts", [cart(1, "A", "B"), cart(2, "X")]));
+            ok(await n.autoSQL("carts", [{ id: 1, items: [] }]));
+            expect(await items()).toEqual(["2/1/X/1"]);
+        });
+        test("in chunks", async () => {
+            const n = await connect(["carts_items"]);
+            ok(await n.autoSQLChunked("carts", chunks([cart(1, "A", "B")], [cart(2, "A")], [cart(1, "B")])));
+            expect(await items()).toEqual(["1/1/B/1", "2/1/A/1"]);
+        });
+        test("a text key with a quote in it, and more lists than one statement can name", async () => {
+            const n = await connect(["carts_items"]);
+            const many = (...skus: string[]) => rows(1500, i => ({ id: `c'${i}`, items: skus.map(sku => ({ sku, qty: 1 })) }));
+            ok(await n.autoSQL("carts", many("A", "B")));
+            ok(await n.autoSQL("carts", many("B")));
+            const left = await items();
+            expect(left).toHaveLength(1500);
+            expect(left.every(row => row.endsWith("/1/B/1"))).toBe(true);
+        }, 60000);
+        test("a removed item stays in history", async () => {
+            const n = await connect(["carts_items"], { addHistory: true, historyTables: ["carts_items"] });
+            ok(await n.autoSQL("carts", [cart(1, "A", "B")]));
+            ok(await n.autoSQL("carts", [cart(1, "A")]));
+            expect(await stored("carts_items__history", "cart_id", "autosql_position", "sku")).toEqual(["1/2/B"]);
+        });
+        test("items with their own line number are never removed", async () => {
+            const n = await connect(["carts_items"]);
+            const lines = (...numbers: number[]) => [{ id: 1, items: numbers.map(line_no => ({ line_no, sku: "A" })) }];
+            ok(await n.autoSQL("carts", lines(10, 20, 30)));
+            ok(await n.autoSQL("carts", lines(10)));
+            expect(await stored("carts_items", "cart_id", "line_no")).toEqual(["1/10", "1/20", "1/30"]);
+        });
+        test("a table from before keeps its key and gets no position", async () => {
+            const n = await connect(["carts_items"]);
+            ok(await db.autoSQL("carts_items", [{ cart_id: 1, sku: "A", qty: 1 }, { cart_id: 1, sku: "B", qty: 1 }], undefined, ["cart_id", "sku"]));
+            ok(await n.autoSQL("carts", [cart(1, "B")]));
+            expect(await stored("carts_items", "cart_id", "sku")).toEqual(["1/A", "1/B"]);
+            expect(await key("carts_items")).toBe("cart_id+sku");
+        });
+    });
     test("later chunks load their items, also into a nested table that is new by then", async () => {
         await drop("orders", "orders_items", "orders_notes");
         const n = await connect(["orders_items", "orders_notes"]);
@@ -99,5 +158,28 @@ export const nestedKeysSuite = (config: DatabaseConfig) => describe(`keys of nes
         expect(await stored("orders", "id")).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         expect(await stored("orders_items", "order_id", "id")).toEqual(rows(9, i => ({ i: i + 1 })).flatMap(({ i }) => [`${i}/${100 + Number(i)}`, `${i}/${200 + Number(i)}`]).sort());
         expect(await stored("orders_notes", "order_id", "id")).toEqual(["4/1", "5/1", "6/1"]);
+    });
+    test("preview shows nested tables and changes nothing", async () => {
+        await drop("plans", "plans_steps");
+        const n = await connect(["plans_steps"]);
+        const plans = (...steps: string[]) => [{ id: 1, name: "a", steps: steps.map(task => ({ task })) }];
+        const seen = async (data: DataRow[]) => (await n.preview("plans", data)).tables.map((t: any) => ({ table: t.table, action: t.action, ddl: t.ddl.join(), schema: t.inferredSchema }));
+
+        const [parent, steps, ...rest] = await seen(plans("x", "y", "z"));
+        expect(rest).toEqual([]);
+        expect([parent.table, parent.action, steps.table, steps.action]).toEqual(["plans", "create", "plans_steps", "create"]);
+        expect(steps.schema).toMatchObject({ plan_id: { primary: true }, autosql_position: { primary: true }, task: { primary: false } });
+        expect(steps.ddl).toMatch(/CREATE TABLE[\s\S]*autosql_position/);
+        for (const table of ["plans", "plans_steps"]) expect(await db.getTableMetaData("nested_keys", table)).toBeNull();
+
+        // What a preview saw must not mislead the load that follows on the same connection.
+        ok(await n.autoSQL("plans", plans("x", "y", "z")));
+        expect(await stored("plans_steps", "autosql_position", "task")).toEqual(["1/x", "2/y", "3/z"]);
+        expect((await seen(plans("w"))).map((t: any) => t.action)).toEqual(["noop", "noop"]);
+        const wider = (await n.preview("plans", [{ id: 1, name: "a", steps: [{ task: "w", owner: "me" }] }])).tables[1];
+        expect(wider).toMatchObject({ table: "plans_steps", action: "alter", changes: { addColumns: { owner: {} } } });
+        await n.preview("plans", plans());
+        expect(await stored("plans_steps", "autosql_position", "task")).toEqual(["1/x", "2/y", "3/z"]);
+        expect(await db.getTableMetaData("nested_keys", "plans_steps")).not.toHaveProperty("owner");
     });
 });
