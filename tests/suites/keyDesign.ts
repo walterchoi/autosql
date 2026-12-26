@@ -59,9 +59,12 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
     test.each([...KEY_SHAPES, ...HELD_OUT_SHAPES, ...HELD_OUT_CHILD_SHAPES].map(s => [s.name, s] as const))("no row is lost: %s", async (_name, shape) => {
         expect((await play(shape)).lost).toBe(0);
     });
-    test("no row is lost when key changes are allowed either", async () => {
-        const keyed = await connect({ updatePrimaryKey: true });
-        for (const shape of [...KEY_SHAPES, ...HELD_OUT_SHAPES, ...CHILD_SHAPES, ...HELD_OUT_CHILD_SHAPES]) expect([shape.name, (await play(shape, keyed)).lost]).toEqual([shape.name, 0]);
+    describe("when key changes are allowed", () => {
+        let keyed: any;
+        beforeAll(async () => { keyed = await connect({ updatePrimaryKey: true }); });
+        test.each([...KEY_SHAPES, ...HELD_OUT_SHAPES, ...CHILD_SHAPES, ...HELD_OUT_CHILD_SHAPES].map(s => [s.name, s] as const))("no row is lost either: %s", async (_name, shape) => {
+            expect((await play(shape, keyed)).lost).toBe(0);
+        });
     });
     test.each(KEY_SHAPES.filter(s => ["order status changes", "amounts beside orderId", "customers move city"].includes(s.name)).map(s => [s.name, s] as const))("a strong key still updates: %s", async (_name, shape) => {
         expect(await play(shape)).toEqual({ lost: 0, extra: 0 });
