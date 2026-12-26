@@ -1,3 +1,19 @@
+## [4.1.0] - Unreleased
+
+### ✨ New
+- **`connectTimeoutMs`** limits how long one attempt to connect may take, on all three databases. Unset, nothing changes:
+  `pg` has no limit of its own, so a Postgres host that never answers could hold a load for minutes. It covers the
+  network connection, TLS and the login, but not queries, or waiting for a free connection in a busy pool.
+  - A failure has the code `AUTOSQL_CONNECT_TIMEOUT`, on `errorCode` or on the `code` of a thrown `ConnectTimeoutError`.
+    Nothing was sent, so the call is safe to repeat.
+  - Most calls try three times, one second apart: allow three times the setting plus two seconds. A load can take
+    longer, because it also tries to clean up. See `docs/configuration.md`.
+  - A host that dies during a load ends it, instead of every row being tried on its own.
+
+### 🐛 Bug fixes
+- **Connection errors keep the driver's code** (`ECONNREFUSED`, for example) through `checkSchemaExists`, `openStream`,
+  `autoSQL` and `establishConnection`, which used to drop it.
+
 ## [4.0.0] - 2026-12-26
 
 > **Data-safety release. Read "Behavior changes" before you upgrade:** some loads that used to report success now fail.

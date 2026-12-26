@@ -81,6 +81,7 @@ export class SqlServerDatabase extends Database {
             user: this.config.user,
             password: this.config.password,
             database: this.config.database,
+            ...(this.config.connectTimeoutMs !== undefined ? { connectionTimeout: this.config.connectTimeoutMs } : {}),
             pool: { max: this.config.connectionLimit || 5, min: 0, idleTimeoutMillis: 30000 },
             options: {
                 ...sslOptions,
@@ -221,7 +222,7 @@ export class SqlServerDatabase extends Database {
 
     public async startTransaction(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("startTransaction requires a pinned connection; use runTransaction().");
-        await client.begin();
+        await this.begin(client);
     }
 
     public async commit(client: MssqlTransaction | undefined): Promise<void> {
@@ -272,7 +273,14 @@ export class SqlServerDatabase extends Database {
         if (typeof error === "object" && error !== null && "number" in error && error.number !== undefined) {
             try { (error as { code?: string }).code = stringifyScalar(error.number as number); } catch { /* frozen error; ignore */ }
         }
-        return error;
+        // A slow query has the same code, but is a RequestError.
+        const { name, code } = (error ?? {}) as { name?: string; code?: string };
+        return this.connectError(error, name === "ConnectionError" && code === "ETIMEOUT");
+    }
+
+    // A pool connection is opened by the first statement on it, which is BEGIN.
+    private async begin(tx: MssqlTransaction): Promise<void> {
+        try { await tx.begin(); } catch (error) { throw this.normalizeError(error); }
     }
 
     protected async executeQuery(queryOrParams: QueryInput, client?: MssqlTransaction): Promise<{ rows: DataRow[]; affectedRows: number }> {
@@ -316,7 +324,7 @@ export class SqlServerDatabase extends Database {
         const pool = await this.getPool();
         const resource = this.getLockResource(table);
         const tx = new this.sql.Transaction(pool);
-        await tx.begin();
+        await this.begin(tx);
         try {
             const request = new this.sql.Request(tx);
             request.input("res", this.sql.NVarChar(255), resource);

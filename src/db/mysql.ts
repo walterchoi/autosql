@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { Readable } from "stream";
 import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket } from "mysql2/promise";
 import type * as mysql2 from "mysql2/promise";
-import { Database } from "./database";
+import { Database, driverErrorCode, errorWithCode } from "./database";
 import type { KeyComparisons } from "./database";
 import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
@@ -67,6 +67,7 @@ export class MySQLDatabase extends Database {
                 database: this.config.database || this.config.schema,
                 port: this.config.port || 3306,
                 connectionLimit: this.config.connectionLimit || 5,
+                ...(this.config.connectTimeoutMs !== undefined ? { connectTimeout: this.config.connectTimeoutMs } : {}),
                 // Without this mysql2 rounds BIGINT/DECIMAL past 2^53-1, corrupting large ids and making distinct ones collide.
                 // Values beyond the safe range come back as exact strings, matching pg and mssql.
                 supportBigNumbers: true,
@@ -98,6 +99,14 @@ export class MySQLDatabase extends Database {
         return `${prefix}${truncated}_${hash}`;
     }
 
+    private async checkout(): Promise<PoolConnection> {
+        try {
+            return await (this.connection as Pool).getConnection();
+        } catch (error) {
+            throw this.connectError(error, driverErrorCode(error) === "ETIMEDOUT");
+        }
+    }
+
     public getMaxConnections(): number {
         // mysql2's promise wrapper keeps the pool config on the underlying `.pool`, not on `.config`.
         const conn = this.connection as { pool?: { config?: { connectionLimit?: number } }; config?: { connectionLimit?: number } } | null;
@@ -116,7 +125,7 @@ export class MySQLDatabase extends Database {
         const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
         const colList = columns.map(c => escapeIdentifier(c, "mysql")).join(", ");
         const body = serializeRowsToCopyText(rows);
-        const client = await (this.connection as Pool).getConnection();
+        const client = await this.checkout();
         try {
             // Must match serializeRowsToCopyText's format; utf8mb4 so 4-byte characters load intact.
             const sql =
@@ -158,7 +167,7 @@ export class MySQLDatabase extends Database {
         if (!this.connection) await this.establishConnection();
         let client: PoolConnection | undefined;
         try {
-            client = await (this.connection as Pool).getConnection();
+            client = await this.checkout();
             const [rows] = await client.query<RowDataPacket[]>('SELECT GET_LOCK(?, ?) AS acquired', [lockKey, timeoutSeconds]);
             const acquired: unknown = rows[0]?.acquired;
             if (!acquired) {
@@ -227,7 +236,7 @@ export class MySQLDatabase extends Database {
 
         let client: PoolConnection | null = null;
         try {
-            client = await (this.connection as Pool).getConnection();
+            client = await this.checkout();
     
             // PREPARE validates syntax without executing.
             await client.query(`PREPARE stmt FROM ?`, [query]);
@@ -247,7 +256,7 @@ export class MySQLDatabase extends Database {
         if (!this.connection) {
             await this.establishConnection();
         }
-        return (this.connection as Pool).getConnection();
+        return this.checkout();
     }
 
     protected releaseConnection(client: PoolConnection): void {
@@ -272,7 +281,7 @@ export class MySQLDatabase extends Database {
         const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
 
         try {
-            if (!conn) conn = await (this.connection as Pool).getConnection();
+            if (!conn) conn = await this.checkout();
             const [rowsOrResult, maybeHeader] = await conn.query(query, params) as [RowDataPacket[] | ResultSetHeader, ResultSetHeader | FieldPacket[] | undefined];
 
             const rows = Array.isArray(rowsOrResult) ? rowsOrResult : [];
@@ -366,7 +375,7 @@ export class MySQLDatabase extends Database {
         const relaxed = columnsToRelax(alterTableChanges, this.getConfig());
         if (relaxed.length > 0) {
             const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
-            if (!found.success) throw new Error(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`);
+            if (!found.success) throw errorWithCode(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
             // A generated column is never supplied, so a load without it isn't missing anything.
             const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
             if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));

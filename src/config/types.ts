@@ -113,6 +113,9 @@ export interface DatabaseConfig {
       table?: string;
       /** Default 5. Raise for parallel or worker loads, but stay under the server's own limit. */
       connectionLimit?: number;
+      /** Milliseconds for one attempt to connect; most calls make three. Unset keeps the driver's own limit, and `pg` has none.
+       * Doesn't cover queries, waiting for a free connection, or the SSH handshake (`sshConfig.timeout`). */
+      connectTimeoutMs?: number;
 
       metaData?: {
         [tableName: string]: MetadataHeader;

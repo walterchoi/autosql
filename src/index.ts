@@ -29,5 +29,5 @@ export type {
 } from "./config/types";
 
 export { getSchemaAt, detectSchemaDrift, computeChecksum } from "./helpers/schemaHistory";
-export { SchemaDriftError, LoadAbortedError, KeyCollisionError } from "./errors";
+export { SchemaDriftError, LoadAbortedError, KeyCollisionError, ConnectTimeoutError } from "./errors";
 export type { AutoSQLStreamHandle } from "./db/autosql";

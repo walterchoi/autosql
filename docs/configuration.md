@@ -206,6 +206,9 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 
 Config fields are listed here; full behavior (including the least-privilege/BYOD guarantees) is in [Security & safe operation](security.md).
 
+- `connectTimeoutMs?: number` — the longest one attempt to connect may take, in milliseconds (1 to 600000). Unset keeps the driver's own limit: none for `pg`, 10 seconds for `mysql2` and 15 seconds for `mssql`. A failure has the code `AUTOSQL_CONNECT_TIMEOUT`.
+  - **Most calls try three times, one second apart,** so a host that never answers costs three times this setting plus two seconds. With `7000` that is 23 seconds. A load or stream can take longer, because it also tries to clean up.
+  - It covers the network connection, TLS and the login. It doesn't cover queries, or waiting for a free connection in a busy pool. An SSH tunnel has its own limit, `sshConfig.timeout`.
 - `ssl?: boolean | { ca?, cert?, key?, rejectUnauthorized?, servername? }` — TLS for the driver connection.
 - `allowPublicKeyRetrieval?: boolean` — MySQL only, for `caching_sha2_password` logins without TLS on `mysql2` 3.26+. See [Security](security.md#mysql-logins-without-tls).
 - `sshConfig?: SSHKeys`, `sshStream?: ClientChannel | null`, `sshClient?: SSHClient` — SSH tunnel.

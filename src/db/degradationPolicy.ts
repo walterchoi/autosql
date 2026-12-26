@@ -8,7 +8,7 @@ import { keysOf, withKey } from "../helpers/chooseKey";
 import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
-import { ABORTED, COMMIT_UNKNOWN } from "../errors";
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT } from "../errors";
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -51,9 +51,11 @@ export class DegradationPolicy {
         return allInsertResults;
     }
 
-    /** After a lost commit the rows may already be stored, and after an abort nothing more may be. Neither rejects a row. */
+    /** After a lost commit the rows may already be stored, and after an abort nothing more may be. Neither rejects a row,
+     * and nor does a dead host, where trying each row would wait for the timeout every time. */
     throwIfFinal(results: QueryResult[]): void {
-        throwIfFailedResults(results.filter(r => r.errorCode === COMMIT_UNKNOWN || r.errorCode === ABORTED), "write queries");
+        const final = [COMMIT_UNKNOWN, ABORTED, CONNECT_TIMEOUT];
+        throwIfFailedResults(results.filter(r => r.errorCode !== undefined && final.includes(r.errorCode)), "write queries");
     }
 
     /** Rows still failing after `maxRetries` rounds go to `rejectedRowsTable`; without one, this throws. */
