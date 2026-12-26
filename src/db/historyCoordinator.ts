@@ -4,6 +4,7 @@ import type { InsertInput, MetadataHeader, QueryResult, AlterTableChanges } from
 import { getHistoryTableName, throwIfFailedResults } from "../helpers/utilities";
 import { writtenColumns } from "../helpers/mergeGroup";
 import { keysOf } from "../helpers/chooseKey";
+import { isText } from "../config/groupings";
 import {
     bootstrapSchemaHistoryTable,
     recordMigrationStart,
@@ -109,7 +110,10 @@ export class HistoryCoordinator {
         const historyInputs = await this.buildHistoryInputs(insertInput);
         if (!historyInputs.length) return [];
         await this.handler['configureTables'](historyInputs);
-        return historyInputs;
+        return Promise.all(historyInputs.map(async input => {
+            const textKeys = keysOf(input.metaData).filter(key => isText(input.metaData[key].type ?? ""));
+            return textKeys.length > 0 && !input.metaData["dwh_as_at"].fractionDigits ? { ...input, keyComparisons: await this.db.getKeyComparisons(input.table, textKeys) } : input;
+        }));
     }
 
     async detectDrift(table: string): Promise<void> {

@@ -110,7 +110,12 @@
 - **SQL Server stored nested objects as `[object Object]` from the second load on**, and so did any database for an object
   going into a text column. **Such rows need reloading.** They are now stored as JSON, and one too long for its column fails. A list in a text column is `[1,2]` instead of `1,2`.
 - **A decimal going into an existing text column could be too long for it**, because the dot wasn't counted.
-- **MySQL history failed on two changes to a row within one second.** New history tables keep microseconds.
+- **Overlapping loads lost history without an error**, on Postgres and SQL Server. Loads that changed one row at the same
+  time saved the same old version, and the versions between them were gone: 298 of 1,175 in one test. Loads now lock
+  the rows before they copy them. This also ends the deadlocks that such loads caused on MySQL and SQL Server.
+- **History failed on two changes to a row with the same time:** within one second on MySQL, and within a few milliseconds
+  elsewhere. New MySQL history tables keep microseconds. Otherwise the later change is stamped just after the last one, so
+  in a MySQL history table from 3.x, quick changes can be stamped a few seconds ahead.
 - **Streaming into a table that `autoSQL` created failed**, and so did the per-row fallback after its first retry, because
   the required `dwh_created_at` was left out.
 - **History no longer records a change to a column that the load didn't send.**

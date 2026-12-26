@@ -62,12 +62,12 @@ describe("insertFromStagingTablesAtomic — one transaction for before-image + m
         return { db, staging, historyInputs };
     }
 
-    test("packs [before-image, merge] into ONE transaction group (atomic by construction)", async () => {
+    test("packs [lock, before-image, merge] into ONE transaction group (atomic by construction)", async () => {
         const { db, staging, historyInputs } = setup();
         let captured: any;
         db.runTransactionsWithConcurrency = jest.fn(async (groups: any[]) => { captured = groups; return groups.map(() => ({ success: true })); });
         await staging.insertFromStagingTablesAtomic(input(), historyInputs, { perRowFallback: false });
-        expect(captured).toEqual([[{ query: "BEFORE_IMAGE", params: [] }, { query: "MERGE", params: [] }]]);
+        expect(captured).toEqual([[expect.objectContaining({ query: expect.stringContaining("FOR UPDATE") }), { query: "BEFORE_IMAGE", params: [] }, { query: "MERGE", params: [] }]]);
     });
 
     test("no rejectedRowsTable + merge fails → throws all-or-nothing, does NOT divert per-PK", async () => {

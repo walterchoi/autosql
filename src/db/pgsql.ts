@@ -281,7 +281,7 @@ export class PostgresDatabase extends Database {
     // The simple protocol takes several statements per message but no bound parameters.
     protected canScriptTransaction(queries: QueryWithParams[]): boolean {
         return queries.length > 0
-            && queries.every(q => !q.params?.length && /^\s*(create|alter|drop|insert)\b/i.test(q.query));
+            && queries.every(q => !q.params?.length && (q.uncounted || /^\s*(create|alter|drop|insert)\b/i.test(q.query)));
     }
 
     protected async executeTransactionScript(queries: QueryWithParams[], client: PoolClient): Promise<{ rows: DataRow[]; affectedRows: number; committed: boolean }> {
@@ -293,7 +293,9 @@ export class PostgresDatabase extends Database {
         const results = await client.query(writesRows ? script : `${script}\nCOMMIT;`) as unknown as PgResult<DataRow>[];
         let rows: DataRow[] = [];
         let affectedRows = 0;
-        for (const r of results) {
+        for (const [i, r] of results.entries()) {
+            // The first result is START TRANSACTION's.
+            if (i > 0 && queries[i - 1]?.uncounted) continue;
             if (r.rows.length) rows = rows.concat(r.rows);
             affectedRows += r.rowCount ?? r.rows.length;
         }

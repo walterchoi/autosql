@@ -1,11 +1,12 @@
 import type { AlterTableChanges, MetadataHeader, DatabaseConfig, InsertInput, QueryInput, DataRow } from "../../../config/types";
 import { createRowBinder, getTempTableName, getHistoryTableName, getTrueTableName } from "../../../helpers/utilities";
+import { isText } from "../../../config/groupings";
 
 // Only the dialect-neutral parts: ON CONFLICT, ON DUPLICATE KEY and MERGE diverge too much to unify.
 
 export interface ResolvedStatement { table: string; rows: DataRow[]; header: MetadataHeader; insertType: "UPDATE" | "INSERT"; }
 export interface ResolvedStaging { table: string; header: MetadataHeader; insertType: "UPDATE" | "INSERT"; stagingPrefix?: string; }
-export interface ResolvedHistory { table: string; header: MetadataHeader; stagingPrefix?: string; historyTableSuffix?: string; writtenColumns?: string[]; }
+export interface ResolvedHistory { table: string; header: MetadataHeader; stagingPrefix?: string; historyTableSuffix?: string; writtenColumns?: string[]; keyComparisons?: InsertInput["keyComparisons"]; }
 
 const isInput = (v: unknown): v is InsertInput => typeof v === "object" && v !== null && "table" in v;
 const headerOf = (input: InsertInput): MetadataHeader => input.comparedMetaData?.updatedMetaData || input.metaData;
@@ -30,7 +31,7 @@ export function resolveStagingInput(tableOrInput: string | InsertInput, metaData
 
 export function resolveHistoryInput(tableOrInput: string | InsertInput, metaData?: MetadataHeader): ResolvedHistory {
     if (isInput(tableOrInput)) {
-        return { table: tableOrInput.table, header: headerOf(tableOrInput), stagingPrefix: tableOrInput.stagingPrefix, historyTableSuffix: tableOrInput.historyTableSuffix, writtenColumns: tableOrInput.writtenColumns };
+        return { table: tableOrInput.table, header: headerOf(tableOrInput), stagingPrefix: tableOrInput.stagingPrefix, historyTableSuffix: tableOrInput.historyTableSuffix, writtenColumns: tableOrInput.writtenColumns, keyComparisons: tableOrInput.keyComparisons };
     }
     if (metaData === undefined) throw new Error(`resolveHistoryInput: metaData is required when called with a table name instead of an InsertInput`);
     return { table: tableOrInput, header: metaData };
@@ -75,7 +76,12 @@ export interface HistoryHooks {
     quote: (name: string) => string;
     // Must be NULL-safe: a change to or from NULL counts as a difference.
     colDiff: (t1Col: string, t2Col: string) => string;
-    now: (fractionDigits?: number) => string;
+    /** The current time, or just after `last` (which can be null) if that isn't earlier: the time is part of the history key. */
+    now: (fractionDigits: number | undefined, last: string) => string;
+    /** False if `now` doesn't need `last`. */
+    readsLast?: (fractionDigits: number | undefined) => boolean;
+    /** For a text key, because the history table can have another collation. */
+    textKey?: (expression: string) => string;
     placeholder: (n: number) => string; // 1-based; only used with pkFilter
 }
 
@@ -99,17 +105,28 @@ export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: strin
     const diffCondition = nonPrimaryCols.map(col => hooks.colDiff(`${t1}.${q(col)}`, `${t2}.${q(col)}`)).join(" OR ") || "1 = 0";
 
     const params: unknown[] = [];
-    let whereClause = diffCondition;
-    if (pkFilter) {
-        const pkFilterClause = primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${t1}.${q(pk)} = ${hooks.placeholder(params.length)}`; }).join(" AND ");
-        whereClause = `(${diffCondition}) AND ${pkFilterClause}`;
-    }
+    const pkFilterClause = (alias: string) => pkFilter
+        ? primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${alias}.${q(pk)} = ${hooks.placeholder(params.length)}`; }).join(" AND ") : "";
+    const historyKey = (pk: string) => {
+        const key = `s.${q(pk)}`;
+        return resolved.keyComparisons?.[pk]?.(key) ?? (hooks.textKey && isText(header[pk].type ?? "") ? hooks.textKey(key) : key);
+    };
+    const digits = "dwh_as_at" in header ? header["dwh_as_at"].fractionDigits : undefined;
+    // A join, because MySQL can't look into the table it inserts into from a subquery.
+    const keyList = primaryKeys.map(pk => `s.${q(pk)}`).join(", ");
+    const lastTimes = () => `SELECT ${keyList}, MAX(h.${q("dwh_as_at")}) AS last_at FROM ${schemaPrefix}${q(tempTable)} s `
+        + `INNER JOIN ${schemaPrefix}${q(historyTable)} h ON ${primaryKeys.map(pk => `h.${q(pk)} = ${historyKey(pk)}`).join(" AND ")}`
+        + `${pkFilter ? ` WHERE ${pkFilterClause("s")}` : ""} GROUP BY ${keyList}`;
+    const joinLast = hooks.readsLast?.(digits) === false ? "" : `
+LEFT JOIN (${lastTimes()}) l
+  ON ${primaryKeys.map(pk => `${t1}.${q(pk)} = l.${q(pk)}`).join(" AND ")}`;
+    const whereClause = pkFilter ? `(${diffCondition}) AND ${pkFilterClause(t1)}` : diffCondition;
 
     const query = `INSERT INTO ${schemaPrefix}${q(historyTable)} (${valuesCols}, ${q("dwh_as_at")})
-SELECT ${selectCols}, ${hooks.now("dwh_as_at" in header ? header["dwh_as_at"].fractionDigits : undefined)}
+SELECT ${selectCols}, ${hooks.now(digits, "l.last_at")}
 FROM ${schemaPrefix}${q(table)} ${t1}
 INNER JOIN ${schemaPrefix}${q(tempTable)} ${t2}
-  ON ${joinCondition}
+  ON ${joinCondition}${joinLast}
 WHERE ${whereClause};`;
     // It shares a transaction with its merge. Once that has landed nothing differs, so running it again adds no rows.
     return { query, params, replaySafe: true };
