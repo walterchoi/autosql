@@ -19,7 +19,8 @@ import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
-import { keysOf, withKey } from "../helpers/chooseKey";
+import { keyNestedRows, keysOf, withKey } from "../helpers/chooseKey";
+import { linkColumns, linkRows, type NestedRows } from "../helpers/nestedRows";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
 import { buildCompensatingDDL } from "../helpers/compensatingDDL";
@@ -466,9 +467,9 @@ export class AutoSQLHandler {
         return insertStatements;
     }
 
-    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions, isParentKey = false) {
+    async handleMetadata(table: string, data: DataRow[], primaryKey?: string[], options?: AutoSQLOptions, nested?: { existing: MetadataHeader | null; isList: boolean }) {
         // N1: `existingSchema` must carry the managed columns, or the timestamp step below re-adds them.
-        const currentMetaData = options?.existingSchema
+        const currentMetaData = nested ? nested.existing : options?.existingSchema
             ?? (await this.fetchTableMetadata(table)).currentMetaData;
 
         // A-4: `assumeSchema` is authoritative, so declaring every column skips per-value inference.
@@ -485,13 +486,14 @@ export class AutoSQLHandler {
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table, isParentKey), currentMetaData, this.db.getConfig());
+            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
+            if (nested && primaryKey && primaryKey.length > 0) newMetaData = keyNestedRows(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table, nested.isList);
             newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
         const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
         const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
         const report = this.db.getReport();
-        if (report) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
+        if (report && !nested) report.keySource = explicitKey ? "caller" : has(currentMetaData) ? "table" : has(newMetaData) ? "inferred" : "none";
         // Sticky to the existing table, so re-ingestion stays idempotent.
         newMetaData = applySurrogateKey(newMetaData, currentMetaData, this.db.getConfig());
         this.db.updateTableMetadata(table, newMetaData, "metaData");
@@ -718,47 +720,30 @@ export class AutoSQLHandler {
             return []
         }
         const nestedInputs: InsertInput[] = [];
-        const nestedMap: Record<string, DataRow[]> = {};
-        const primaryMap: Record<string, string[]> = {};
+        const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[] }>();
 
-        for (const input of inputs) {
-          const { table, data, metaData } = input;
-          const primaryKeys = Object.keys(metaData).filter(k => metaData[k].primary);
-      
-          for (const row of data) {
-            for (const [key, value] of Object.entries<unknown>(row)) {
-                const nestedTable = `${table}_${key}`;
-                if(!this.db.getConfig().nestedTables?.includes(nestedTable)) { continue; }
-              if (value && typeof value === "object") {
-
-                const nestedObjects: DataRow[] = Array.isArray(value)
-                    ? value.filter((v: unknown): v is DataRow => typeof v === "object" && !Array.isArray(v))
-                    : [value];
-                
-                for (const nested of nestedObjects) {
-                    const newRow = {
-                      ...nested,
-                      ...Object.fromEntries(primaryKeys.map(pk => [pk, row[pk]]))
-                    };
-                
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key may not exist yet
-                    if (!nestedMap[nestedTable]) {
-                        nestedMap[nestedTable] = [];
-                    }
-                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the key may not exist yet
-                    if(!primaryMap[nestedTable]) {
-                        primaryMap[nestedTable] = primaryKeys
-                    }
-                    nestedMap[nestedTable].push(newRow);
+        for (const { table, data, metaData } of inputs) {
+            const parentKey = keysOf(metaData);
+            for (const parent of data) {
+                for (const [key, value] of Object.entries<unknown>(parent)) {
+                    const nestedTable = `${table}_${key}`;
+                    if (!value || typeof value !== "object" || !this.db.getConfig().nestedTables?.includes(nestedTable)) continue;
+                    const items = (Array.isArray(value) ? value : [value]).filter((v: unknown): v is DataRow => typeof v === "object" && v !== null && !Array.isArray(v));
+                    if (items.length === 0) continue;
+                    const nested = found.get(nestedTable) ?? { parentTable: table, parentKey, isList: false, rows: [] };
+                    nested.isList ||= Array.isArray(value);
+                    for (const item of items) nested.rows.push({ item, parent });
+                    found.set(nestedTable, nested);
                 }
-              }
             }
-          }
         }
-      
-        for (const [nestedTable, nestedRows] of Object.entries(nestedMap)) {
-            if (primaryMap[nestedTable].length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
-            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, primaryMap[nestedTable], undefined, true);
+
+        for (const [nestedTable, { parentTable, parentKey, isList, rows }] of found) {
+            if (parentKey.length === 0) this.db.warn(`Rows of '${nestedTable}' can't be linked to their parent rows, because the parent table has no primary key. Pass primaryKey to link them.`);
+            const existing = (await this.fetchTableMetadata(nestedTable)).currentMetaData;
+            const links = linkColumns(parentTable, parentKey, nestedTable, rows, existing);
+            const nestedRows = linkRows(rows, links);
+            const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, Object.values(links), undefined, { existing, isList });
             let comparedMetaData = initialComparedMetaData;
             if (comparedMetaData === undefined) {
                 comparedMetaData = compareMetaData(currentMetaData || null, newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
@@ -969,6 +954,7 @@ export class AutoSQLHandler {
                         const tPrepare = perf();
                         chunkInsertInput = await this.prepareInsertData(table, chunk, schema, primaryKey);
                         const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                        lockedInsertInput = chunkInsertInput;
                         chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
                         phases.prepare = perf() - tPrepare;
                         const tConfigure = perf();
@@ -977,7 +963,6 @@ export class AutoSQLHandler {
                     } finally {
                         if (useSchemaLock) await this.db.releaseSchemaLock(table);
                     }
-                    lockedInsertInput = chunkInsertInput;
                 } else {
                     // The first chunk's types may not hold later values: ids 1..100 infer tinyint, then 128 overflows.
                     const lockedMeta = lockedInsertInput[0].metaData;
@@ -1016,6 +1001,18 @@ export class AutoSQLHandler {
                     chunkInsertInput = lockedInsertInput.map((input, i) => i === 0 && absent.length > 0
                         ? { ...input, data: chunk, metaData: withoutColumns(input.metaData, absent), comparedMetaData: undefined }
                         : { ...input, data: chunk });
+
+                    // Nested rows are taken from each chunk: their table can be new, or need other columns.
+                    if (config.addNested) {
+                        if (useSchemaLock) await this.db.acquireSchemaLock(table, lockTimeout);
+                        try {
+                            const nestedInputs = await this.extractNestedInputs(chunkInsertInput);
+                            if (nestedInputs.length > 0) await this.configureTables(nestedInputs);
+                            chunkInsertInput = [...chunkInsertInput, ...nestedInputs];
+                        } finally {
+                            if (useSchemaLock) await this.db.releaseSchemaLock(table);
+                        }
+                    }
                 }
 
                 const tLoad = perf();
