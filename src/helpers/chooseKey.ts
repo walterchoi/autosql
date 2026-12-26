@@ -2,7 +2,7 @@ import { primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { DEFAULTS } from "../config/defaults";
 import { GROUPINGS } from "../config/groupings";
-import { LIST_POSITION, identifiesRow, isLineId, isLineNumber, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
+import { LIST_POSITION, identifiesRow, isLineId, isLineNumber, isMeasure, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
 import { createUniquenessChecker } from "./keys";
 
 // What an index can hold, in characters at the widest encoding: 900 bytes on SQL Server, 3072 on MySQL, about 2700 on Postgres.
@@ -31,6 +31,26 @@ export function chooseKey(header: MetadataHeader, data: DataRow[], config: Datab
     return firstUsable(candidates.map(own => [...new Set([...own, ...needed])]), header, data, config);
 }
 
+/** What to put forward for a keyless table, which only its owner can confirm. In a report that is the date and every dimension:
+ * never applied by itself, because two sales of a product on one day look just like a report's row and its correction. */
+export function suggestKey(header: MetadataHeader, data: DataRow[], config: DatabaseConfig): string[] {
+    const columns = Object.keys(header);
+    const ofType = (...types: string[]) => columns.filter(column => types.includes(header[column].type ?? ""));
+    const isDimension = (column: string) => header[column].type === "boolean" || isLineNumber(column) || !isMeasure(column, header[column]);
+    const dates = ofType("date"), dimensions = columns.filter(isDimension);
+    const measures = columns.filter(column => !isDimension(column) && !GROUPINGS.dateGroup.includes(header[column].type ?? ""));
+    if (dates.length !== 1 || dimensions.length === 0 || measures.length === 0 || GROUPINGS.dateGroup.some(type => type !== "date" && ofType(type).length > 0)) {
+        const guessed = primaryKeysOf(header);
+        return guessed.some(column => measures.includes(column)) ? [] : guessed;
+    }
+
+    const key = [...dates, ...dimensions];
+    const excluded = key.some(column => config.excludeKeyCandidates?.includes(column));
+    // Without a dimension that doesn't fit, rows that differ only there would replace each other.
+    const fits = !header[dates[0]].allowNull && dimensions.every(column => fitsKey(column, header, config)) && keyLength(key, header) <= KEY_ROOM[config.sqlDialect];
+    return !excluded && fits && uniquenessIn(data, key, config)(key) ? key : [];
+}
+
 /** Nested rows: the parent's key, plus what tells the items of a list apart. An object has only its parent: with its own id
  * too, a visit whose doctor changes would keep both. */
 export function keyNestedRows(header: MetadataHeader, data: DataRow[], existing: MetadataHeader | null, config: DatabaseConfig, parentKey: string[], table: string, isList: boolean): MetadataHeader {
@@ -57,9 +77,12 @@ function lineColumn(columns: string[], header: MetadataHeader, strong: string[])
 }
 
 function firstUsable(keys: string[][], header: MetadataHeader, data: DataRow[], config: DatabaseConfig): string[] {
-    const isUnique = createUniquenessChecker(config.sqlDialect === "pgsql" ? data : data.map(row => foldText(row, [...new Set(keys.flat())])));
+    const isUnique = uniquenessIn(data, [...new Set(keys.flat())], config);
     return keys.find(key => key.every(column => fitsKey(column, header, config)) && keyLength(key, header) <= KEY_ROOM[config.sqlDialect] && isUnique(key)) ?? [];
 }
+
+const uniquenessIn = (data: DataRow[], columns: string[], config: DatabaseConfig) =>
+    createUniquenessChecker(config.sqlDialect === "pgsql" ? data : data.map(row => foldText(row, columns)));
 
 function fitsKey(column: string, header: MetadataHeader, config: DatabaseConfig): boolean {
     const { type, length, decimal, allowNull } = header[column];

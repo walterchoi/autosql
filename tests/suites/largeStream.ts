@@ -14,7 +14,7 @@ export const largeStreamSuite = (config: DatabaseConfig) => describe(`a stream o
     const one = async (id: number) => (await run(`SELECT note, qty FROM ${REF} WHERE id = ${id}`))[0];
 
     beforeAll(async () => {
-        db = Database.create({ ...config, schema: "test_schema", useWorkers: false, addTimestamps: false });
+        db = Database.create({ ...config, schema: "test_schema", useWorkers: false, addTimestamps: false, updatePrimaryKey: false });
         await db.establishConnection();
         await db.createSchema("test_schema");
     });
@@ -62,6 +62,21 @@ export const largeStreamSuite = (config: DatabaseConfig) => describe(`a stream o
         expect([id.type, qty.type]).toEqual([expect.stringMatching(/int/), "decimal"]);
         expect(Number((await one(2000000)).qty)).toBe(1234.56);
     });
+
+    test("no key is suggested for a table without one, because a repeat may not have been read", async () => {
+        const report = (day: number, repeat = false) => Array.from({ length: ROWS }, (_, i): DataRow => ({ date: `2026-01-0${day}`, campaign: `c${repeat && i === ROWS - 1 ? 0 : i}`, clicks: i % 9 }));
+        // dwh_created_at marks a table that autosql made.
+        const first = await db.autoSQL(TABLE, report(1).slice(0, 50).map(row => ({ ...row, dwh_created_at: "2026-01-01T00:00:00Z" })));
+        expect(first.warnings.join()).toMatch(/has no primary key/);
+        const stream: any = await db.openStream(TABLE);
+        const readAll = jest.spyOn(stream, "readAllStaged");
+        await stream.write(report(2, true));
+        const result = await stream.end();
+        expect(result).toMatchObject({ success: true, stats: { rows: ROWS } });
+        expect(readAll).not.toHaveBeenCalled();
+        expect(result.warnings.join()).toMatch(/has no primary key/);
+        expect(result.warnings.join()).not.toMatch(/primaryKey: \[/);
+    }, 60000);
 
     test("a connection that drops while reading is made up for by reading everything", async () => {
         const { stream, readAll } = await start();

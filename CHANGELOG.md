@@ -14,6 +14,9 @@
 - **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
   new. With 150,000 rows on Postgres, 208 MB of extra memory became 22 MB, and `end()` took 7.3 seconds instead of 10.8. **A new
   table only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
+- **A better key suggestion for reports.** The warning that a table has no primary key now suggests the date and every dimension, such as
+  `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
+  doesn't use such a key by itself, because two sales on one day look the same as a row and its correction.
 
 ### 🐛 Bug fixes
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled

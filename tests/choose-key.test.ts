@@ -1,7 +1,7 @@
 import { getMetaData } from "../src/helpers/metadata";
 import { fitToTable } from "../src/helpers/fitToTable";
 import type { DatabaseConfig, DataRow } from "../src/config/types";
-import { rows } from "./fixtures/keyShapes";
+import { day, rows } from "./fixtures/keyShapes";
 
 const pick = async (table: string, data: DataRow[], extra: Partial<DatabaseConfig> = {}) => {
     const warnings: string[] = [];
@@ -47,6 +47,41 @@ describe("the key of a new table", () => {
         expect((await pick("orders", orders, { insertType: "INSERT" })).warnings).toEqual([]);
         expect((await pick("orders", orders, { surrogateKey: true })).warnings).toEqual([]);
         expect((await pick("orders", orders, { autoIndexing: false })).warnings).toEqual([]);
+    });
+    const suggested = async (table: string, data: DataRow[], extra: Partial<DatabaseConfig> = {}) => {
+        const { key, warnings } = await pick(table, data, extra);
+        expect(key).toBe("");
+        return JSON.parse(/primaryKey: (\[.*?\])/.exec(warnings.join())?.[1] ?? "null") as string[] | null;
+    };
+    const ads = (extra: (i: number) => DataRow = () => ({})) => rows(84, i => ({ clicks: i * 3, date: day(i), campaign: `c${Math.floor(i / 28)}`, device: "web", spend: i + 0.5, ...extra(i) }));
+    test.each<[string, string, DataRow[], string[] | null]>([
+        ["the date and every dimension of a report", "ads", ads(), ["date", "campaign", "device"]],
+        ["ids and flags are dimensions", "ads", ads(i => ({ ad_id: i % 5, is_brand: i % 2 === 0 })), ["date", "campaign", "device", "ad_id", "is_brand"]],
+        ["not a dimension less when one can be empty", "ads", ads(i => ({ device: i % 9 ? "web" : null })), null],
+        ["not a dimension less when one is too long for a key", "ads", ads(i => ({ device: "x".repeat(300 + i % 2) })), null],
+        ["nothing when the dimensions repeat, not even with a measure", "sales", rows(60, i => ({ date: day(i % 5), product: `p${i % 3}`, qty: i, amount: i * 2 })), null],
+        ["nothing for a bank statement with equal rows", "transactions", rows(60, i => ({ date: day(i % 20), description: `shop ${i % 2}`, amount: i % 40, balance: 5000 - i * 7 })), null],
+        ["nothing for stock movements told apart by quantity", "movements", rows(60, i => ({ date: day(i % 6), sku: `S${i % 5}`, warehouse: `W${i % 2}`, qty: i })), null],
+        ["nothing without dimensions", "totals", rows(28, i => ({ date: day(i), sessions: 100 + i })), null],
+    ])("suggests %s", async (_name, table, data, expected) => {
+        expect(await suggested(table, data)).toEqual(expected);
+        expect((await suggested(table, data.map(row => Object.fromEntries(Object.entries(row).reverse()))))?.sort()).toEqual(expected?.sort());
+    });
+    test("a table with times or two dates isn't taken for a report", async () => {
+        const never = [["date", "campaign", "device"], ["date", "campaign", "device", "at"], ["date", "campaign", "device", "due"]];
+        for (const extra of [(i: number) => ({ at: `2026-01-02T03:04:${10 + i % 50}Z` }), (i: number) => ({ due: day(i + 1) })]) expect(never).not.toContainEqual(await suggested("events", ads(extra)));
+    });
+    test("dimensions that differ only by case count as different on Postgres alone", async () => {
+        const data = rows(56, i => ({ date: day(i), campaign: i < 28 ? "Brand" : "brand", clicks: i }));
+        expect(await suggested("ads", data)).toBeNull();
+        expect(await suggested("ads", data, { sqlDialect: "pgsql" })).toEqual(["date", "campaign"]);
+    });
+    test("a suggestion warns about rows that can both be right, and a sample suggests nothing", async () => {
+        expect((await pick("ads", ads())).warnings.join()).toMatch(/two sales on one day/);
+        const warnings: string[] = [];
+        const config: DatabaseConfig = { sqlDialect: "mysql", autoIndexing: true, logger: { warn: m => { warnings.push(m); } } };
+        fitToTable(await getMetaData(config, ads()), ads(), null, config, undefined, "ads", true);
+        expect(warnings.join()).toMatch(/If you know which columns identify a row/);
     });
     test("the inference options still count", async () => {
         const data = rows(20, i => ({ id: i, uuid: `u${i}` }));

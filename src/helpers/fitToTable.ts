@@ -1,7 +1,7 @@
 import { primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
-import { chooseKey, withKey } from "./chooseKey";
+import { chooseKey, suggestKey, withKey } from "./chooseKey";
 import { identifiesRow } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
 import { keepBlankColumns } from "./metadata";
@@ -9,8 +9,10 @@ import { keepBlankColumns } from "./metadata";
 // SQL Server allows 900 bytes in a clustered key, and nvarchar takes two per character.
 const SQL_SERVER_KEY_CHARACTERS = 450;
 
-/** Settles what inference can't know by itself: whether the table exists, and what it looks like. */
-export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string): MetadataHeader {
+/** Settles what inference can't know by itself: whether the table exists, and what it looks like.
+ * `isSample`: `data` lacks some rows of the load, so it can't show that values are unique. */
+export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string, isSample = false): MetadataHeader {
+    const suggest = () => isSample ? [] : suggestKey(inferred, data, config);
     const declared = primaryKey ?? config.primaryKey;
     const given = declared ?? [];
     // An empty list says that nothing identifies a row, so there is nothing to guess or to warn about.
@@ -19,7 +21,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     const trustGuess = given.length > 0 || config.preferCompositeKeys === true;
     if (!existing) {
         const key = noKey ? [] : trustGuess ? primaryKeysOf(inferred) : chooseKey(inferred, data, config, table);
-        if (key.length === 0 && !noKey) warnKeyless(primaryKeysOf(inferred), config, table);
+        if (key.length === 0 && !noKey) warnKeyless(suggest, config, table);
         return fitNewTable(withKey(inferred, key), data, config, given);
     }
 
@@ -40,7 +42,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     if (noKey && config.insertType !== "INSERT" && keys.some(key => !existing[key].autoIncrement)) {
         config.logger?.warn?.(`'${table ?? "This table"}' already has the primary key ${keys.join(" + ")}, so rows with the same key still replace each other. primaryKey: [] only applies when autosql creates the table.`);
     }
-    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(primaryKeysOf(inferred), config, table);
+    if (keys.length === 0 && !noKey && "dwh_created_at" in existing) warnKeyless(suggest, config, table);
 
     const empty = keys.filter(key => !existing[key].autoIncrement && data.some(row => (row[key] ?? null) === null));
     if (empty.length > 0) {
@@ -68,10 +70,11 @@ export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader
     if (missing.length > 0) throw new Error(`${missing.map(key => `"${key}"`).join(" and ")} ${missing.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but no row in this load has a value for it. Nothing was written. Send it, or create the table again with the right primaryKey.`);
 }
 
-function warnKeyless(suggested: string[], config: DatabaseConfig, table?: string): void {
+function warnKeyless(suggest: () => string[], config: DatabaseConfig, table?: string): void {
     if (config.autoIndexing === false || config.surrogateKey || config.insertType === "INSERT") return;
+    const suggested = suggest();
     const advice = suggested.length > 0
-        ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}`
+        ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}. Rows with the same values then replace each other, so don't if two of them can both be right, such as two sales on one day`
         : "If you know which columns identify a row, pass them as primaryKey";
     config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row, or one sent again, can be stored beside the old one. ${advice}. If the table already exists, remove its repeated rows first and set updatePrimaryKey: true.`);
 }
