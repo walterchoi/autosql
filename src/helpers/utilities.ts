@@ -4,7 +4,7 @@ import { GROUPINGS } from "../config/groupings";
 import crypto from 'crypto';
 import { fitTableName } from './stagingNames';
 import { toIsoDate } from './dateOrder';
-import { COMMIT_UNKNOWN } from '../errors';
+import { COMMIT_UNKNOWN, errorMessage } from '../errors';
 export function isObject(val: unknown): boolean {
     return val !== null && typeof val === "object";
 }
@@ -951,7 +951,7 @@ export function sqlize(value: unknown, columnType: string | null, dialectConfig:
                     return JSON.stringify({ value });
                 }
             } catch (err) {
-                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${err instanceof Error ? err.message : String(err)}`);
+                databaseConfig?.logger?.warn?.(`[sqlize] Failed to handle JSON value for column: ${errorMessage(err)}`);
                 return null;
             }
         }

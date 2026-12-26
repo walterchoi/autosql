@@ -1,9 +1,15 @@
+import { errorMessage } from "../errors";
 import { parentPort, workerData } from "worker_threads";
 import { Database } from "../db/database";
 import { driverErrorCode } from "../db/database";
 import type { AutoSQLHandler } from "../db/autosql";
 import type { DatabaseConfig } from "../config/types";
 import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
+
+function reportFailure(error: unknown): void {
+  const reply: WorkerResultMessage = { success: false, error: errorMessage(error), errorCode: driverErrorCode(error) };
+  parentPort?.postMessage(reply);
+}
 
 // Runs once at thread startup; every outcome, including a startup throw, is reported through postMessage.
 (() => {
@@ -46,21 +52,11 @@ import type { WorkerTaskMessage, WorkerResultMessage } from "./workerTypes";
             }
             parentPort?.postMessage(resultMsg);
         } catch (error) {
-            const errorMsg: WorkerResultMessage = {
-                success: false,
-                error: error instanceof Error ? error.message : String(error),
-                errorCode: driverErrorCode(error),
-            };
-            parentPort?.postMessage(errorMsg);
+            reportFailure(error);
         }
     })());
 
     } catch (error) {
-        const errorMsg: WorkerResultMessage = {
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-            errorCode: driverErrorCode(error),
-        };
-        parentPort?.postMessage(errorMsg);
+        reportFailure(error);
     }
 })();

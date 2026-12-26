@@ -1,3 +1,4 @@
+import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import type { MySQLDatabase } from "./mysql";
 import type { PostgresDatabase } from "./pgsql";
 import type { SqlServerDatabase } from "./sqlserver";
@@ -7,7 +8,7 @@ import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryRe
 import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
-import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError } from "../errors";
+import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
 import { HistoryCoordinator } from "./historyCoordinator";
@@ -19,7 +20,7 @@ import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
-import { keyNestedRows, keysOf, withKey } from "../helpers/chooseKey";
+import { keyNestedRows, withKey } from "../helpers/chooseKey";
 import { linkColumns, linkRows, type NestedRows } from "../helpers/nestedRows";
 import { ensureTimestamps, keepManagedColumns } from "../helpers/timestamps";
 import WorkerHelper from "../workers/workerHelper";
@@ -295,7 +296,7 @@ export class AutoSQLHandler {
                         this.db.log(`[autoConfigureTable] Upgraded existing charset for '${table}'.`);
                     }
                 } catch (charsetErr) {
-                    this.db.warn(`[autoConfigureTable] Charset upgrade for '${table}' skipped (continuing): ${charsetErr instanceof Error ? charsetErr.message : String(charsetErr)}`);
+                    this.db.warn(`[autoConfigureTable] Charset upgrade for '${table}' skipped (continuing): ${errorMessage(charsetErr)}`);
                 }
             }
 
@@ -327,7 +328,7 @@ export class AutoSQLHandler {
                 duration: end.getTime() - start.getTime(),
                 affectedRows,
                 success: false,
-                error: error instanceof Error ? error.message : String(error),
+                error: errorMessage(error),
                 table: typeof inputOrTable === "object" ? inputOrTable.table : inputOrTable
             };
         }
@@ -382,8 +383,8 @@ export class AutoSQLHandler {
                 parsedSplitMetadata = { [table]: rawSplitMetadata as MetadataHeader };
             }
             // The unsplit table doesn't exist, so the key in metaData was guessed again and may not be the one the parts have.
-            const liveKey = Object.values(parsedSplitMetadata).map(keysOf).find(found => found.length > 0);
-            const keys = liveKey ?? keysOf(metaData);
+            const liveKey = Object.values(parsedSplitMetadata).map(primaryKeysOf).find(found => found.length > 0);
+            const keys = liveKey ?? primaryKeysOf(metaData);
             if (keys.length === 0) throw new Error(`'${table}' is too wide for one table, and autoSplit needs a primary key to join its parts again. No column surely identifies a row, so pass primaryKey.`);
             const newGroupedByTable = organizeSplitTable(table, withKey(metaData, keys), parsedSplitMetadata, this.db.getDialectConfig())
             const newGroupedData = organizeSplitData(data, newGroupedByTable)
@@ -636,7 +637,7 @@ export class AutoSQLHandler {
                         for (const w of warnings) this.db.warn(w);
                         if (compQueries.length > 0) {
                             await this.db.runTransaction(compQueries).catch((e: unknown) => {
-                                this.db.error(`DDL compensation failed for '${input.table}': ${e instanceof Error ? e.message : String(e)}`);
+                                this.db.error(`DDL compensation failed for '${input.table}': ${errorMessage(e)}`);
                             });
                         }
                     }
@@ -707,7 +708,7 @@ export class AutoSQLHandler {
         // Without `rejectedRowsTable` the caller hasn't said where bad rows should go, so a failed batch throws.
         const config = this.db.getConfig();
         if (options?.perRowFallback && config.rejectedRowsTable && allInsertResults.some(r => !r.success)) {
-            return this.degradation.applyPerRowFallback(insertInput, allInsertResults);
+            return this.degradation.applyPerRowFallback(insertInput, allInsertResults, "batch insert");
         }
 
         throwIfFailedResults(allInsertResults, "data insert queries")
@@ -723,7 +724,7 @@ export class AutoSQLHandler {
         const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[] }>();
 
         for (const { table, data, metaData } of inputs) {
-            const parentKey = keysOf(metaData);
+            const parentKey = primaryKeysOf(metaData);
             for (const parent of data) {
                 for (const [key, value] of Object.entries<unknown>(parent)) {
                     const nestedTable = `${table}_${key}`;
@@ -887,7 +888,7 @@ export class AutoSQLHandler {
             const errorCode = driverErrorCode(error);
             await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, errorCode });
             const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
-            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: error instanceof Error ? error.message : String(error), errorCode, ...(keyError && { keyError }) };
+            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: errorMessage(error), errorCode, ...(keyError && { keyError }) };
         }
       })));
     }
@@ -1061,7 +1062,7 @@ export class AutoSQLHandler {
                 duration: durationMs,
                 affectedRows: totalAffectedRows,
                 success: false,
-                error: error instanceof Error ? error.message : String(error),
+                error: errorMessage(error),
                 errorCode
             };
         }

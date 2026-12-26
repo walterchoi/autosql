@@ -1,6 +1,6 @@
 import type { Database } from "../db/database";
 import type { DatabaseConfig, DataRow, InsertInput, QueryInput, QueryWithParams } from "../config/types";
-import { escapeIdentifier } from "../db/utils/escape";
+import { escapeIdentifier, placeholder, qualify } from "../db/utils/escape";
 import { insertColumns, primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import { ABSENT_MARKER } from "./absentFields";
 import { buildInsertNewRowsQuery } from "./repeatedRows";
@@ -12,19 +12,15 @@ export function buildFillAbsentQuery(input: InsertInput, config: DatabaseConfig,
     const q = (name: string) => escapeIdentifier(name, dialect);
     const absent = input.absentColumns ?? [];
     const keys = primaryKeysOf(input.comparedMetaData?.updatedMetaData ?? input.metaData);
-    const prefix = config.schema ? `${q(config.schema)}.` : "";
-    const target = `${prefix}${q(input.table)}`;
-    const staging = `${prefix}${q(getTempTableName(input.table, input.stagingPrefix))}`;
+    const target = qualify(input.table, dialect, config.schema);
+    const staging = qualify(getTempTableName(input.table, input.stagingPrefix), dialect, config.schema);
 
     const params: unknown[] = [];
-    const placeholder = (value: unknown) => {
-        params.push(value);
-        return dialect === "mysql" ? "?" : dialect === "pgsql" ? `$${params.length}` : `@p${params.length - 1}`;
-    };
+    const bind = (value: unknown) => { params.push(value); return placeholder(dialect, params.length); };
     const on = (a: string, b: string) => keys.map(key => `${a}.${q(key)} = ${b}.${q(key)}`).join(" AND ");
     const scope = (alias: string) => [
         `${alias}.${q(ABSENT_MARKER)} LIKE '%1%'`,
-        ...(pkFilter ? keys.map(key => `${alias}.${q(key)} = ${placeholder(pkFilter[key])}`) : []),
+        ...(pkFilter ? keys.map(key => `${alias}.${q(key)} = ${bind(pkFilter[key])}`) : []),
     ].join(" AND ");
     const set = (left: string) => absent.map((column, i) =>
         `${left}${q(column)} = CASE WHEN SUBSTRING(s.${q(ABSENT_MARKER)}, ${i + 1}, 1) = '1' THEN t.${q(column)} ELSE s.${q(column)} END`).join(", ");
@@ -43,12 +39,10 @@ function buildLockRowsQuery(input: InsertInput, config: DatabaseConfig, pkFilter
     const dialect = config.sqlDialect;
     const q = (name: string) => escapeIdentifier(name, dialect);
     const keys = primaryKeysOf(input.comparedMetaData?.updatedMetaData ?? input.metaData);
-    const prefix = config.schema ? `${q(config.schema)}.` : "";
-    const target = `${prefix}${q(input.table)}`, staging = `${prefix}${q(getTempTableName(input.table, input.stagingPrefix))}`;
+    const target = qualify(input.table, dialect, config.schema), staging = qualify(getTempTableName(input.table, input.stagingPrefix), dialect, config.schema);
     const on = keys.map(key => `t.${q(key)} = s.${q(key)}`).join(" AND ");
     const params: unknown[] = pkFilter ? keys.map((key): unknown => pkFilter[key]) : [];
-    const placeholder = (i: number) => dialect === "mysql" ? "?" : dialect === "pgsql" ? `$${i + 1}` : `@p${i}`;
-    const where = pkFilter ? ` WHERE ${keys.map((key, i) => `t.${q(key)} = ${placeholder(i)}`).join(" AND ")}` : "";
+    const where = pkFilter ? ` WHERE ${keys.map((key, i) => `t.${q(key)} = ${placeholder(dialect, i + 1)}`).join(" AND ")}` : "";
     // Always in key order, or two loads could each hold a row that the other waits for.
     const query = dialect === "sqlserver"
         ? `SELECT COUNT(*) AS n FROM ${target} t WITH (UPDLOCK) INNER JOIN ${staging} s ON ${on}${where}`
@@ -68,9 +62,8 @@ export function buildMergeGroup(db: Database, input: InsertInput, historyInput?:
 }
 
 export function buildAddAbsentMarkerQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
-    const q = (name: string) => escapeIdentifier(name, config.sqlDialect);
     const type = config.sqlDialect === "sqlserver" ? "NVARCHAR(MAX)" : "TEXT";
-    return { query: `ALTER TABLE ${config.schema ? `${q(config.schema)}.` : ""}${q(stagingTable)} ADD ${q(ABSENT_MARKER)} ${type}`, params: [] };
+    return { query: `ALTER TABLE ${qualify(stagingTable, config.sqlDialect, config.schema)} ADD ${escapeIdentifier(ABSENT_MARKER, config.sqlDialect)} ${type}`, params: [] };
 }
 
 /** Columns this load writes. Only these can have changed, so only these may add a history row. */

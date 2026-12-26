@@ -7,9 +7,8 @@ import { COMMIT_UNKNOWN } from "../errors";
 import { driverErrorCode } from "./database";
 import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
 import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
-import { keysOf } from "../helpers/chooseKey";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
-import { insertColumns } from "./queryBuilders/shared/insertBuilderShared";
+import { insertColumns, primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 
 /** Holds the handler because table configuration and direct insert are worker-dispatched. */
 export class StagingPipeline {
@@ -334,7 +333,7 @@ export class StagingPipeline {
         // addHistory uses insertFromStagingTablesAtomic instead, to keep history and data consistent.
         const config = this.db.getConfig();
         if (options?.perRowFallback && config.rejectedRowsTable && allInsertResults.some(r => !r.success)) {
-            return this.handler['degradation'].applyStagingPerRowFallback(insertInput, allInsertResults);
+            return this.handler['degradation'].applyPerRowFallback(insertInput, allInsertResults, "staged merge");
         }
 
         throwIfFailedResults(allInsertResults, 'insert from staging table queries')
@@ -361,8 +360,8 @@ export class StagingPipeline {
         for (let i = 0; i < allResults.length; i++) {
             if (allResults[i]?.success) continue;
             // Without a key nothing is updated, so there is no history to keep in step with.
-            if (keysOf(insertInput[i].comparedMetaData?.updatedMetaData ?? insertInput[i].metaData).length === 0) {
-                allResults[i] = (await this.handler['degradation'].applyStagingPerRowFallback([insertInput[i]], [allResults[i]]))[0];
+            if (primaryKeysOf(insertInput[i].comparedMetaData?.updatedMetaData ?? insertInput[i].metaData).length === 0) {
+                allResults[i] = (await this.handler['degradation'].applyPerRowFallback([insertInput[i]], [allResults[i]], "staged merge"))[0];
                 continue;
             }
             allResults[i] = await this.handler['degradation'].perPkAtomicStagingMerge(insertInput[i], historyByTable.get(insertInput[i].table));

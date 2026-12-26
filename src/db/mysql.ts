@@ -2,23 +2,20 @@ import crypto from "crypto";
 import { Readable } from "stream";
 import type { ResultSetHeader, FieldPacket, PoolConnection, Pool, RowDataPacket } from "mysql2/promise";
 import type * as mysql2 from "mysql2/promise";
-import { Database, driverErrorCode, errorWithCode } from "./database";
-import type { KeyComparisons } from "./database";
+import { Database, asQuery, driverErrorCode, errorWithCode } from "./database";
+import type { AlterPlan, KeyComparisons } from "./database";
 import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
-import type { QueryInput, QueryWithParams, DatabaseConfig, AlterTableChanges, MetadataHeader, InsertInput, QueryResult, DataRow } from "../config/types";
-import { isMetadataHeader } from "../helpers/utilities";
+import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
-import { assertSafeTypeToken, escapeIdentifier, escapeLiteral } from './utils/escape';
-import { compareMetaData, applyPendingPrimaryKeyFlags } from '../helpers/metadata';
+import { assertSafeTypeToken, escapeIdentifier, qualify } from './utils/escape';
 import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
 import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
-import { SchemaLockTimeoutError } from "../errors";
 const DIALECT_CONFIG = MYSQL_CONFIG
 
 const CREATE_INDEX = /^CREATE INDEX (`(?:[^`]|``)+`) ON ((?:`(?:[^`]|``)+`\.)?`(?:[^`]|``)+`) (\(`(?:[^`]|``)+`\));$/;
@@ -40,6 +37,7 @@ function foldCreateIndexes(queries: QueryInput[]): QueryInput[] | null {
 }
 
 export class MySQLDatabase extends Database {
+    protected readonly builders = { table: MySQLTableQueryBuilder, index: MySQLIndexQueryBuilder, insert: MySQLInsertQueryBuilder };
     private schemaLockConnections: Map<string, PoolConnection> = new Map();
 
     constructor(config: DatabaseConfig) {
@@ -100,6 +98,7 @@ export class MySQLDatabase extends Database {
     }
 
     private async checkout(): Promise<PoolConnection> {
+        if (!this.connection) await this.establishConnection();
         try {
             return await (this.connection as Pool).getConnection();
         } catch (error) {
@@ -117,19 +116,17 @@ export class MySQLDatabase extends Database {
 
     public async bulkLoadRows(table: string, columns: string[], rows: unknown[][]): Promise<QueryResult> {
         const start = new Date();
-        if (!this.connection) await this.establishConnection();
         if (rows.length === 0) {
             return { start, end: new Date(), duration: 0, success: true, affectedRows: 0 };
         }
         const schema = this.getConfig().schema;
-        const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
         const colList = columns.map(c => escapeIdentifier(c, "mysql")).join(", ");
         const body = serializeRowsToCopyText(rows);
         const client = await this.checkout();
         try {
             // Must match serializeRowsToCopyText's format; utf8mb4 so 4-byte characters load intact.
             const sql =
-                `LOAD DATA LOCAL INFILE 'autosql-bulk' INTO TABLE ${schemaPrefix}${escapeIdentifier(table, "mysql")} ` +
+                `LOAD DATA LOCAL INFILE 'autosql-bulk' INTO TABLE ${qualify(table, "mysql", schema)} ` +
                 `CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (${colList})`;
             // mysql2 calls Buffer.copy on the infile stream, so it must yield Buffers.
             // It honors `infileStreamFactory` per query, though its types only declare it on ConnectionOptions.
@@ -164,7 +161,6 @@ export class MySQLDatabase extends Database {
 
     public async acquireSchemaLock(table: string, timeoutSeconds: number): Promise<void> {
         const lockKey = MySQLDatabase.schemaLockKey(table);
-        if (!this.connection) await this.establishConnection();
         let client: PoolConnection | undefined;
         try {
             client = await this.checkout();
@@ -172,10 +168,7 @@ export class MySQLDatabase extends Database {
             const acquired: unknown = rows[0]?.acquired;
             if (!acquired) {
                 // The catch below releases it; releasing here too would double-release on timeout.
-                throw new SchemaLockTimeoutError(
-                    `Could not acquire schema lock for table '${table}' within ${timeoutSeconds}s. ` +
-                    `Another process may be modifying this table's schema. Increase schemaLockTimeout or retry later.`
-                );
+                throw this.schemaLockTimeout(table, timeoutSeconds);
             }
             this.registerSchemaLockConnection(this.schemaLockConnections, table, client);
         } catch (error) {
@@ -185,19 +178,7 @@ export class MySQLDatabase extends Database {
     }
 
     public async releaseSchemaLock(table: string): Promise<void> {
-        const lockKey = MySQLDatabase.schemaLockKey(table);
-        const client = this.schemaLockConnections.get(table);
-        if (!client) return;
-        // Unregister before awaiting so a concurrent acquire/release can't see a half-torn-down entry.
-        this.schemaLockConnections.delete(table);
-        try {
-            await client.query('SELECT RELEASE_LOCK(?)', [lockKey]);
-            client.release();
-        } catch (error) {
-            // Destroy, don't pool, a connection still holding the lock: MySQL frees session locks on close.
-            this.warn(`releaseSchemaLock: failed to release schema lock for '${table}'; destroying the connection so a lock-holding connection is not returned to the pool — ${error instanceof Error ? error.message : String(error)}`);
-            try { client.destroy(); } catch { /* connection already broken */ }
-        }
+        await this.unlockSchema(this.schemaLockConnections, table, client => client.query('SELECT RELEASE_LOCK(?)', [MySQLDatabase.schemaLockKey(table)]));
     }
 
     public getDialectConfig() {
@@ -222,42 +203,18 @@ export class MySQLDatabase extends Database {
             && !["ER_SERVER_SHUTDOWN", "ER_QUERY_INTERRUPTED", "ER_CONNECTION_KILLED", "ER_CLIENT_INTERACTION_TIMEOUT"].includes(code ?? "");
     }
 
-    async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
-
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-    
-        if (!isValidSingleQuery(query, "mysql")) {
-            throw new Error("Each query in the transaction must be a single statement.");
-        }
-    
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-
-        let client: PoolConnection | null = null;
+    protected async checkSyntax(query: string): Promise<void> {
+        const client = await this.checkout();
         try {
-            client = await this.checkout();
-    
             // PREPARE validates syntax without executing.
             await client.query(`PREPARE stmt FROM ?`, [query]);
             await client.query(`DEALLOCATE PREPARE stmt`);
-    
-            return { success: true };
-        } catch (error) {
-            if(client) await client.query("ROLLBACK;");
-            this.error(`MySQL testQuery failed: ${error instanceof Error ? error.message : String(error)}`);
-            throw error;
         } finally {
-            if (client) client.release();
+            client.release();
         }
     }
 
-    protected async acquireConnection(): Promise<PoolConnection> {
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-        return this.checkout();
-    }
+    protected acquireConnection(): Promise<PoolConnection> { return this.checkout(); }
 
     protected releaseConnection(client: PoolConnection): void {
         client.release();
@@ -271,14 +228,9 @@ export class MySQLDatabase extends Database {
     }
 
     protected async executeQuery(queryOrParams: QueryInput, client?: PoolConnection): Promise<{ rows: DataRow[]; affectedRows: number }> {
-        if (!this.connection) {
-            await this.establishConnection();
-        }
-
         const pinned = !!client;
         let conn: PoolConnection | null = client ?? null;
-        const query = typeof queryOrParams === "string" ? queryOrParams : queryOrParams.query;
-        const params = typeof queryOrParams === "string" ? [] : queryOrParams.params || [];
+        const { query, params = [] } = asQuery(queryOrParams);
 
         try {
             if (!conn) conn = await this.checkout();
@@ -325,54 +277,9 @@ export class MySQLDatabase extends Database {
         return { query: `CREATE SCHEMA IF NOT EXISTS ${escapeIdentifier(schemaName, "mysql")};` };
     }
 
-    getCheckSchemaQuery(schemaName: string | string[]): QueryInput {
-        if (Array.isArray(schemaName)) {
-            return { query: `SELECT ${schemaName
-                .map(
-                    (db) =>
-                        `(CASE WHEN EXISTS (SELECT NULL FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${escapeLiteral(db, "mysql")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(db, "mysql")}`
-                )
-                .join(", ")};`};
-        }
-        return { query: `SELECT (CASE WHEN EXISTS (SELECT NULL FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${escapeLiteral(schemaName, "mysql")}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(schemaName, "mysql")};`};
-    }
-
-    getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
-        return MySQLTableQueryBuilder.getCreateTableQuery(table, headers, this.getConfig());
-    }
-
-    async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
-        let alterTableChanges: AlterTableChanges;
-        let updatedMetaData: MetadataHeader
-        // Staging tables are cloned without keys, so DROP/ADD PRIMARY KEY against one would fail.
-        const stagingPrefix = this.getConfig().stagingPrefix ?? "temp_staging__";
-        const isStagingTable = table.startsWith(stagingPrefix);
-        const alterPrimaryKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
-        if (isMetadataHeader(alterTableChangesOrOldHeaders)) {
-            if (!newHeaders) {
-                throw new Error("Missing new headers for ALTER TABLE query");
-            }
-            ({ changes: alterTableChanges, updatedMetaData }  = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger));
-            // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
-            // target a constraint the live table doesn't have.
-            if (alterPrimaryKey) applyPendingPrimaryKeyFlags(updatedMetaData, alterTableChanges.primaryKeyChanges);
-            this.updateTableMetadata(table, updatedMetaData, "metaData")
-        } else {
-            alterTableChanges = alterTableChangesOrOldHeaders;
-        }
-        const queries: QueryInput[] = [];
-
-        if (!isStagingTable) this.warnBlockedSchemaChanges(table, alterTableChanges);
-
-        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
-        if (alterTableChanges.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints) {
-            queries.push(...await this.getDropDuplicatedUniquesQueries(table, alterTableChanges.noLongerUnique));
-        }
-        
-        const alterQueries = MySQLTableQueryBuilder.getAlterTableQuery(table, alterTableChanges, this.getConfig().schema, this.getConfig());
-        queries.push(...alterQueries);
-
-        const relaxed = columnsToRelax(alterTableChanges, this.getConfig());
+    protected async orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): Promise<QueryInput[]> {
+        const queries = [...dropUniques, ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig())];
+        const relaxed = columnsToRelax(changes, this.getConfig());
         if (relaxed.length > 0) {
             const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));
             if (!found.success) throw errorWithCode(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
@@ -380,11 +287,11 @@ export class MySQLDatabase extends Database {
             const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
             if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
         }
-        if (alterTableChanges.primaryKeyChanges.length > 0 && alterPrimaryKey) {
-            const add = this.getAddPrimaryKeyQuery(table, alterTableChanges.primaryKeyChanges) as QueryWithParams;
+        if (changesKey) {
+            const add = this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges) as QueryWithParams;
             // One statement, because MySQL can't roll back DDL: a refused new key would leave the table without any.
             // `DROP PRIMARY KEY` has no `IF EXISTS` and errors on a table with no key.
-            queries.push(alterTableChanges.primaryKeyExistedBefore === false ? add : { ...add, query: add.query.replace(" ADD PRIMARY KEY ", " DROP PRIMARY KEY, ADD PRIMARY KEY ") });
+            queries.push(changes.primaryKeyExistedBefore === false ? add : { ...add, query: add.query.replace(" ADD PRIMARY KEY ", " DROP PRIMARY KEY, ADD PRIMARY KEY ") });
         }
         return queries;
     }
@@ -409,74 +316,10 @@ export class MySQLDatabase extends Database {
         const res = await this.runQuery(detect);
         const count = Number(Object.values(res.results?.[0] ?? { c: 0 })[0] ?? 0);
         if (!count) return [];
-        const schemaPrefix = schema ? `${escapeIdentifier(schema, "mysql")}.` : "";
         return [{
-            query: `ALTER TABLE ${schemaPrefix}${escapeIdentifier(table, "mysql")} CONVERT TO CHARACTER SET ${targetCharset} COLLATE ${targetCollate};`,
+            query: `ALTER TABLE ${qualify(table, "mysql", schema)} CONVERT TO CHARACTER SET ${targetCharset} COLLATE ${targetCollate};`,
             params: [],
         }];
     }
 
-    getDropTableQuery(table: string): QueryInput {
-        return MySQLTableQueryBuilder.getDropTableQuery(table, this.getConfig().schema);
-    }
-
-    getTableExistsQuery(schema: string, table: string): QueryInput {
-        return MySQLTableQueryBuilder.getTableExistsQuery(schema, table);
-    }
-
-    getTableMetaDataQuery(schema: string, table: string): QueryInput {
-        return MySQLTableQueryBuilder.getTableMetaDataQuery(schema, table);
-    }
-
-    getPrimaryKeysQuery(table: string): QueryInput {
-        return MySQLIndexQueryBuilder.getPrimaryKeysQuery(table, this.getConfig().schema);
-    }
-
-    getForeignKeyConstraintsQuery(table: string): QueryInput {
-        return MySQLIndexQueryBuilder.getForeignKeyConstraintsQuery(table, this.getConfig().schema);
-    }
-
-    getViewDependenciesQuery(table: string): QueryInput {
-        return MySQLIndexQueryBuilder.getViewDependenciesQuery(table, this.getConfig().schema);
-    }
-
-    getDropPrimaryKeyQuery(table: string): QueryInput {
-        return MySQLIndexQueryBuilder.getDropPrimaryKeyQuery(table, this.getConfig().schema);
-    }
-
-    getDropUniqueConstraintQuery(table: string, indexName: string): QueryInput {
-        return MySQLIndexQueryBuilder.getDropUniqueConstraintQuery(table, indexName, this.getConfig().schema);
-    }
-
-    getAddPrimaryKeyQuery(table: string, primaryKeys: string[]): QueryInput {
-        return MySQLIndexQueryBuilder.getAddPrimaryKeyQuery(table, primaryKeys, this.getConfig().schema);
-    }
-
-    getUniqueIndexesQuery(table: string, column_name?: string): QueryInput {
-        return MySQLIndexQueryBuilder.getUniqueIndexesQuery(table, column_name, this.getConfig().schema);
-    }
-
-    getSplitTablesQuery(table: string): QueryInput {
-        return MySQLTableQueryBuilder.getSplitTablesQuery(table, this.getConfig().schema);
-    }
-
-    getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertInput?: "UPDATE"|"INSERT"): QueryInput {
-        return MySQLInsertQueryBuilder.getInsertStatementQuery(tableOrInput, data, metaData, this.getConfig(), insertInput)
-    }
-
-    getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertInput?: "UPDATE"|"INSERT", pkFilter?: DataRow): QueryInput {
-        return MySQLInsertQueryBuilder.getInsertFromStagingQuery(tableOrInput, metaData, this.getConfig(), insertInput, pkFilter)
-    }
-
-    getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput {
-        return MySQLInsertQueryBuilder.getInsertChangedRowsToHistoryQuery(tableOrInput, metaData, this.getConfig(), pkFilter)
-    }
-
-    getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput {
-        return MySQLTableQueryBuilder.getCreateTempTableQuery(table, this.getConfig().schema, stagingPrefix)
-    }
-
-    getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput {
-        return MySQLIndexQueryBuilder.generateConstraintConflictBreakdownQuery(table, structure, this.getConfig().schema, stagingPrefix)
-    }
 }

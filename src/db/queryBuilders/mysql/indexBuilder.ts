@@ -1,9 +1,9 @@
 import type { QueryInput } from "../../../config/types";
-import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier } from "../../utils/escape";
-import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
+import { qualify, escapeIdentifier } from "../../utils/escape";
+import { buildConflictQuery, getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "mysql");
+const at = (table: string, schema?: string) => qualify(table, "mysql", schema);
 
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -46,17 +46,15 @@ export const MySQLIndexQueryBuilder = {
     },
 
     getDropPrimaryKeyQuery(table: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
         return {
-            query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP PRIMARY KEY;`,
+            query: `ALTER TABLE ${at(table, schema)} DROP PRIMARY KEY;`,
             params: []
         };
     },
 
     getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
         return {
-          query: `DROP INDEX ${q(indexName)} ON ${schemaPrefix}${q(table)};`,
+          query: `DROP INDEX ${q(indexName)} ON ${at(table, schema)};`,
           params: []
         };
     },
@@ -92,26 +90,6 @@ export const MySQLIndexQueryBuilder = {
     },
 
     generateConstraintConflictBreakdownQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, schema?: string, stagingPrefix?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const tempTable = getTempTableName(table, stagingPrefix);
-        const t1 = "t1";
-        const t2 = "t2";
-
-        const primaryMismatch = structure.primary.length
-          ? structure.primary.map(col => `${t1}.${q(col)} != ${t2}.${q(col)}`).join(" OR ")
-          : "FALSE";
-
-        // Joining on the PK mismatch instead would visit every (live, staged) row pair, quadratic in load size.
-        const conflictColumns = Object.entries(structure.uniques).map(([indexName, cols]) => {
-            const sameUnique = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
-            return `(SELECT COUNT(*) FROM ${schemaPrefix}${q(table)} ${t1} JOIN ${schemaPrefix}${q(tempTable)} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${q(indexName)}`;
-        });
-
-        const query = `SELECT\n${conflictColumns.join(",\n")};`;
-      
-        return {
-          query,
-          params: []
-        };
+        return buildConflictQuery("mysql", "!=", table, structure, schema, stagingPrefix);
     }
 };

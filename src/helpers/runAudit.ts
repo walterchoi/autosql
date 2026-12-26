@@ -1,6 +1,7 @@
+import { errorMessage } from "../errors";
 import type { Database } from '../db/database';
 import type { DatabaseConfig } from '../config/types';
-import { escapeIdentifier, escapeLiteral } from '../db/utils/escape';
+import { escapeLiteral, placeholder, qualify } from '../db/utils/escape';
 
 // Unlike schemaHistory, everything here is best-effort: a failure warns and never throws into the load (F1).
 
@@ -20,9 +21,7 @@ export interface RunAuditInput {
 function runAuditTableRef(config: DatabaseConfig): string {
     const table = config.runAuditTable || 'autosql_runs';
     const schema = config.runAuditSchema || config.schema;
-    const dialect = config.sqlDialect;
-    const t = escapeIdentifier(table, dialect);
-    return schema ? `${escapeIdentifier(schema, dialect)}.${t}` : t;
+    return qualify(table, config.sqlDialect, schema);
 }
 
 // Core metrics are typed scalar columns so they can be queried without JSON functions.
@@ -110,11 +109,7 @@ async function insertRunAudit(db: Database, input: RunAuditInput): Promise<void>
         input.phases?.prepare ?? null, input.phases?.configure ?? null, input.phases?.load ?? null,
         input.staged, input.bulkLoad, input.success ? null : HIDDEN_ERROR, input.errorCode ?? null,
     ];
-    const n = params.length;
-    let placeholders: string;
-    if (dialect === 'mysql') placeholders = Array(n).fill('?').join(', ');
-    else if (dialect === 'sqlserver') placeholders = Array.from({ length: n }, (_, i) => `@p${i}`).join(', ');
-    else placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ');
+    const placeholders = params.map((_, i) => placeholder(dialect, i + 1)).join(', ');
     const res = await db.runQuery({ query: `INSERT INTO ${ref} (${AUDIT_COLS}) VALUES (${placeholders})`, params });
     if (!res.success) throw new Error(res.error || 'run-audit insert failed'); // caught and warned by writeRunAudit
 }
@@ -126,6 +121,6 @@ export async function writeRunAudit(db: Database, input: RunAuditInput): Promise
         await bootstrapRunAuditTable(db);
         await insertRunAudit(db, input);
     } catch (e) {
-        db.warn(`runAudit: could not record the run for '${input.table}' (${e instanceof Error ? e.message : String(e)}); the load itself ${input.success ? "succeeded" : "had already failed"}, and only the audit row is missing.`);
+        db.warn(`runAudit: could not record the run for '${input.table}' (${errorMessage(e)}); the load itself ${input.success ? "succeeded" : "had already failed"}, and only the audit row is missing.`);
     }
 }

@@ -1,15 +1,15 @@
 import type { QueryInput } from "../../../config/types";
-import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, escapeLiteral } from "../../utils/escape";
-import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
+import { qualify, escapeIdentifier, escapeLiteral } from "../../utils/escape";
+import { buildConflictQuery, getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "pgsql");
+const at = (table: string, schema?: string) => qualify(table, "pgsql", schema);
 
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const PostgresIndexQueryBuilder = {
     getPrimaryKeysQuery(table: string, schema?: string): QueryInput {
-        const qualified = schema ? `${q(schema)}.${q(table)}` : q(table);
+        const qualified = at(table, schema);
         return {
             query: `
                 SELECT a.attname AS column_name
@@ -23,7 +23,7 @@ export const PostgresIndexQueryBuilder = {
     },
 
     getForeignKeyConstraintsQuery(table: string, schema?: string): QueryInput {
-        const qualified = schema ? `${q(schema)}.${q(table)}` : q(table);
+        const qualified = at(table, schema);
         return {
             query: `
                 SELECT conname AS constraint_name, conrelid::regclass AS table_name 
@@ -44,18 +44,16 @@ export const PostgresIndexQueryBuilder = {
     },
 
     getDropPrimaryKeyQuery(table: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
         return {
-            query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP CONSTRAINT IF EXISTS ${q(`${table}_pkey`)};`,
+            query: `ALTER TABLE ${at(table, schema)} DROP CONSTRAINT IF EXISTS ${q(`${table}_pkey`)};`,
             params: []
         };
     },
 
     getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
         // Only one of the two exists: a constraint owns its index, but CREATE UNIQUE INDEX makes no constraint.
         return {
-          query: `ALTER TABLE ${schemaPrefix}${q(table)} DROP CONSTRAINT IF EXISTS ${q(indexName)}; DROP INDEX IF EXISTS ${schemaPrefix}${q(indexName)};`,
+          query: `ALTER TABLE ${at(table, schema)} DROP CONSTRAINT IF EXISTS ${q(indexName)}; DROP INDEX IF EXISTS ${at(indexName, schema)};`,
           params: []
         };
     },
@@ -95,26 +93,6 @@ export const PostgresIndexQueryBuilder = {
     },
 
     generateConstraintConflictBreakdownQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, schema?: string, stagingPrefix?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const tempTable = getTempTableName(table, stagingPrefix);
-        const t1 = "t1";
-        const t2 = "t2";
-
-        const primaryMismatch = structure.primary.length
-          ? structure.primary.map(col => `${t1}.${q(col)} IS DISTINCT FROM ${t2}.${q(col)}`).join(" OR ")
-          : "FALSE";
-
-        // Joining on the PK mismatch instead would visit every (live, staged) row pair, quadratic in load size.
-        const conflictColumns = Object.entries(structure.uniques).map(([indexName, cols]) => {
-            const sameUnique = cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND ");
-            return `(SELECT COUNT(*) FROM ${schemaPrefix}${q(table)} ${t1} JOIN ${schemaPrefix}${q(tempTable)} ${t2} ON ${sameUnique} WHERE ${primaryMismatch}) AS ${q(indexName)}`;
-        });
-
-        const query = `SELECT\n${conflictColumns.join(",\n")};`;
-      
-        return {
-          query,
-          params: []
-        };
+        return buildConflictQuery("pgsql", "IS DISTINCT FROM", table, structure, schema, stagingPrefix);
     }
 };

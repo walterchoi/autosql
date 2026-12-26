@@ -230,7 +230,6 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 if (idKey) selectedPrimaryKey = [...requiredPrimaryKeys, idKey];
             }
 
-            let foundUniqueCombination = false;
             const dateColumns = Object.keys(headers).filter(
                 col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
             );
@@ -240,42 +239,19 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             if (!selectedPrimaryKey && hasRequiredHint && !inferenceOptions?.isParentKey && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
                 selectedPrimaryKey = [...requiredPrimaryKeys];
             }
+            const smallestUnique = (columns: string[]): string[] | null => {
+                const cap = Math.min(columns.length, maxComposite);
+                for (let size = 1; size <= cap; size++) {
+                    for (const combo of generateCombinations(columns, size)) {
+                        const key = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
+                        if (key.length === 1 && !hasRequiredHint && isMeasure(key[0], headers[key[0]])) continue;
+                        if (isUnique(key)) return key;
+                    }
+                }
+                return null;
+            };
             if (!selectedPrimaryKey && data && data.length > 0) {
-                const cap1 = Math.min(potentialCompositeKeys.length, maxComposite);
-                for (let i = 1; i <= cap1; i++) {
-                    const combinations = generateCombinations(potentialCompositeKeys, i);
-        
-                    for (const combo of combinations) {
-                        const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (fullCombo.length === 1 && !hasRequiredHint && isMeasure(fullCombo[0], headers[fullCombo[0]])) continue;
-                        if (isUnique(fullCombo)) {
-                            selectedPrimaryKey = fullCombo;
-                            foundUniqueCombination = true;
-                            break;
-                        }
-                    }
-                    if (foundUniqueCombination) break;
-                }
-            }
-
-            if (!selectedPrimaryKey && !foundUniqueCombination && data && data.length > 0) {
-                const extendedColumns = [...potentialCompositeKeys, ...dateColumns];
-
-                const cap2 = Math.min(extendedColumns.length, maxComposite);
-                for (let i = 1; i <= cap2; i++) {
-                    const combinations = generateCombinations(extendedColumns, i);
-    
-                    for (const combo of combinations) {
-                        const fullCombo = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (fullCombo.length === 1 && !hasRequiredHint && isMeasure(fullCombo[0], headers[fullCombo[0]])) continue;
-                        if (isUnique(fullCombo)) {
-                            selectedPrimaryKey = fullCombo;
-                            foundUniqueCombination = true;
-                            break;
-                        }
-                    }
-                    if (foundUniqueCombination) break;
-                }
+                selectedPrimaryKey = smallestUnique(potentialCompositeKeys) ?? smallestUnique([...potentialCompositeKeys, ...dateColumns]);
             }
 
             // Without this, `preferCompositeKeys` could leave a table with no key where the default order finds one.

@@ -1,9 +1,9 @@
+import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, MetadataHeader, QueryResult, AlterTableChanges } from "../config/types";
 import { getHistoryTableName, throwIfFailedResults } from "../helpers/utilities";
 import { writtenColumns } from "../helpers/mergeGroup";
-import { keysOf } from "../helpers/chooseKey";
 import { isText } from "../config/groupings";
 import {
     bootstrapSchemaHistoryTable,
@@ -56,7 +56,7 @@ export class HistoryCoordinator {
               const currentMetaData = currentStatus.currentMetaData;
               const currentHistoryMetaData = historyStatus.currentMetaData;
 
-              if (currentMetaData && keysOf(currentMetaData).length === 0) {
+              if (currentMetaData && primaryKeysOf(currentMetaData).length === 0) {
                 this.db.warn(`History is not kept for '${table}': it has no primary key, so its rows are never updated.`);
                 return null;
               }
@@ -111,7 +111,7 @@ export class HistoryCoordinator {
         if (!historyInputs.length) return [];
         await this.handler['configureTables'](historyInputs);
         return Promise.all(historyInputs.map(async input => {
-            const textKeys = keysOf(input.metaData).filter(key => isText(input.metaData[key].type ?? ""));
+            const textKeys = primaryKeysOf(input.metaData).filter(key => isText(input.metaData[key].type ?? ""));
             return textKeys.length > 0 && !input.metaData["dwh_as_at"].fractionDigits ? { ...input, keyComparisons: await this.db.getKeyComparisons(input.table, textKeys) } : input;
         }));
     }

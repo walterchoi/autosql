@@ -1,17 +1,21 @@
+import type { QueryBuilders } from "./queryBuilders/shared/queryBuilders";
+import { escapeIdentifier, escapeLiteral } from "./utils/escape";
 import { AsyncLocalStorage } from 'async_hooks';
 import { isValidSingleQuery } from './utils/validateQuery';
 import type { QueryInput, QueryWithParams, DatabaseConfig, DateOrder, DialectConfig, AlterTableChanges, MetadataHeader, QueryResult, InsertInput, DataRow } from '../config/types';
-import { normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
-import { MAX_QUERY_ATTEMPTS } from "../config/defaults";
+import { isMetadataHeader, normalizeResultKeys, validateConfig, parseDatabaseMetaData } from '../helpers/utilities';
+import { DEFAULTS, MAX_QUERY_ATTEMPTS } from "../config/defaults";
+import { applyPendingPrimaryKeyFlags, compareMetaData } from "../helpers/metadata";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
-import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError } from '../errors';
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
 import { LoadReport } from '../helpers/loadReport';
 
-// Takes a bare `unknown`: no-base-to-string rejects String() on the type callers have narrowed to.
-function caughtErrorMessage(e: unknown): string {
-    return e instanceof Error ? e.message : String(e);
+export function asQuery(query: QueryInput): QueryWithParams {
+    return typeof query === "string" ? { query, params: [] } : query;
 }
+
+export interface AlterPlan { table: string; changes: AlterTableChanges; dropUniques: QueryInput[]; isStagingTable: boolean; changesKey: boolean; }
 
 /** mysql2 `code`, Postgres SQLSTATE, or SQL Server error number. */
 export function driverErrorCode(err: unknown): string | undefined {
@@ -54,6 +58,7 @@ export abstract class Database {
     protected abstract getPermanentErrors(): Promise<string[]>;
     /** Whether the server itself refused, which settles that nothing was committed. False when in doubt. */
     protected abstract isServerRefusal(error: unknown): boolean;
+    protected abstract readonly builders: QueryBuilders;
     // Per operation, so concurrent calls with different schemas don't race on shared config.
     private schemaContext = new AsyncLocalStorage<string>();
     // Per operation, so one load's detected separators don't leak into another's.
@@ -143,7 +148,7 @@ export abstract class Database {
 
     /** The database's own text can quote row values ("Duplicate entry 'ann@x.com'"). */
     protected describe(error: unknown): string {
-        if (!this.config.redactErrors || error instanceof LoadAbortedError || error instanceof ConnectTimeoutError) return caughtErrorMessage(error);
+        if (!this.config.redactErrors || error instanceof LoadAbortedError || error instanceof ConnectTimeoutError) return errorMessage(error);
         return `Database error ${driverErrorCode(error) ?? "without a code"}. Its message is hidden because redactErrors is on.`;
     }
 
@@ -232,7 +237,21 @@ export abstract class Database {
     public abstract getDialectConfig(): DialectConfig;
 
     public abstract establishDatabaseConnection(): Promise<void>;
-    public abstract testQuery(queryOrParams: QueryInput): Promise<{ success: true }>;
+    /** Checks a statement's syntax without leaving anything changed. */
+    public async testQuery(queryOrParams: QueryInput): Promise<{ success: true }> {
+        const { query } = asQuery(queryOrParams);
+        if (!isValidSingleQuery(query, this.config.sqlDialect)) {
+            throw new Error("Each query in the transaction must be a single statement.");
+        }
+        try {
+            await this.checkSyntax(query);
+            return { success: true };
+        } catch (error) {
+            this.error(`testQuery failed (${this.config.sqlDialect}): ${errorMessage(error)}`);
+            throw error;
+        }
+    }
+    protected abstract checkSyntax(query: string): Promise<void>;
     // With `client`, the query runs on that connection and does not release it: the transaction owner does.
     protected abstract executeQuery(queryOrParams: QueryInput, client?: unknown): Promise<{ rows: DataRow[]; affectedRows: number }>;
     // One pinned connection, because a transaction's statements must all run on it.
@@ -257,7 +276,7 @@ export abstract class Database {
                 return;
             } catch (error) {
                 lastError = error;
-                this.error(`Database connection attempt ${attempts + 1} failed: ${error instanceof Error ? error.message : String(error)}`);
+                this.error(`Database connection attempt ${attempts + 1} failed: ${errorMessage(error)}`);
 
                 // Otherwise each failed attempt leaks an SSH connection.
                 if (this.config.sshClient) {
@@ -288,7 +307,7 @@ export abstract class Database {
             const result = await this.runQuery({ query: "SELECT 1 AS solution;"});
             return result.success;
         } catch (error) {
-            this.error(`Test connection failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.error(`Test connection failed: ${errorMessage(error)}`);
             return false;
         }
     }
@@ -320,7 +339,7 @@ export abstract class Database {
         try {
             result = await this.runQuery(this.getCreateSchemaQuery(schemaName));
         } catch (error) {
-            throw errorWithCode(`Failed to create schema "${schemaName}": ${error instanceof Error ? error.message : String(error)}`, driverErrorCode(error));
+            throw errorWithCode(`Failed to create schema "${schemaName}": ${errorMessage(error)}`, driverErrorCode(error));
         }
         // runQuery reports a SQL error as success:false instead of throwing.
         if (!result.success) {
@@ -403,7 +422,7 @@ export abstract class Database {
         const start = new Date();
         let end: Date;
 
-        const query: QueryInput = typeof queryOrParams === "string" ? { query: queryOrParams, params: [] } : queryOrParams;
+        const query = asQuery(queryOrParams);
 
         if (!isValidSingleQuery(query.query, this.config.sqlDialect)) {
             return { start, end: new Date(), duration: 0, success: false, error: "Multiple SQL statements detected. Use transactions instead." };
@@ -482,14 +501,12 @@ export abstract class Database {
             }
         } catch (error) {
             const end = new Date();
-            return { start, end, duration: end.getTime() - start.getTime(), success: false, error: error instanceof Error ? error.message : String(error), errorCode: driverErrorCode(error) };
+            return { start, end, duration: end.getTime() - start.getTime(), success: false, error: errorMessage(error), errorCode: driverErrorCode(error) };
         }
         let end: Date;
         let _error: unknown;
 
-        const queries = queriesOrStrings.map(query =>
-            typeof query === "string" ? { query, params: [] } : query
-        );
+        const queries = queriesOrStrings.map(asQuery);
 
         // A deadlock aborts the whole transaction, so retry all of it.
         // Except with DDL: MySQL commits before each DDL, so a retry would re-apply DML that already landed.
@@ -550,7 +567,7 @@ export abstract class Database {
                         await this.rollback(client);
                     } catch (rollbackError) {
                         rollbackFailed = true;
-                        this.error(`Rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
+                        this.error(`Rollback failed: ${errorMessage(rollbackError)}`);
                     }
                 }
 
@@ -623,7 +640,7 @@ export abstract class Database {
             }
         } catch (error) {
             const now = new Date();
-            const msg = error instanceof Error ? error.message : String(error);
+            const msg = errorMessage(error);
             return queryGroups.map(() => ({ start: now, end: now, duration: 0, success: false, error: msg, errorCode: driverErrorCode(error) }));
         }
         const results: QueryResult[] = [];
@@ -647,7 +664,7 @@ export abstract class Database {
               end: new Date(),
               duration: 0,
               success: false,
-              error: (error instanceof Error ? error.message : String(error)) || "Unknown error",
+              error: errorMessage(error) || "Unknown error",
               errorCode: driverErrorCode(error)
             };
           }
@@ -694,7 +711,7 @@ export abstract class Database {
     
             throw new Error("Unexpected metadata format: Multiple tables returned for a single-table query.");
         } catch (error) {
-            this.error(`Error fetching table metadata: ${error instanceof Error ? error.message : String(error)}`);
+            this.error(`Error fetching table metadata: ${errorMessage(error)}`);
             // Null means there is no such table, and the caller would go on to create one.
             if (driverErrorCode(error) === CONNECT_TIMEOUT) throw error;
             return null;
@@ -702,26 +719,92 @@ export abstract class Database {
     }
     
     public abstract getCreateSchemaQuery(schemaName: string): QueryInput;
-    public abstract getCheckSchemaQuery(schemaName: string | string[]): QueryInput;
-    public abstract getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[]
-    public abstract getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]>;
-    public abstract getDropTableQuery(table: string): QueryInput;
-    public abstract getPrimaryKeysQuery(table: string): QueryInput;
-    public abstract getForeignKeyConstraintsQuery(table: string): QueryInput;
-    public abstract getViewDependenciesQuery(table: string): QueryInput;
-    public abstract getDropPrimaryKeyQuery(table: string): QueryInput;
-    public abstract getDropUniqueConstraintQuery(table: string, indexName: string): QueryInput;
-    public abstract getAddPrimaryKeyQuery(table: string, primaryKeys: string[]): QueryInput;
-    public abstract getUniqueIndexesQuery(table: string, column_name?: string): QueryInput;
-    public abstract getTableExistsQuery(schema: string, table: string): QueryInput;
-    public abstract getTableMetaDataQuery(schema: string, table: string): QueryInput;
-    public abstract getSplitTablesQuery(table: string): QueryInput;
-    public abstract getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT"): QueryInput; 
-    // `pkFilter` scopes the merge to one key, so it can share a transaction with that key's before-image.
-    public abstract getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput;
-    public abstract getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput;
-    public abstract getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput;
-    public abstract getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput;
+    /** The condition that finds a schema by its name, given as a literal. */
+    protected schemaLookup(name: string): string {
+        return `SELECT NULL FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ${name}`;
+    }
+
+    public getCheckSchemaQuery(schemaName: string | string[]): QueryInput {
+        const dialect = this.config.sqlDialect;
+        const checks = [schemaName].flat().map(name =>
+            `(CASE WHEN EXISTS (${this.schemaLookup(escapeLiteral(name, dialect))}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(name, dialect)}`);
+        return { query: `SELECT ${checks.join(", ")};`, params: [] };
+    }
+
+    public getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
+        return this.builders.table.getCreateTableQuery(table, headers, this.getConfig());
+    }
+    public getDropTableQuery(table: string): QueryInput { return this.builders.table.getDropTableQuery(table, this.getConfig().schema); }
+    public getTableExistsQuery(schema: string, table: string): QueryInput { return this.builders.table.getTableExistsQuery(schema, table); }
+    public getTableMetaDataQuery(schema: string, table: string): QueryInput { return this.builders.table.getTableMetaDataQuery(schema, table); }
+    public getSplitTablesQuery(table: string): QueryInput { return this.builders.table.getSplitTablesQuery(table, this.getConfig().schema); }
+    public getCreateTempTableQuery(table: string, stagingPrefix?: string): QueryInput {
+        return this.builders.table.getCreateTempTableQuery(table, this.getConfig().schema, stagingPrefix);
+    }
+
+    public getPrimaryKeysQuery(table: string): QueryInput { return this.builders.index.getPrimaryKeysQuery(table, this.getConfig().schema); }
+    public getForeignKeyConstraintsQuery(table: string): QueryInput { return this.builders.index.getForeignKeyConstraintsQuery(table, this.getConfig().schema); }
+    public getViewDependenciesQuery(table: string): QueryInput { return this.builders.index.getViewDependenciesQuery(table, this.getConfig().schema); }
+    public getDropPrimaryKeyQuery(table: string): QueryInput { return this.builders.index.getDropPrimaryKeyQuery(table, this.getConfig().schema); }
+    public getAddPrimaryKeyQuery(table: string, primaryKeys: string[]): QueryInput {
+        return this.builders.index.getAddPrimaryKeyQuery(table, primaryKeys, this.getConfig().schema);
+    }
+    public getDropUniqueConstraintQuery(table: string, indexName: string): QueryInput {
+        return this.builders.index.getDropUniqueConstraintQuery(table, indexName, this.getConfig().schema);
+    }
+    public getUniqueIndexesQuery(table: string, column_name?: string): QueryInput {
+        return this.builders.index.getUniqueIndexesQuery(table, column_name, this.getConfig().schema);
+    }
+    public getConstraintConflictQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, stagingPrefix?: string): QueryInput {
+        return this.builders.index.generateConstraintConflictBreakdownQuery(table, structure, this.getConfig().schema, stagingPrefix);
+    }
+
+    public getInsertStatementQuery(tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT"): QueryInput {
+        return this.builders.insert.getInsertStatementQuery(tableOrInput, data, metaData, this.getConfig(), insertType);
+    }
+    /** `pkFilter` scopes the merge to one key, so it can share a transaction with that key's before-image. */
+    public getInsertFromStagingQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, insertType?: "UPDATE" | "INSERT", pkFilter?: DataRow): QueryInput {
+        return this.builders.insert.getInsertFromStagingQuery(tableOrInput, metaData, this.getConfig(), insertType, pkFilter);
+    }
+    public getInsertChangedRowsToHistoryQuery(tableOrInput: string | InsertInput, metaData?: MetadataHeader, pkFilter?: DataRow): QueryInput {
+        return this.builders.insert.getInsertChangedRowsToHistoryQuery(tableOrInput, metaData, this.getConfig(), pkFilter);
+    }
+
+    public async getAlterTableQuery(table: string, alterTableChangesOrOldHeaders: AlterTableChanges | MetadataHeader, newHeaders?: MetadataHeader): Promise<QueryInput[]> {
+        // Staging tables are cloned without keys, so DROP/ADD PRIMARY KEY against one would fail.
+        const isStagingTable = table.startsWith(this.getConfig().stagingPrefix ?? DEFAULTS.stagingPrefix);
+        const mayChangeKey = (this.config.updatePrimaryKey ?? false) && !isStagingTable;
+        let changes: AlterTableChanges;
+        if (isMetadataHeader(alterTableChangesOrOldHeaders)) {
+            if (!newHeaders) throw new Error("Missing new headers for ALTER TABLE query");
+            const compared = compareMetaData(alterTableChangesOrOldHeaders, newHeaders, this.getDialectConfig(), this.config.logger);
+            changes = compared.changes;
+            // Only when the ALTER below runs: a blocked key change flagged primary in memory would make the next upsert
+            // target a constraint the live table doesn't have.
+            if (mayChangeKey) applyPendingPrimaryKeyFlags(compared.updatedMetaData, changes.primaryKeyChanges);
+            this.updateTableMetadata(table, compared.updatedMetaData, "metaData");
+        } else {
+            changes = alterTableChangesOrOldHeaders;
+        }
+
+        if (!isStagingTable) this.warnBlockedSchemaChanges(table, changes);
+
+        // Off by default (A10): the constraint stays and the load fails loud or diverts on the collision.
+        const dropUniques = changes.noLongerUnique.length > 0 && this.getConfig().dropUniqueConstraints
+            ? await this.getDropDuplicatedUniquesQueries(table, changes.noLongerUnique) : [];
+        return this.orderAlterQueries({ table, changes, dropUniques, isStagingTable, changesKey: mayChangeKey && changes.primaryKeyChanges.length > 0 });
+    }
+
+    /** The old key goes before the column changes, and the new one comes after them. No COMMIT in between: a failure after one
+     * would leave the table with no primary key (A9). */
+    protected orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): QueryInput[] | Promise<QueryInput[]> {
+        return [
+            ...(changesKey && changes.primaryKeyExistedBefore !== false ? [this.getDropPrimaryKeyQuery(table)] : []),
+            ...dropUniques,
+            ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig()),
+            ...(changesKey ? [this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges)] : []),
+        ];
+    }
 
     public abstract getMaxConnections(): number;
 
@@ -743,6 +826,26 @@ export abstract class Database {
         }
         if (ssl && (this.config.sshConfig || this.config.sshStream)) {
             this.config.logger?.warn?.("autosql: both `ssl` and `sshConfig` are set — pick one encrypted path (direct TLS OR an SSH tunnel); TLS over an SSH stream is not a supported combination.");
+        }
+    }
+
+    protected schemaLockTimeout(table: string, seconds: number): SchemaLockTimeoutError {
+        return new SchemaLockTimeoutError(`Could not acquire schema lock for table '${table}' within ${seconds}s. `
+            + `Another process may be modifying this table's schema. Increase schemaLockTimeout or retry later.`);
+    }
+
+    /** A connection that may still hold the lock is destroyed, not pooled: the server frees session locks when it closes. */
+    protected async unlockSchema<T extends { release(): void }>(connections: Map<string, T>, table: string, unlock: (client: T) => Promise<unknown>): Promise<void> {
+        const client = connections.get(table);
+        if (!client) return;
+        // Unregister before awaiting so a concurrent acquire/release can't see a half-torn-down entry.
+        connections.delete(table);
+        try {
+            await unlock(client);
+            client.release();
+        } catch (error) {
+            this.warn(`releaseSchemaLock: failed to release schema lock for '${table}'; destroying the connection so a lock-holding connection is not returned to the pool — ${errorMessage(error)}`);
+            this.destroyConnection(client);
         }
     }
 

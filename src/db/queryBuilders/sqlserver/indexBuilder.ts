@@ -1,9 +1,10 @@
 import type { QueryInput } from "../../../config/types";
 import { getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, escapeLiteral } from "../../utils/escape";
+import { qualify, escapeIdentifier, escapeLiteral } from "../../utils/escape";
 import { getAddPrimaryKeyQuery } from "../shared/indexBuilderShared";
 
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
+const at = (table: string, schema?: string) => qualify(table, "sqlserver", schema);
 const lit = (value: string | number | boolean) => escapeLiteral(value, "sqlserver");
 
 /** Row pairs (live x staged) up to which the pairwise conflict scan beats the indexed one. */
@@ -13,7 +14,7 @@ const PAIRWISE_LIMIT = 100_000;
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const SqlServerIndexQueryBuilder = {
     getPrimaryKeysQuery(table: string, schema?: string): QueryInput {
-        const qualified = schema ? `${q(schema)}.${q(table)}` : q(table);
+        const qualified = at(table, schema);
         return {
             query: `
                 SELECT c.name AS column_name
@@ -29,7 +30,7 @@ export const SqlServerIndexQueryBuilder = {
     },
 
     getForeignKeyConstraintsQuery(table: string, schema?: string): QueryInput {
-        const qualified = schema ? `${q(schema)}.${q(table)}` : q(table);
+        const qualified = at(table, schema);
         return {
             query: `
                 SELECT fk.name AS constraint_name, OBJECT_NAME(fk.parent_object_id) AS table_name
@@ -58,8 +59,7 @@ export const SqlServerIndexQueryBuilder = {
 
     getDropPrimaryKeyQuery(table: string, schema?: string): QueryInput {
         // SQL Server generates PK names, so the real one has to be looked up before dropping it.
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const qualified = `${schemaPrefix}${q(table)}`;
+        const qualified = at(table, schema);
         return {
             query:
                 `DECLARE @pk sysname; ` +
@@ -72,8 +72,7 @@ export const SqlServerIndexQueryBuilder = {
     },
 
     getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const target = `${schemaPrefix}${q(table)}`;
+        const target = at(table, schema);
         // SQL Server refuses DROP INDEX on a constraint's index, and DROP CONSTRAINT on a plain one.
         return {
             query: `IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(${lit(target)}) AND name = ${lit(indexName)}) ALTER TABLE ${target} DROP CONSTRAINT ${q(indexName)}; ELSE DROP INDEX ${q(indexName)} ON ${target};`,
@@ -113,7 +112,6 @@ export const SqlServerIndexQueryBuilder = {
     },
 
     generateConstraintConflictBreakdownQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, schema?: string, stagingPrefix?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
         const tempTable = getTempTableName(table, stagingPrefix);
         const t1 = "t1";
         const t2 = "t2";
@@ -124,8 +122,8 @@ export const SqlServerIndexQueryBuilder = {
                 .join(" OR ")
             : "1=0";
 
-        const live = `${schemaPrefix}${q(table)}`;
-        const staged = `${schemaPrefix}${q(tempTable)}`;
+        const live = at(table, schema);
+        const staged = at(tempTable, schema);
         const uniques = Object.entries(structure.uniques).map(([indexName, cols]) => ({
             alias: q(indexName),
             sameUnique: cols.map(col => `${t1}.${q(col)} = ${t2}.${q(col)}`).join(" AND "),

@@ -1,13 +1,14 @@
 import type { MetadataHeader, QueryInput, AlterTableChanges, DatabaseConfig, ColumnDefinition } from "../../../config/types";
 import { SQL_SERVER_CONFIG } from "../../config/sqlServerConfig";
 import type { DialectConfig } from "../../../config/types";
-import { generateSafeConstraintName, getTempTableName } from "../../../helpers/utilities";
-import { escapeIdentifier, escapeLiteral, assertSafeTypeToken, assertSafeLength, renderColumnDefault } from "../../utils/escape";
-import { buildCreateIndexQueries } from "../shared/tableBuilderShared";
+import { getTempTableName } from "../../../helpers/utilities";
+import { qualify, escapeIdentifier, escapeLiteral, assertSafeTypeToken } from "../../utils/escape";
+import { addedColumnRules, buildCreateIndexQueries, keyClauses, lengthSuffix, nullabilityAndDefault, requireType } from "../shared/tableBuilderShared";
 import { columnsToRelax } from "../shared/insertBuilderShared";
 
 const DIALECT_CONFIG = SQL_SERVER_CONFIG;
 const q = (name: string) => escapeIdentifier(name, "sqlserver");
+const at = (table: string, schema?: string) => qualify(table, "sqlserver", schema);
 const lit = (value: string | number | boolean) => escapeLiteral(value, "sqlserver");
 
 // The `IF NOT EXISTS` guards compare against sys.schemas.name, so an empty schema would match nothing.
@@ -37,7 +38,7 @@ function renderColumnType(column: ColumnDefinition, cfg: DialectConfig): string 
     let rendered = serverType;
 
     if (column.length && cfg.requireLength.includes(serverType)) {
-        rendered += `(${assertSafeLength(column.length)}${column.decimal && cfg.decimals.includes(serverType) ? `,${assertSafeLength(column.decimal || 0)}` : ""})`;
+        rendered += lengthSuffix(column, serverType, cfg);
     }
 
     return rendered;
@@ -81,74 +82,26 @@ EXEC (@sql);`,
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const SqlServerTableQueryBuilder = {
     getCreateTableQuery(table: string, headers: MetadataHeader, databaseConfig?: DatabaseConfig): QueryInput[] {
-        const maxIndexCount = DIALECT_CONFIG.maxIndexCount || 64;
-        let remainingIndexSlots = maxIndexCount;
-        const sqlQueries: QueryInput[] = [];
         const schema = databaseConfig?.schema || DEFAULT_SCHEMA;
-        const schemaPrefix = `${q(schema)}.`;
-        const primaryKeys: string[] = [];
-        const uniqueKeys: string[] = [];
-        const indexes: string[] = [];
-
-        let columnDefs = "";
-
-        for (const [columnName, column] of Object.entries(headers)) {
-            if (!column.type) throw new Error(`Missing type for column ${columnName}`);
-
-            let columnDef = `${q(columnName)} ${renderColumnType(column, DIALECT_CONFIG)}`;
-
-            if (column.autoIncrement) {
-                columnDef += ` IDENTITY(1,1)`;
-            }
-
-            if (!column.allowNull) columnDef += " NOT NULL";
-            if (column.default !== undefined && !column.autoIncrement) {
-                columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
-            }
-
-            if (column.primary) primaryKeys.push(columnName);
-            if (column.unique) uniqueKeys.push(columnName);
-            if (column.index) indexes.push(columnName);
-
-            columnDefs += `${columnDef},\n`;
-        }
-
-        if (primaryKeys.length) {
-            columnDefs += `PRIMARY KEY (${primaryKeys.map(q).join(", ")}),\n`;
-            remainingIndexSlots--; // the primary key counts toward the limit
-        }
-        const includedUniqueKeys = uniqueKeys.slice(0, remainingIndexSlots);
-        if (includedUniqueKeys.length) {
-            columnDefs += `${includedUniqueKeys
-                .map((key) => {
-                    const columnName = key;
-                    const constraintName = generateSafeConstraintName(table, columnName, 'unique');
-                    remainingIndexSlots--;
-                    return `CONSTRAINT ${q(constraintName)} UNIQUE(${q(columnName)})`;
-                })
-                .join(', ')},\n`;
-        }
-
-        columnDefs = columnDefs.slice(0, -2);
+        const columns = Object.entries(headers).map(([columnName, column]) => {
+            requireType(columnName, column);
+            return `${q(columnName)} ${renderColumnType(column, DIALECT_CONFIG)}${column.autoIncrement ? " IDENTITY(1,1)" : ""}${nullabilityAndDefault(column, DIALECT_CONFIG)}`;
+        });
+        const { clauses, indexes, remainingIndexSlots } = keyClauses("sqlserver", table, headers, DIALECT_CONFIG.maxIndexCount || 64);
 
         // SQL Server has no `CREATE TABLE IF NOT EXISTS`.
         const createTable =
             `IF NOT EXISTS (SELECT 1 FROM sys.tables t JOIN sys.schemas s ON t.schema_id = s.schema_id ` +
             `WHERE t.name = ${lit(table)} AND s.name = ${lit(schema)})\n` +
             `BEGIN\n` +
-            `CREATE TABLE ${schemaPrefix}${q(table)} (\n${columnDefs}\n);\n` +
+            `CREATE TABLE ${at(table, schema)} (\n${[...columns, ...clauses].join(",\n")}\n);\n` +
             `END;`;
-        sqlQueries.push({ query: createTable, params: [] });
-
-        sqlQueries.push(...buildCreateIndexQueries("sqlserver", table, indexes, remainingIndexSlots, schemaPrefix));
-
-        return sqlQueries;
+        return [{ query: createTable, params: [] }, ...buildCreateIndexQueries("sqlserver", table, indexes, remainingIndexSlots, `${q(schema)}.`)];
     },
 
     getAlterTableQuery(table: string, changes: AlterTableChanges, schema?: string, databaseConfig?: DatabaseConfig): QueryInput[] {
         const queries: QueryInput[] = [];
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const qualified = `${schemaPrefix}${q(table)}`;
+        const qualified = at(table, schema);
 
         // sp_rename takes the old name qualified and quoted but the new name bare, or the brackets become part of it.
         changes.renameColumns.forEach(({ oldName, newName }) => {
@@ -163,16 +116,8 @@ export const SqlServerTableQueryBuilder = {
 
         const addClauses: string[] = [];
         for (const [columnName, column] of Object.entries(changes.addColumns)) {
-            if (!column.type) { throw new Error(`Attempted to add a new column '${columnName}' without a type`); }
-
-            let columnDef = `${q(columnName)} ${renderColumnType(column, DIALECT_CONFIG)}`;
-            if (!column.allowNull) columnDef += " NOT NULL";
-            if (column.default !== undefined) {
-                columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
-            } else if (!column.allowNull && column.calculated) {
-                // Without a DEFAULT, adding a NOT NULL column fails on existing rows; their true creation time is unknown.
-                columnDef += ` DEFAULT CURRENT_TIMESTAMP`;
-            }
+            requireType(columnName, column);
+            const columnDef = `${q(columnName)} ${renderColumnType(column, DIALECT_CONFIG)}${addedColumnRules(column, DIALECT_CONFIG)}`;
             addClauses.push(columnDef);
         }
         if (addClauses.length > 0) {
@@ -221,7 +166,7 @@ export const SqlServerTableQueryBuilder = {
     },
 
     explainLockedKey(table: string, columns: { column: string; definition: ColumnDefinition }[], schema?: string): string {
-        const qualified = `${schema ? `${q(schema)}.` : ""}${q(table)}`;
+        const qualified = at(table, schema);
         return [
             `SQL Server can't change the type of a primary key column, and ${columns.map(c => q(c.column)).join(", ")} in ${qualified} is too small for this load. Run these steps, then load again:`,
             `  ALTER TABLE ${qualified} DROP CONSTRAINT <primary key name>;`,
@@ -231,8 +176,7 @@ export const SqlServerTableQueryBuilder = {
     },
 
     getDropTableQuery(table: string, schema?: string): QueryInput {
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const qualified = `${schemaPrefix}${q(table)}`;
+        const qualified = at(table, schema);
         return {
             query: `IF OBJECT_ID(${lit(qualified)}, 'U') IS NOT NULL DROP TABLE ${qualified};`,
             params: []
@@ -241,11 +185,10 @@ export const SqlServerTableQueryBuilder = {
 
     getCreateTempTableQuery(table: string, schema?: string, stagingPrefix?: string): QueryInput {
         const tempTableName = getTempTableName(table, stagingPrefix);
-        const schemaPrefix = schema ? `${q(schema)}.` : "";
-        const stagingQualified = `${schemaPrefix}${q(tempTableName)}`;
+        const stagingQualified = at(tempTableName, schema);
         return {
             query: `IF OBJECT_ID(${lit(stagingQualified)}, 'U') IS NULL ` +
-                `SELECT * INTO ${stagingQualified} FROM ${schemaPrefix}${q(table)} WHERE 1=0;`,
+                `SELECT * INTO ${stagingQualified} FROM ${at(table, schema)} WHERE 1=0;`,
             params: []
         };
     },

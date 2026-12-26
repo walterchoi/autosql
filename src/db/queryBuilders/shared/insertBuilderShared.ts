@@ -1,4 +1,5 @@
-import type { AlterTableChanges, MetadataHeader, DatabaseConfig, InsertInput, QueryInput, DataRow } from "../../../config/types";
+import type { AlterTableChanges, MetadataHeader, DatabaseConfig, InsertInput, QueryInput, DataRow, supportedDialects } from "../../../config/types";
+import { escapeIdentifier, placeholder, qualify } from "../../utils/escape";
 import { createRowBinder, getTempTableName, getHistoryTableName, getTrueTableName } from "../../../helpers/utilities";
 import { isText } from "../../../config/groupings";
 
@@ -73,7 +74,6 @@ export function flattenInsertParams(rows: DataRow[], header: MetadataHeader, cfg
 }
 
 export interface HistoryHooks {
-    quote: (name: string) => string;
     // Must be NULL-safe: a change to or from NULL counts as a difference.
     colDiff: (t1Col: string, t2Col: string) => string;
     /** The current time, or just after `last` (which can be null) if that isn't earlier: the time is part of the history key. */
@@ -82,13 +82,13 @@ export interface HistoryHooks {
     readsLast?: (fractionDigits: number | undefined) => boolean;
     /** For a text key, because the history table can have another collation. */
     textKey?: (expression: string) => string;
-    placeholder: (n: number) => string; // 1-based; only used with pkFilter
 }
 
 // INNER JOIN, not LEFT: a LEFT JOIN would historise every row absent from the batch on each load (A2).
 // pkFilter scopes it to one primary key for the atomic degradation path.
-export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: string, hooks: HistoryHooks, pkFilter?: DataRow): QueryInput {
-    const q = hooks.quote;
+export function buildHistoryQuery(dialect: supportedDialects, resolved: ResolvedHistory, hooks: HistoryHooks, schema?: string, pkFilter?: DataRow): QueryInput {
+    const q = (name: string) => escapeIdentifier(name, dialect);
+    const at = (name: string) => qualify(name, dialect, schema);
     const table = getTrueTableName(resolved.table, resolved.stagingPrefix, resolved.historyTableSuffix);
     const header = resolved.header;
     const historyTable = getHistoryTableName(table, resolved.historyTableSuffix);
@@ -106,7 +106,7 @@ export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: strin
 
     const params: unknown[] = [];
     const pkFilterClause = (alias: string) => pkFilter
-        ? primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${alias}.${q(pk)} = ${hooks.placeholder(params.length)}`; }).join(" AND ") : "";
+        ? primaryKeys.map(pk => { params.push(pkFilter[pk]); return `${alias}.${q(pk)} = ${placeholder(dialect, params.length)}`; }).join(" AND ") : "";
     const historyKey = (pk: string) => {
         const key = `s.${q(pk)}`;
         return resolved.keyComparisons?.[pk]?.(key) ?? (hooks.textKey && isText(header[pk].type ?? "") ? hooks.textKey(key) : key);
@@ -114,20 +114,77 @@ export function buildHistoryQuery(resolved: ResolvedHistory, schemaPrefix: strin
     const digits = "dwh_as_at" in header ? header["dwh_as_at"].fractionDigits : undefined;
     // A join, because MySQL can't look into the table it inserts into from a subquery.
     const keyList = primaryKeys.map(pk => `s.${q(pk)}`).join(", ");
-    const lastTimes = () => `SELECT ${keyList}, MAX(h.${q("dwh_as_at")}) AS last_at FROM ${schemaPrefix}${q(tempTable)} s `
-        + `INNER JOIN ${schemaPrefix}${q(historyTable)} h ON ${primaryKeys.map(pk => `h.${q(pk)} = ${historyKey(pk)}`).join(" AND ")}`
+    const lastTimes = () => `SELECT ${keyList}, MAX(h.${q("dwh_as_at")}) AS last_at FROM ${at(tempTable)} s `
+        + `INNER JOIN ${at(historyTable)} h ON ${primaryKeys.map(pk => `h.${q(pk)} = ${historyKey(pk)}`).join(" AND ")}`
         + `${pkFilter ? ` WHERE ${pkFilterClause("s")}` : ""} GROUP BY ${keyList}`;
     const joinLast = hooks.readsLast?.(digits) === false ? "" : `
 LEFT JOIN (${lastTimes()}) l
   ON ${primaryKeys.map(pk => `${t1}.${q(pk)} = l.${q(pk)}`).join(" AND ")}`;
     const whereClause = pkFilter ? `(${diffCondition}) AND ${pkFilterClause(t1)}` : diffCondition;
 
-    const query = `INSERT INTO ${schemaPrefix}${q(historyTable)} (${valuesCols}, ${q("dwh_as_at")})
+    const query = `INSERT INTO ${at(historyTable)} (${valuesCols}, ${q("dwh_as_at")})
 SELECT ${selectCols}, ${hooks.now(digits, "l.last_at")}
-FROM ${schemaPrefix}${q(table)} ${t1}
-INNER JOIN ${schemaPrefix}${q(tempTable)} ${t2}
+FROM ${at(table)} ${t1}
+INNER JOIN ${at(tempTable)} ${t2}
   ON ${joinCondition}${joinLast}
 WHERE ${whereClause};`;
     // It shares a transaction with its merge. Once that has landed nothing differs, so running it again adds no rows.
     return { query, params, replaySafe: true };
+}
+
+type InsertType = "UPDATE" | "INSERT";
+
+/** The pieces every dialect's INSERT ... VALUES is made of. */
+export function statementParts(dialect: supportedDialects, tableOrInput: string | InsertInput, data?: DataRow[], metaData?: MetadataHeader, cfg?: DatabaseConfig, inputInsertType?: InsertType) {
+    const { table, rows, header, insertType } = resolveStatementInput(tableOrInput, data, metaData, cfg, inputInsertType);
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a malformed InsertInput can lack data
+    if (!rows || rows.length === 0) throw new Error(`No data provided for insert into table "${table}"`);
+    const columns = insertColumns(header, cfg);
+    const values = rows.map((_, row) => `(${columns.map((_, i) => placeholder(dialect, row * columns.length + i + 1)).join(", ")})`).join(", ");
+    return {
+        table, header, insertType, columns, values,
+        target: qualify(table, dialect, cfg?.schema),
+        colList: columns.map(col => escapeIdentifier(col, dialect)).join(", "),
+        params: flattenInsertParams(rows, header, cfg),
+        keyed: isKeyedUpsert(insertType, header, cfg),
+    };
+}
+
+/** The same for INSERT ... SELECT from staging. `pkFilter` limits it to one key. */
+export function stagingParts(dialect: supportedDialects, tableOrInput: string | InsertInput, metaData?: MetadataHeader, cfg?: DatabaseConfig, inputInsertType?: InsertType, pkFilter?: DataRow) {
+    const { table, header, insertType, stagingPrefix } = resolveStagingInput(tableOrInput, metaData, cfg, inputInsertType);
+    const columns = insertColumns(header, cfg);
+    const params: unknown[] = [];
+    const where = pkFilter
+        ? " WHERE " + primaryKeysOf(header).map(pk => { params.push(pkFilter[pk]); return `${escapeIdentifier(pk, dialect)} = ${placeholder(dialect, params.length)}`; }).join(" AND ")
+        : "";
+    return {
+        table, header, insertType, columns, params, where,
+        target: qualify(table, dialect, cfg?.schema),
+        source: qualify(getTempTableName(table, stagingPrefix), dialect, cfg?.schema),
+        colList: columns.map(col => escapeIdentifier(col, dialect)).join(", "),
+        keyed: isKeyedUpsert(insertType, header, cfg),
+    };
+}
+
+export function historyBuilder(dialect: supportedDialects, hooks: HistoryHooks) {
+    return (tableOrInput: string | InsertInput, metaData?: MetadataHeader, cfg?: DatabaseConfig, pkFilter?: DataRow): QueryInput =>
+        buildHistoryQuery(dialect, resolveHistoryInput(tableOrInput, metaData), hooks, cfg?.schema, pkFilter);
+}
+
+/** For MySQL and Postgres, where an upsert is a plain INSERT with a tail. */
+export function insertBuilderWithTail(dialect: supportedDialects, upsertTail: (table: string, columns: string[], header: MetadataHeader) => string, hooks: HistoryHooks) {
+    return {
+        getInsertStatementQuery(...args: [string | InsertInput, DataRow[]?, MetadataHeader?, DatabaseConfig?, InsertType?]): QueryInput {
+            const { table, header, columns, values, target, colList, params, keyed } = statementParts(dialect, ...args);
+            return { query: `INSERT INTO ${target} (${colList}) VALUES ${values}${keyed ? upsertTail(table, columns, header) : ""}`, params, replaySafe: keyed };
+        },
+
+        getInsertFromStagingQuery(...args: [string | InsertInput, MetadataHeader?, DatabaseConfig?, InsertType?, DataRow?]): QueryInput {
+            const { table, header, columns, target, source, where, colList, params, keyed } = stagingParts(dialect, ...args);
+            return { query: `INSERT INTO ${target} (${colList}) SELECT ${colList} FROM ${source}${where}${keyed ? upsertTail(table, columns, header) : ""}`, params, replaySafe: keyed };
+        },
+
+        getInsertChangedRowsToHistoryQuery: historyBuilder(dialect, hooks),
+    };
 }

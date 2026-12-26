@@ -1,3 +1,4 @@
+import { primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { DEFAULTS } from "../config/defaults";
 import { GROUPINGS } from "../config/groupings";
@@ -34,7 +35,7 @@ export function chooseKey(header: MetadataHeader, data: DataRow[], config: Datab
  * too, a visit whose doctor changes would keep both. */
 export function keyNestedRows(header: MetadataHeader, data: DataRow[], existing: MetadataHeader | null, config: DatabaseConfig, parentKey: string[], table: string, isList: boolean): MetadataHeader {
     if (config.autoIndexing === false) return header;
-    const current = keysOf(existing ?? {});
+    const current = primaryKeysOf(existing ?? {});
     if (existing && (!isList || (current.length > parentKey.length && identifiesRow(current.filter(column => !parentKey.includes(column)).concat(parentKey), table)))) return withKey(header, current);
 
     const columns = Object.keys(header).filter(column => !parentKey.includes(column) && !config.excludeKeyCandidates?.includes(column)).sort();
@@ -70,8 +71,6 @@ const foldText = (row: DataRow, columns: string[]): DataRow => Object.fromEntrie
     const value: unknown = row[column];
     return [column, typeof value === "string" ? value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().trimEnd() : value];
 }));
-
-export const keysOf = (header: MetadataHeader): string[] => Object.keys(header).filter(column => header[column].primary);
 
 export function withKey(header: MetadataHeader, keys: string[]): MetadataHeader {
     return Object.fromEntries(Object.entries(header).map(([column, definition]) => [column, { ...definition, primary: keys.includes(column) }]));

@@ -3,7 +3,7 @@ import type { Database, KeyComparisons } from "./database";
 import type { StagingPipeline } from "./stagingPipeline";
 import type { HistoryCoordinator } from "./historyCoordinator";
 import type { InsertInput, MetadataHeader, QueryResult } from "../config/types";
-import { KeyCollisionError } from "../errors";
+import { KeyCollisionError, errorMessage } from "../errors";
 import { buildKeyCollisionQuery } from "../helpers/keyCollision";
 import { getTempTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
@@ -80,7 +80,7 @@ export class RowStoreLoadStrategy implements LoadStrategy {
             return await this.staging.insertFromStagingTables(input, options);
         } finally {
             // Runs even if a step above threw, so a failed load leaves no orphaned staging table.
-            await this.db.runWithSignal(undefined, () => this.staging.removeStagingTables(input)).catch((e: unknown) => { this.db.error(`${ctx.label}: failed to drop staging table(s) for '${ctx.table}': ${e instanceof Error ? e.message : String(e)}`); });
+            await this.db.runWithSignal(undefined, () => this.staging.removeStagingTables(input)).catch((e: unknown) => { this.db.error(`${ctx.label}: failed to drop staging table(s) for '${ctx.table}': ${errorMessage(e)}`); });
         }
     }
 }
