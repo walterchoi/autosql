@@ -114,7 +114,10 @@ export const connectTimeoutSuite = (config: DatabaseConfig) => describe(`connect
         expect(result).toMatchObject({ success: false, errorCode: CODE });
         expect(gate.state.dials).toBeLessThan(12);
         const { db: direct } = await open(false);
-        for (const name of [table, "connect_timeout_rejects"]) await direct.runQuery(direct.getDropTableQuery(name));
+        // The dead host kept the load from dropping its own staging table.
+        const listed = await direct.runQuery("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = 'test_schema'");
+        const staged = listed.results.map((r: DataRow) => String(r.n)).filter((n: string) => n.startsWith("temp_staging") && n.endsWith(table));
+        for (const name of [table, "connect_timeout_rejects", ...staged]) await direct.runQuery(direct.getDropTableQuery(name));
     }, 40000);
 
     test("one row written on its own to a dead host was never sent, so its fate is known", async () => {

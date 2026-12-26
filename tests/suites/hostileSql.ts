@@ -58,14 +58,14 @@ export const hostileSqlSuite = (config: DatabaseConfig) => describe(`hostile nam
     });
 
     // The full-width bracket turns into a real one when SQL Server converts it to a code page.
-    test.each(["注文", "orders\uFF3D ADD zz INT; DROP TABLE x; --", `o'${quote}; x`])("a table called %s loads, widens and leaves no staging table", async table => {
+    test.each(["注文", "hostile\uFF3D ADD zz INT; DROP TABLE x; --", `o'${quote}; x`])("a table called %s loads, widens and leaves no staging table", async table => {
         await load(table, [{ id: 1, v: 1, w: "a" }]);
         await load(table, [{ id: 2, v: "text now", w: "b" }]);
         const cast = await db.fetchTableMetadata?.(table) ?? await db.autoSQLHandler.fetchTableMetadata(table);
         expect(Object.keys(cast.currentMetaData)).toEqual(expect.arrayContaining(["id", "v", "w"]));
         expect(cast.currentMetaData.v.type).toBe("varchar");
         const tables = (await db.runQuery("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = 'test_schema'")).results.map((r: DataRow) => String(r.n));
-        expect(tables.filter((n: string) => n.startsWith("temp_staging") && n.includes(table.slice(0, 2)))).toEqual([]);
+        expect(tables.filter((n: string) => n.startsWith("temp_staging") && n.includes(table.slice(0, 8)))).toEqual([]);
     });
 
     test("a table with a quote in its name can change its key", async () => {

@@ -14,6 +14,7 @@ export const PGSQL_CONFIG: DialectConfig = {
     serverToLocal: {
       "timestamp without time zone": "datetime",
       "timestamp with time zone": "datetimetz",
+      "time without time zone": "time",
       "integer": "int",
       "character varying": "varchar",
       "numeric": "decimal",
