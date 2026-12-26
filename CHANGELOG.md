@@ -5,7 +5,13 @@
   against. It closes the gap in which a second DNS lookup can lead to another server. It works the same on all three databases;
   before, only Postgres could do this, by hand.
 
+- **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
+  400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
+
 ### 🐛 Bug fixes
+- **SQL Server: a statement can take longer than 15 seconds.** The driver's default limit failed any longer step of a load, after
+  three tries. The other two databases never had one.
+
 Found by loading one kind of value and then another into the same column, for every pair of 28 kinds, on every load path.
 - **MySQL and Postgres: streams no longer round decimals.** A streamed `12.5` going into a MySQL floating-point column was stored
   as `13`, and into a Postgres `NUMERIC` without a scale it kept two decimals. **Check values streamed into such columns.**

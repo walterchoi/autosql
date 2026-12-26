@@ -258,6 +258,15 @@ export class MySQLDatabase extends Database {
         }
     }
 
+    protected async *readRows(client: PoolConnection, { query, params = [] }: QueryWithParams): AsyncGenerator<DataRow, void, undefined> {
+        // Only the callback connection underneath can stream. It stops reading the socket while nobody takes rows.
+        const raw = (client as unknown as { connection: { query(sql: string, values: unknown[]): { stream(options: object): AsyncIterable<DataRow> } } }).connection;
+        yield* raw.query(query, params).stream({ highWaterMark: 100 });
+    }
+
+    // The server keeps sending the rest of the result, and the protocol has no way to refuse it.
+    protected discardRead(): Promise<void> { return Promise.reject(new Error("The rest of the result was not read.")); }
+
     // MySQL commits implicitly around every DDL statement, so a transaction only costs two round trips.
     protected canAutocommit(queries: QueryWithParams[]): boolean {
         return super.canAutocommit(queries)

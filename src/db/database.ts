@@ -11,8 +11,10 @@ import { DEFAULTS, MAX_QUERY_ATTEMPTS } from "../config/defaults";
 import { applyPendingPrimaryKeyFlags, compareMetaData } from "../helpers/metadata";
 import type { AutoSQLHandler } from "./autosql";
 import { setSSH } from '../helpers/ssh';
-import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, QueryAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
 import { LoadReport } from '../helpers/loadReport';
+import { QueryStream, assertStreamOptions, limitRows, unlessGivenUp } from '../helpers/queryStream';
+import type { QueryStreamOptions, ReadProgress } from '../helpers/queryStream';
 
 export function asQuery(query: QueryInput): QueryWithParams {
     return typeof query === "string" ? { query, params: [] } : query;
@@ -493,6 +495,93 @@ export abstract class Database {
         end = new Date();
         return { start, end, duration: end.getTime() - start.getTime(), success: false, error: _error === undefined ? undefined : this.describe(_error), errorCode: driverErrorCode(_error) };
     }
+
+    /** Reads a result in batches, without holding all of it in memory. In a read-only transaction, which SQL Server doesn't have:
+     * there it is rolled back instead. Uses one connection until the loop ends, `break` included. */
+    public queryStream(query: string, options: QueryStreamOptions = {}): QueryStream {
+        assertStreamOptions(options);
+        if (!isValidSingleQuery(query, this.config.sqlDialect)) throw new Error("queryStream: only one SQL statement can be read.");
+        return new QueryStream(progress => this.readInBatches({ query, params: options.params ?? [] }, options, progress));
+    }
+
+    private async *readInBatches(query: QueryWithParams, options: QueryStreamOptions, progress: ReadProgress): AsyncGenerator<DataRow[], void, undefined> {
+        const deadline = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+        const signal = AbortSignal.any([options.signal, deadline].filter(s => s !== undefined));
+        const throwIfStopped = () => { if (signal.aborted) throw new QueryAbortedError(deadline?.aborted && !options.signal?.aborted ? options.timeoutMs : undefined); };
+        throwIfStopped();
+
+        const client = await this.beginRead(signal);
+        let fallback: NodeJS.Timeout | undefined;
+        // mysql2 says nothing to a query whose connection is closed here, so waiting for it would never end.
+        let giveUp: (error: Error) => void = () => undefined;
+        const gaveUp = new Promise<never>((_, reject) => { giveUp = reject; });
+        gaveUp.catch(() => undefined);
+        const stop = () => {
+            this.interrupt(client);
+            // As in abortable(): closing the connection is what's left if the server can't be asked, or doesn't answer.
+            fallback = setTimeout(() => { this.destroyConnection(client); giveUp(new QueryAbortedError()); }, 2000);
+        };
+        signal.addEventListener("abort", stop, { once: true });
+        const rows = this.readRows(client, query, options.batchSize ?? 1000);
+        let clean = false;
+        try {
+            for await (const batch of unlessGivenUp(limitRows(rows, options, progress), gaveUp)) {
+                throwIfStopped();
+                yield batch;
+                throwIfStopped();
+            }
+            throwIfStopped();
+            clean = true;
+        } catch (error) {
+            throwIfStopped();
+            throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+        } finally {
+            signal.removeEventListener("abort", stop);
+            clearTimeout(fallback);
+            await this.endRead(client, clean && !progress.truncated);
+        }
+    }
+
+    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. */
+    private async beginRead(signal: AbortSignal): Promise<unknown> {
+        for (let attempt = 1; ; attempt++) {
+            let client: unknown;
+            try {
+                client = await this.acquireConnection();
+                await this.startReadOnly(client);
+                return client;
+            } catch (error) {
+                if (client) this.destroyConnection(client);
+                const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
+                const connectedNever = error instanceof ConnectTimeoutError && !this.connection;
+                if (permanent || connectedNever || signal.aborted || attempt >= MAX_QUERY_ATTEMPTS) {
+                    throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+                }
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+        }
+    }
+
+    private async endRead(client: unknown, readToEnd: boolean): Promise<void> {
+        try {
+            if (!readToEnd) await this.discardRead(client);
+            await this.rollback(client);
+        } catch {
+            this.destroyConnection(client);
+            return;
+        }
+        this.releaseConnection(client);
+    }
+
+    protected async startReadOnly(client: unknown): Promise<void> {
+        await this.executeQuery("START TRANSACTION READ ONLY;", client);
+    }
+
+    /** `fetchSize` is a hint. */
+    protected abstract readRows(client: unknown, query: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined>;
+
+    /** Ends a read that stopped early. Throws if the connection can't be used again, and it is then closed. */
+    protected abstract discardRead(client: unknown): Promise<void>;
 
     /** A lone INSERT/UPDATE must not qualify: runTransaction retries, so without COMMIT it could apply twice (A15). */
     protected canAutocommit(queries: QueryWithParams[]): boolean {

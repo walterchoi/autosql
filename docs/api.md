@@ -33,6 +33,7 @@ await db.autoConfigureTable(
 - **`establishConnection()`** – creates and stores a live database connection.
 - **`testConnection()`** – attempts to connect, returns success as a boolean.
 - **`runQuery(queryOrParams: QueryInput | QueryInput[])`** – executes a query or list of queries.
+- **`queryStream(query: string, options?)`** – reads a large result in batches, without holding all of it in memory. See [Reading large results](#reading-large-results).
 - **`runTransaction(queries: QueryInput[])`** – runs the queries **atomically on a single pinned connection** (`BEGIN` → … → `COMMIT`, automatic `ROLLBACK` on failure, transient-error retry). Use this for transactional work.
 - **`startTransaction(client)` / `commit(client)` / `rollback(client)`** – low-level transaction control; each **requires a pinned connection** (managed internally by `runTransaction`). Prefer `runTransaction()`.
 - **`runTransactionsWithConcurrency(queryGroups: QueryInput[][])`** – runs multiple query batches in parallel.
@@ -74,6 +75,31 @@ Each method works with the same `Database` instance.
 - **`repeatedRows`** — rows left out because a table without a primary key already had them. See [how a key is guessed](configuration.md#type-inference).
 - **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
 - **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.
+
+### Reading large results
+
+`runQuery` returns the whole result at once. `queryStream` hands it over in batches:
+
+```ts
+const stream = db.queryStream('SELECT * FROM orders WHERE total > $1', { params: [100], maxRows: 50_000, timeoutMs: 60_000 });
+for await (const rows of stream) {
+  await send(rows); // the database waits while you work
+}
+if (stream.truncated) { /* maxRows or maxBytes left rows out */ }
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `params` | none | Values for the placeholders: `?` on MySQL, `$1` on Postgres, `@p0` on SQL Server |
+| `batchSize` | 1000 | Rows in each batch. A batch also ends at about 8 MB |
+| `maxRows`, `maxBytes` | none | Stop early and set `truncated`. Bytes are an estimate |
+| `timeoutMs` | none | For the whole read, including your own work between batches |
+| `signal` | none | An `AbortSignal` |
+
+- **It reads only.** MySQL and Postgres refuse writes. SQL Server has no read-only transactions, so there a write is rolled back.
+- **It holds one connection until the loop ends.** `break` or an error ends it too. On MySQL that closes the connection, because the server can't be told to stop sending.
+- **It throws,** with the driver's code on `error.code`. A stopped read throws `QueryAbortedError`, code `AUTOSQL_ABORTED`. A read that has begun is not tried again.
+- On Postgres the query must be one a cursor accepts: `SELECT`, `VALUES` or `WITH`.
 
 ### Stopping a load
 
