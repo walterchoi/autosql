@@ -1,4 +1,4 @@
-## [4.0.0] - Unreleased
+## [4.0.0] - 2026-12-26
 
 > **Data-safety release. Read "Behavior changes" before you upgrade:** some loads that used to report success now fail.
 > Includes everything planned for 3.3.0, which was never published.
