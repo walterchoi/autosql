@@ -5,7 +5,7 @@ import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
 import { isNumeric } from '../config/groupings';
-import { NULL_VALUES, sqlize } from './utilities';
+import { NULL_VALUES, isNullValue, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
 import { isKeyedUpsert, primaryKeysOf } from '../db/queryBuilders/shared/insertBuilderShared';
@@ -286,10 +286,17 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
     },
 };
 
+/** MySQL's CAST refuses 'true' and a trailing Z, which the other two read as they are. Matches `sqlize`. */
+function readableByMysql(q: string, type: string): string {
+    if (MYSQL_BOOL.includes(type)) return `CASE WHEN LOWER(${q}) IN ('true', 't', 'yes') THEN '1' WHEN LOWER(${q}) IN ('false', 'f', 'no') THEN '0' ELSE ${q} END`;
+    if (MYSQL_DATE.includes(type) || MYSQL_DATETIME.includes(type)) return `TRIM(TRAILING 'Z' FROM ${q})`;
+    return q;
+}
+
 function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number; fractionDigits?: number }, expression?: string): string {
     const cfg = CAST_DIALECTS[dialect];
-    const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
+    const q = dialect === 'mysql' ? readableByMysql(expression ?? qi(col, dialect), t) : expression ?? qi(col, dialect);
     // An existing Postgres NUMERIC can have no limits, and a default scale would round its values.
     if (t === 'decimal' && colDef.length === undefined && dialect === 'pgsql') return cfg.wrap(q, 'DECIMAL');
     if (t === 'decimal') {
@@ -303,20 +310,23 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
     return q;
 }
 
+const PLAIN_NUMBER = /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i;
+
 /** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
 export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
     // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
     if (config.thousandsSeparator === '.') return true;
     return Object.keys(metaData).some(column => {
         const { type, fractionDigits } = metaData[column];
-        if (isNumeric(type ?? '')) return rows.some(row => /^(true|false)$/i.test(String(row[column])));
+        // MySQL stores "1,234.5" as 1, without an error.
+        if (isNumeric(type ?? '')) return rows.some(({ [column]: value }) => typeof value === 'string' && !PLAIN_NUMBER.test(value) && !isNullValue(value, config));
         if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
         if (config.columnDateOrders && column in config.columnDateOrders) return true;
         const cutsFractions = config.sqlDialect === 'mysql' ? !fractionDigits : fractionDigits !== undefined;
         return rows.some(row => {
             const text: unknown = row[column];
             if (typeof text !== 'string') return false;
-            return (cutsFractions && hasFraction(text)) || (type !== 'datetimetz' && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
+            return (cutsFractions && hasFraction(text)) || ((type !== 'datetimetz' || config.sqlDialect === 'mysql') && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
                 || (!!config.sourceTimeZone && !/(Z|[+-]\d{2}:?\d{2})$/.test(text));
         });
     });

@@ -311,9 +311,15 @@ export class AutoSQLStreamHandle {
             // The SQL merge takes each row whole, so a key that repeats with gaps is combined here and sent again.
             const sendsRows = repeatedKeys || needsConversion(stagingRows, updatedMetaData, flushConfig);
             if (sendsRows) await readTheRest();
-            const mergeResult = sendsRows
-                ? await converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType))
-                : await this.db.runTransaction([mergeQ]);
+            const send = () => converted(() => this.sendRows(repeatedKeys ? sent : stagingRows, updatedMetaData, insertType));
+            let mergeResult = sendsRows ? await send() : await this.db.runTransaction([mergeQ]);
+            // autosql reads more spellings than the database's casts do, and row by row is about 100 times slower.
+            if (!mergeResult.success && !sendsRows) {
+                this.handler['degradation'].throwIfFinal([{ ...mergeResult, table: this.table }]);
+                this.db.warn(`autoSQLStream: the merge into '${this.table}' failed (${mergeResult.error ?? 'unknown error'}); converting the rows in autosql and sending them again.`);
+                await readTheRest();
+                mergeResult = await send();
+            }
 
             let affectedRows = mergeResult.affectedRows ?? 0;
 

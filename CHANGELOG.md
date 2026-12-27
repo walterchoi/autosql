@@ -27,6 +27,12 @@
   `ERR_TLS_CERT_ALTNAME_INVALID`, as on Postgres; it was `HANDSHAKE_SSL_ERROR`.
 
 ### 🐛 Bug fixes
+- **MySQL: streams no longer cut a number at its thousands separator.** `"1,234.5"` sent as text into a decimal column was stored as `1`,
+  without an error. **Check numbers with separators that were streamed into MySQL.** `autoSQL` was never affected.
+- **MySQL: streams with `true`/`false` or a time ending in `Z` no longer load row by row.** MySQL refused such text, and
+  each row was then sent on its own, about 14 ms each: an estimated 12 minutes for 50,000 rows, which now take 6 to 8 seconds.
+- **MySQL: a streamed time with an offset is stored in UTC**, as `autoSQL` does. On a server set to another time zone it could be stored in that zone.
+- **A stream whose merge fails sends its rows again in batches** before trying them one by one, on all three databases.
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
   the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as
   strings. New columns became text, and existing number columns were changed to text, keys included. On SQL Server, a load that
