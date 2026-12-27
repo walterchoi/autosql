@@ -15,6 +15,7 @@ import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
 import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
+import { errorMessage } from "../errors";
 import { AutoSQLHandler } from "./autosql";
 const DIALECT_CONFIG = MYSQL_CONFIG
 
@@ -71,8 +72,8 @@ export class MySQLDatabase extends Database {
                 supportBigNumbers: true,
                 // mysql2 can default to 3-byte utf8, which rejects emoji on INSERT even when the table is utf8mb4.
                 charset: this.config.charset || DIALECT_CONFIG.charset,
-                // mysql2 rejects `ssl: true`; `{}` enables TLS with default verification.
-                ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
+                // mysql2 rejects `ssl: true`, and unless asked accepts a trusted certificate that belongs to another host.
+                ...(ssl ? { ssl: ssl === true ? { verifyIdentity: true } : { ...ssl, verifyIdentity: ssl.verifyIdentity ?? true } } : {}),
                 ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
                 ...(this.config.sshStream ? { stream: this.config.sshStream } : this.config.dialAddress ? { stream: () => this.dial(3306) } : {})
             });
@@ -102,7 +103,12 @@ export class MySQLDatabase extends Database {
         try {
             return await (this.connection as Pool).getConnection();
         } catch (error) {
-            throw this.connectError(error, driverErrorCode(error) === "ETIMEDOUT");
+            const code = driverErrorCode(error);
+            // By message: mysql2 replaces Node's code with its own for every TLS failure.
+            if (errorMessage(error).includes("does not match certificate's altnames")) {
+                throw errorWithCode(`${errorMessage(error)} Set \`host\` to a name on the certificate (add \`dialAddress\` to connect to an IP address), or skip this check with \`ssl.verifyIdentity: false\`.`, code, error);
+            }
+            throw this.connectError(error, code === "ETIMEDOUT");
         }
     }
 

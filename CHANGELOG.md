@@ -19,6 +19,12 @@
   `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
   doesn't use such a key by itself, because two sales on one day look the same as a row and its correction.
 
+### ⚠️ Behavior change
+- **MySQL: with `ssl` on, the server's certificate must belong to your `host`**, as on Postgres and SQL Server. Before, any
+  certificate you trust was accepted, even another server's. **This stops connections whose `host` is an IP address or a name that
+  isn't on the certificate.** Set `host` to a name on it, with `dialAddress` for an IP address, or `ssl.verifyIdentity: false` to
+  skip the check. Nothing changes without `ssl`, or with `rejectUnauthorized: false`.
+
 ### 🐛 Bug fixes
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
   the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as

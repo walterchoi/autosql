@@ -37,9 +37,9 @@ async function tlsServer(dialect: Dialect) {
 }
 
 describe.each(["mysql", "pgsql"] as const)("dialAddress and TLS (%s)", dialect => {
-    const query = async (host: string) => {
+    const query = async (host: string, ssl: object = {}) => {
         const { seen, port } = await tlsServer(dialect);
-        const db = Database.create({ sqlDialect: dialect, host, dialAddress: "127.0.0.1", port, user: "u", password: "p", connectTimeoutMs: 3000, ssl: { ca: TEST_CERT, verifyIdentity: true } });
+        const db = Database.create({ sqlDialect: dialect, host, dialAddress: "127.0.0.1", port, user: "u", password: "p", connectTimeoutMs: 3000, ssl: { ca: TEST_CERT, ...ssl } });
         const result = await db.runQuery("SELECT 1", 1);
         await db.closeConnection();
         return { ...seen, error: result.error ?? "" };
@@ -56,6 +56,26 @@ describe.each(["mysql", "pgsql"] as const)("dialAddress and TLS (%s)", dialect =
         expect(sni).toEqual(["other.autosql.test"]);
         expect(logins).toBe(0);
         expect(error).toMatch(/altnames|does not match/i);
+    });
+
+    if (dialect !== "mysql") return;
+
+    test("verifyIdentity left undefined still checks the name", async () => {
+        expect((await query("other.autosql.test", { verifyIdentity: undefined })).logins).toBe(0);
+    });
+
+    test("verifyIdentity: false accepts a trusted certificate for another name", async () => {
+        expect((await query("other.autosql.test", { verifyIdentity: false })).logins).toBe(1);
+    });
+
+    test("rejectUnauthorized: false skips the name check too", async () => {
+        expect((await query("other.autosql.test", { rejectUnauthorized: false })).logins).toBe(1);
+    });
+
+    test("an IP address as host is refused, and the error says what to set", async () => {
+        const { logins, error } = await query("127.0.0.1");
+        expect(logins).toBe(0);
+        expect(error).toMatch(/dialAddress.*ssl\.verifyIdentity: false/);
     });
 });
 

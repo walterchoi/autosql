@@ -290,7 +290,7 @@ export interface DatabaseConfig {
         key?: string;
         rejectUnauthorized?: boolean;
         servername?: string;
-        /** MySQL only: also checks that the certificate belongs to `host`. `mysql2` doesn't unless asked; the others always do. */
+        /** MySQL only, default `true`: checks that the certificate belongs to `host`. The other databases always do. */
         verifyIdentity?: boolean;
       };
       /** MySQL only. Lets `caching_sha2_password` log in without TLS on `mysql2` 3.26+. Prefer `ssl`; see docs/security.md. */

@@ -66,7 +66,7 @@ Database.create({ ...config, ssl: true });
 Database.create({ ...config, ssl: { rejectUnauthorized: false } });
 ```
 
-- ⚠ **MySQL: add `verifyIdentity: true`** to the `ssl` object. Without it, `mysql2` checks that the certificate is trusted but not that it belongs to your `host`, so `ssl: true` accepts another server's valid certificate. It needs `host` to be a name on the certificate, not an IP address. Postgres and SQL Server always check this, unless verification is off.
+- **The certificate must belong to your `host`**, unless verification is off. On MySQL, `host` must be a name on the certificate, even if the certificate lists the IP address. To connect to an IP address, set `host` to the name and `dialAddress` to the address. `ssl.verifyIdentity: false` skips this check on MySQL only: any server with a certificate you trust is then accepted. Before 4.2.0 that was the default.
 - Omit `ssl` (or `ssl: false`) → unchanged plaintext/driver-default behaviour.
 - Pick **one** encrypted path — a direct TLS connection **or** an SSH tunnel (`sshConfig`), not both.
 - Works on **all three dialects**. MySQL/Postgres receive `ssl` as the driver's `ssl` object; **SQL Server** maps it automatically onto the `mssql` driver's `encrypt` / `trustServerCertificate` / `cryptoCredentialsDetails` (custom CA, mutual TLS, SNI) options — so the same `{ ca, rejectUnauthorized }` config works everywhere.
