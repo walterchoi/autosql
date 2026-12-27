@@ -106,7 +106,7 @@ export class MySQLDatabase extends Database {
             const code = driverErrorCode(error);
             // By message: mysql2 replaces Node's code with its own for every TLS failure.
             if (errorMessage(error).includes("does not match certificate's altnames")) {
-                throw errorWithCode(`${errorMessage(error)} Set \`host\` to a name on the certificate (add \`dialAddress\` to connect to an IP address), or skip this check with \`ssl.verifyIdentity: false\`.`, code, error);
+                throw errorWithCode(`${errorMessage(error)} Set \`host\` to a name on the certificate (add \`dialAddress\` to connect to an IP address), or skip this check with \`ssl.verifyIdentity: false\`.`, "ERR_TLS_CERT_ALTNAME_INVALID", error);
             }
             throw this.connectError(error, code === "ETIMEDOUT");
         }

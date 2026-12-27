@@ -23,7 +23,8 @@
 - **MySQL: with `ssl` on, the server's certificate must belong to your `host`**, as on Postgres and SQL Server. Before, any
   certificate you trust was accepted, even another server's. **This stops connections whose `host` is an IP address or a name that
   isn't on the certificate.** Set `host` to a name on it, with `dialAddress` for an IP address, or `ssl.verifyIdentity: false` to
-  skip the check. Nothing changes without `ssl`, or with `rejectUnauthorized: false`.
+  skip the check. Nothing changes without `ssl`, or with `rejectUnauthorized: false`. A refusal has the `errorCode`
+  `ERR_TLS_CERT_ALTNAME_INVALID`, as on Postgres; it was `HANDSHAKE_SSL_ERROR`.
 
 ### 🐛 Bug fixes
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled

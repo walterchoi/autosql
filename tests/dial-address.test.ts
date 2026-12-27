@@ -42,7 +42,7 @@ describe.each(["mysql", "pgsql"] as const)("dialAddress and TLS (%s)", dialect =
         const db = Database.create({ sqlDialect: dialect, host, dialAddress: "127.0.0.1", port, user: "u", password: "p", connectTimeoutMs: 3000, ssl: { ca: TEST_CERT, ...ssl } });
         const result = await db.runQuery("SELECT 1", 1);
         await db.closeConnection();
-        return { ...seen, error: result.error ?? "" };
+        return { ...seen, error: result.error ?? "", errorCode: result.errorCode };
     };
 
     test("checks the certificate against the name, and asks for that name", async () => {
@@ -52,10 +52,11 @@ describe.each(["mysql", "pgsql"] as const)("dialAddress and TLS (%s)", dialect =
     });
 
     test("refuses a server whose certificate is for another name, before sending the login", async () => {
-        const { sni, logins, error } = await query("other.autosql.test");
+        const { sni, logins, error, errorCode } = await query("other.autosql.test");
         expect(sni).toEqual(["other.autosql.test"]);
         expect(logins).toBe(0);
         expect(error).toMatch(/altnames|does not match/i);
+        expect(errorCode).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
     });
 
     if (dialect !== "mysql") return;
