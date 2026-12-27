@@ -133,7 +133,7 @@ function stringifyUnknown(v: unknown): string {
     return String(v);
 }
 
-function streamCell(v: unknown): string | null {
+export function streamCell(v: unknown): string | null {
     if (v === null || v === undefined) return null;
     if (v instanceof Date) return v.toISOString();
     if (typeof v === "object") return JSON.stringify(v);
@@ -146,7 +146,8 @@ export function buildInsertIntoStreamStagingQuery(
     rows: DataRow[],
     config: DatabaseConfig,
     cursor?: string,
-    recordNulls = false
+    recordNulls = false,
+    asArrays = false
 ): QueryInput {
     const dialect = config.sqlDialect;
     const tableRef = refFor(stagingTable, config);
@@ -167,7 +168,23 @@ export function buildInsertIntoStreamStagingQuery(
     };
     const escapedCols = insertColumns.map(c => qi(c, dialect)).join(', ');
 
-    // The caller chunks rows to stay under SQL Server's 2,100-parameter cap.
+    if (asArrays) {
+        const cells = rows.map(row => insertColumns.map(col => cellFor(row, col)));
+        const names = insertColumns.map((_, i) => `c${i}`).join(', ');
+        // The staging numbers must follow the page's order: the merge keeps the last row of each key.
+        if (dialect === 'pgsql') return {
+            query: `INSERT INTO ${tableRef} (${escapedCols}) SELECT ${names} FROM unnest(${insertColumns.map((_, i) => `$${i + 1}::text[]`).join(', ')}) WITH ORDINALITY AS page(${names}, n) ORDER BY n`,
+            params: insertColumns.map((_, i) => cells.map(row => row[i]))
+        };
+        // nvarchar(4000) reads a longer cell as NULL.
+        const width = (i: number) => cells.some(row => (row[i]?.length ?? 0) > 4000) ? 'max' : '4000';
+        return {
+            query: `INSERT INTO ${tableRef} (${escapedCols}) SELECT ${names} FROM OPENJSON(@p0) WITH (${insertColumns.map((_, i) => `c${i} nvarchar(${width(i)}) '$[${i}]'`).join(', ')}, n int '$[${insertColumns.length}]') ORDER BY n`,
+            params: [JSON.stringify(cells.map((row, n) => [...row, n]))]
+        };
+    }
+
+    // The caller chunks rows to stay under the database's parameter cap.
     const params: unknown[] = [];
     const rowPlaceholders = rows.map(row => `(${insertColumns.map(col => {
         params.push(cellFor(row, col));

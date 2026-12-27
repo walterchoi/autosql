@@ -81,6 +81,8 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
         }),
         runQuery,
         runWriteOnce: runQuery,
+        takesArrays: jest.fn().mockResolvedValue(false),
+        getMaxRowsPerInsert: jest.fn().mockReturnValue(Infinity),
         async *queryStream(query: string) { yield (await runQuery({ query })).results; },
         runTransaction,
         getDialectConfig: jest.fn().mockReturnValue(MYSQL_CONFIG),

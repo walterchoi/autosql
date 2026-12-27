@@ -19,6 +19,12 @@
   `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
   doesn't use such a key by itself, because two sales on one day look the same as a row and its correction.
 
+### ⚡ Performance
+- **SQL Server: a stream's `write()` is about five times faster**: 2.3 s instead of 12.9 s for 20,000 rows. Each page is sent as one JSON
+  value, which needs database compatibility level 130 or later. Older databases work as before.
+- **`autoSQL` loads of over 1,000 rows are about 20 to 50% faster on Postgres and SQL Server.** Staging sends 1,000 rows per statement, not 100.
+- **One bad row no longer makes a load send all its rows one by one.** A group of 100 that fails is halved until only the bad rows are left.
+
 ### ⚠️ Behavior change
 - **MySQL: with `ssl` on, the server's certificate must belong to your `host`**, as on Postgres and SQL Server. Before, any
   certificate you trust was accepted, even another server's. **This stops connections whose `host` is an IP address or a name that
@@ -33,6 +39,7 @@
   each row was then sent on its own, about 14 ms each: an estimated 12 minutes for 50,000 rows, which now take 6 to 8 seconds.
 - **MySQL: a streamed time with an offset is stored in UTC**, as `autoSQL` does. On a server set to another time zone it could be stored in that zone.
 - **A stream whose merge fails sends its rows again in batches** before trying them one by one, on all three databases.
+- **Postgres: a stream page can hold more than 65,535 values.** `write()` failed, for example with 10,000 rows of 8 columns.
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
   the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as
   strings. New columns became text, and existing number columns were changed to text, keys included. On SQL Server, a load that

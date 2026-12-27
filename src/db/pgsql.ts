@@ -254,6 +254,8 @@ export class PostgresDatabase extends Database {
     // Rolling back closes the cursor.
     protected discardRead(): Promise<void> { return Promise.resolve(); }
 
+    public takesArrays(): Promise<boolean> { return Promise.resolve(true); }
+
     public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
         // Costs a catalog lookup, so it only pays from a few statements up.
         if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;

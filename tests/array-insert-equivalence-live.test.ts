@@ -106,7 +106,7 @@ describe.each(CASES)("array-bound staging insert — $config.sqlDialect (live)",
             return { stored, arrays: sent.filter(s => /unnest\(\$1|OPENJSON\(/.test(s)).length };
         };
         const fast = await load("array_ins_load", true), plain = await load("array_ins_load", false);
-        expect(fast.arrays).toBe(7); // 650 rows in insertStack batches of 100
+        expect(fast.arrays).toBe(1); // 650 rows, where VALUES takes insertStack batches of 100
         expect(plain.arrays).toBe(0);
         expect(fast.stored).toEqual(plain.stored);
     });

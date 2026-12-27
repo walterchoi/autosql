@@ -924,6 +924,9 @@ export abstract class Database {
 
     public abstract getMaxConnections(): number;
 
+    /** Whether a page of rows can be sent as arrays, instead of as one parameter for each value. */
+    public takesArrays(): Promise<boolean> { return Promise.resolve(false); }
+
     /** Null when arrays can't give exactly the same result as the VALUES form. Only for plain INSERTs into staging. */
     public getArrayInsertBuilder(_table: string, _columns: string[], _rowCount: number): Promise<ArrayInsertBuilder | null> {
         return Promise.resolve(null);

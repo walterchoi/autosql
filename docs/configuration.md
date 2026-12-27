@@ -119,7 +119,7 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 ## Insert behavior
 
 - `insertType?: 'UPDATE' | 'INSERT'` — `'UPDATE'` upserts: a row whose primary key is already stored replaces that row's other values. `'INSERT'` appends, and fails on a primary key that is already stored. Defaults to `'UPDATE'`. A table without a primary key always appends. Either way, a row that clashes with another `UNIQUE` index fails the load, or goes to `rejectedRowsTable` if you set one.
-- `insertStack?: number` — max rows per insert query. Defaults to `100`.
+- `insertStack?: number` — max rows per insert query. Defaults to `100`. Staging on Postgres and SQL Server takes at least 1,000 rows per query, because it sends them as arrays, unless you set less than `100`.
 - `safeMode?: boolean` — prevent any table alteration at runtime. Defaults to `false`.
 - `deleteColumns?: boolean` — allow dropping existing columns when altering. Defaults to `false`.
 - `dropUniqueConstraints?: boolean` — allow autosql to drop a `UNIQUE` constraint that incoming data would violate. Default `false` keeps the constraint and fails the load loud, rather than permanently removing a uniqueness guarantee on the strength of one batch. Mirrors `deleteColumns`.

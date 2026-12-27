@@ -189,12 +189,15 @@ export class SqlServerDatabase extends Database {
         return new this.sql.Transaction(pool);
     }
 
-    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
-        if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
+    public async takesArrays(): Promise<boolean> {
         // OPENJSON needs database compatibility level 130 (SQL Server 2016) or later.
         this.compatibilityLevel ??= this.runQuery({ query: "SELECT compatibility_level AS level FROM sys.databases WHERE database_id = DB_ID()", params: [] })
             .then(r => Number(r.results?.[0]?.level ?? 0));
-        if (await this.compatibilityLevel < 130) return null;
+        return await this.compatibilityLevel >= 130;
+    }
+
+    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
+        if (rowCount < ARRAY_INSERT_MIN_ROWS || !await this.takesArrays()) return null;
         const schema = this.getConfig().schema;
         const target = qualify(table, "sqlserver", schema);
         const head = `INSERT INTO ${target} (${columns.map(c => escapeIdentifier(c, "sqlserver")).join(", ")}) SELECT ${columns.map((_, i) => `c${i}`).join(", ")} FROM OPENJSON(@p0) WITH (`;
