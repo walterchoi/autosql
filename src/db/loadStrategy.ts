@@ -8,8 +8,7 @@ import { buildKeyCollisionQuery } from "../helpers/keyCollision";
 import { getTempTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { prepareAbsentFields } from "../helpers/absentFields";
-import { keepLastOfEachKey, resolveLoadKey } from "../helpers/keyValidation";
-import { isKeyedUpsert, primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
+import { withoutRepeatedKeys } from "../helpers/keyValidation";
 import { findRepeatColumn } from "../helpers/repeatedRows";
 import { createLoadStagingPrefix } from "../helpers/stagingNames";
 
@@ -46,17 +45,10 @@ export class RowStoreLoadStrategy implements LoadStrategy {
         private history: HistoryCoordinator,
     ) {}
 
-    private withoutRepeatedKeys(input: InsertInput): InsertInput {
-        const config = this.db.getConfig();
-        const header = input.comparedMetaData?.updatedMetaData ?? input.metaData;
-        if (!isKeyedUpsert(input.insertType ?? config.insertType ?? DEFAULTS.insertType, header, config)) return input;
-        const { keyColumns, normalize } = resolveLoadKey(header, input.data, this.db.getDialectConfig(), config);
-        // The database fills in the rest of such a key, so these rows needn't be the same one.
-        if (keyColumns.length !== primaryKeysOf(header).length) return input;
-        const data = keepLastOfEachKey(input.data, keyColumns, normalize, config.absentFields !== "null");
-        if (data === input.data) return input;
-        this.db.warn(`${input.data.length - data.length} row(s) for '${input.table}' have the same ${keyColumns.join(" + ")} as a later row in this load, which replaces them. To refuse such a load, set onDuplicateKey: 'error'.`);
-        return { ...input, data };
+    private withoutRepeatedKeys(sent: InsertInput): InsertInput {
+        const { input, keyColumns } = withoutRepeatedKeys(sent, this.db.getDialectConfig(), this.db.getConfig());
+        if (input !== sent) this.db.warn(`${sent.data.length - input.data.length} row(s) for '${sent.table}' have the same ${keyColumns.join(" + ")} as a later row in this load, which replaces them. To refuse such a load, set onDuplicateKey: 'error'.`);
+        return input;
     }
 
     async load(context: LoadContext): Promise<QueryResult[]> {

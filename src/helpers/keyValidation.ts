@@ -1,4 +1,6 @@
-import type { DataRow, DialectConfig, DatabaseConfig, MetadataHeader } from "../config/types";
+import type { DataRow, DialectConfig, DatabaseConfig, InsertInput, MetadataHeader } from "../config/types";
+import { DEFAULTS } from "../config/defaults";
+import { isKeyedUpsert, primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import { DuplicateKeyError, NullKeyError } from "../errors";
 import { isNullValue, sqlize } from "./utilities";
 
@@ -94,7 +96,18 @@ export function resolveLoadKey(metaData: MetadataHeader, rows: DataRow[], dialec
     const normalize = (column: string, value: unknown): unknown => {
         if (isNullValue(value, config)) return null;
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signature doesn't prove column is in metaData.
-        return sqlize(value, metaData[column]?.type ?? null, dialectConfig, config);
+        return sqlize(value, metaData[column]?.type ?? null, dialectConfig, config, metaData[column]?.fractionDigits);
     };
     return { keyColumns, normalize };
+}
+
+/** The same input when no key repeats. `keyColumns` is the key that was compared. */
+export function withoutRepeatedKeys(input: InsertInput, dialectConfig: DialectConfig, config: DatabaseConfig): { input: InsertInput; keyColumns: string[] } {
+    const header = input.comparedMetaData?.updatedMetaData ?? input.metaData;
+    if (!isKeyedUpsert(input.insertType ?? config.insertType ?? DEFAULTS.insertType, header, config)) return { input, keyColumns: [] };
+    const { keyColumns, normalize } = resolveLoadKey(header, input.data, dialectConfig, config);
+    // The database fills in the rest of such a key, so these rows needn't be the same one.
+    if (keyColumns.length !== primaryKeysOf(header).length) return { input, keyColumns };
+    const data = keepLastOfEachKey(input.data, keyColumns, normalize, config.absentFields !== "null");
+    return { input: data === input.data ? input : { ...input, data }, keyColumns };
 }

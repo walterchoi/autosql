@@ -32,6 +32,9 @@
 - **One bad row no longer makes a load send all its rows one by one.** A group of 100 that fails is halved until only the bad rows are left.
 
 ### ⚠️ Behavior change
+- **Postgres and SQL Server: one key several times in an `autoSQL` load no longer fails it.** The last row wins, as on MySQL and in streams, and
+  `result.warnings` says how many rows were replaced. This includes keys that autosql guessed. To refuse such a load, as before, set
+  `onDuplicateKey: 'error'`.
 - **MySQL: with `ssl` on, the server's certificate must belong to your `host`**, as on Postgres and SQL Server. Before, any
   certificate you trust was accepted, even another server's. **This stops connections whose `host` is an IP address or a name that
   isn't on the certificate.** Set `host` to a name on it, with `dialAddress` for an IP address, or `ssl.verifyIdentity: false` to
@@ -47,8 +50,6 @@
 - **A stream whose merge fails sends its rows again in batches** before trying them one by one, on all three databases.
 - **Postgres and SQL Server: loads work without a `schema` setting.** The second load into any table failed, because autosql looked for the
   table in a schema named after the database. It now uses the connection's own schema (`dbo` on SQL Server).
-- **Postgres and SQL Server: one key several times in an `autoSQL` load no longer fails it.** The last row wins, as documented and as on
-  MySQL, and the result has a warning. `onDuplicateKey: 'error'` still refuses such a load.
 - **Postgres and SQL Server: history keeps every version when several loads add the same new row at once.** Some were lost.
   Loads with `addHistory` into one table now take turns for their final step.
 - **Postgres: a stream page can hold more than 65,535 values.** `write()` failed, for example with 10,000 rows of 8 columns.

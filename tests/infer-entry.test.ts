@@ -6,7 +6,7 @@ import path from "path";
 const root = path.join(__dirname, "..");
 const run = (code: string) => execFileSync(process.execPath, ["-e", code], { cwd: root, encoding: "utf8" });
 
-// Uses the build, as a consumer does; `npm ci` and `prepublishOnly` make it.
+// Compiled first, because ts-jest would load the sources instead of what a consumer gets.
 describe("autosql/infer", () => {
     let out: string;
     beforeAll(() => {

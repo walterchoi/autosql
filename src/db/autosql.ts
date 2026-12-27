@@ -7,7 +7,7 @@ import { driverErrorCode, errorWithCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
 import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
-import { assertKeyIntegrity, resolveLoadKey } from "../helpers/keyValidation";
+import { assertKeyIntegrity, resolveLoadKey, withoutRepeatedKeys } from "../helpers/keyValidation";
 import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
@@ -727,7 +727,9 @@ export class AutoSQLHandler {
         if (!this.db.getConfig().addNested) return { nestedInputs, lengths };
         const found = new Map<string, { parentTable: string; parentKey: string[]; isList: boolean; rows: NestedRows[]; lists: { parent: DataRow; length: number }[] }>();
 
-        for (const { table, data, metaData } of inputs) {
+        for (const sent of inputs) {
+            // Otherwise the items of a row that a later one replaces would mix with those of the later one.
+            const { table, data, metaData } = withoutRepeatedKeys(sent, this.db.getDialectConfig(), this.db.getConfig()).input;
             const parentKey = primaryKeysOf(metaData);
             for (const parent of data) {
                 for (const [key, value] of Object.entries<unknown>(parent)) {

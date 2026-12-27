@@ -8,7 +8,7 @@ describe.each(Object.values(LIVE_DATABASES))("one key several times in a load on
         db = Database.create({ ...config, useWorkers: false, ...extra });
         await drop();
     };
-    const drop = async () => { for (const name of [table, `${table}__history`]) await db.runQuery(db.getDropTableQuery(name)); };
+    const drop = async () => { for (const name of [table, `${table}__history`, `${table}_items`]) await db.runQuery(db.getDropTableQuery(name)); };
     afterEach(async () => { await drop(); await db.closeConnection(); });
     const read = async (name = table) => (await db.runQuery(`SELECT * FROM ${schema}.${name} ORDER BY id`)).results as any[];
 
@@ -35,6 +35,26 @@ describe.each(Object.values(LIVE_DATABASES))("one key several times in a load on
         expect(result.error).toBeUndefined();
         expect((await read()).map(row => Number(row.v))).toEqual([102]);
         expect((await read(`${table}__history`)).map(row => Number(row.v))).toEqual([100]);
+    });
+
+    test("times within one second are different keys", async () => {
+        await open();
+        const rows = ["2026-01-02T03:04:05.123Z", "2026-01-02T03:04:05.456Z"].map((at, i) => ({ at, id: i }));
+        for (const [n, load] of [rows, rows, [...rows, { at: "2026-01-02T03:04:05.789Z", id: 2 }]].entries()) {
+            const result = await db.autoSQL(table, load, undefined, ["at"], n === 1 ? { onDuplicateKey: "error" } : undefined);
+            expect([result.error, (result.warnings ?? []).filter(text => text.includes("later row"))]).toEqual([undefined, []]);
+            expect(await read()).toHaveLength(load.length);
+        }
+    });
+
+    test.each([["whole", false], ["in chunks", true]])("a repeated parent row brings only its own nested items (%s)", async (_name, chunked) => {
+        await open({ addNested: true, nestedTables: [`${table}_items`] });
+        const rows = [{ id: 1, items: [{ sku: "a", note: "only on a" }, { sku: "b", note: "gone" }] }, { id: 2, items: [{ sku: "z", note: "kept" }] }, { id: 1, items: [{ sku: "c" }] }];
+        async function* pages() { yield rows; }
+        const result = chunked ? await db.autoSQLChunked(table, pages(), undefined, ["id"]) : await db.autoSQL(table, rows, undefined, ["id"]);
+        expect(result.error).toBeUndefined();
+        const items = (await db.runQuery(`SELECT * FROM ${schema}.${table}_items ORDER BY sku`)).results as any[];
+        expect(items.map(item => [item.sku, item.note])).toEqual([["c", null], ["z", "kept"]]);
     });
 
     test("onDuplicateKey: 'error' still refuses the load", async () => {
