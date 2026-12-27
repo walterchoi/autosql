@@ -22,7 +22,8 @@
 ### ⚡ Performance
 - **SQL Server: a stream's `write()` is about five times faster**: 2.3 s instead of 12.9 s for 20,000 rows. Each page is sent as one JSON
   value, which needs database compatibility level 130 or later. Older databases work as before.
-- **`autoSQL` loads of over 1,000 rows are about 20 to 50% faster on Postgres and SQL Server.** Staging sends 1,000 rows per statement, not 100.
+- **Postgres: a stream's `write()` is about a quarter faster**, because each page is sent as arrays.
+- **Large `autoSQL` loads are faster on Postgres and SQL Server**, by about 20 to 50% for 20,000 rows. Staging sends 1,000 rows per statement, not 100.
 - **One bad row no longer makes a load send all its rows one by one.** A group of 100 that fails is halved until only the bad rows are left.
 
 ### ⚠️ Behavior change
