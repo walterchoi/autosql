@@ -46,6 +46,25 @@ export function findDuplicateKeyRows(rows: DataRow[], keyColumns: string[], norm
     return [...duplicated].sort((a, b) => a - b);
 }
 
+/** One row per key, as `onDuplicateKey: 'last_wins'` promises: Postgres and SQL Server refuse a key that comes twice in one statement.
+ * With `combine`, a field that the last row lacks keeps the value sent before it. */
+export function keepLastOfEachKey(rows: DataRow[], keyColumns: string[], normalize: (column: string, value: unknown) => unknown, combine: boolean): DataRow[] {
+    const kept: DataRow[] = [];
+    const places = new Map<string, number>();
+    for (const row of rows) {
+        const cells = keyCells(row, keyColumns, normalize);
+        const key = cells.some(isNullishKeyCell) ? null : JSON.stringify(cells.map(keyCell));
+        const place = key === null ? undefined : places.get(key);
+        if (place === undefined) {
+            if (key !== null) places.set(key, kept.length);
+            kept.push(row);
+        } else {
+            kept[place] = combine ? { ...kept[place], ...Object.fromEntries(Object.entries(row).filter(([, value]) => value !== undefined)) } : row;
+        }
+    }
+    return kept.length === rows.length ? rows : kept;
+}
+
 export interface KeyChecks {
     onDuplicateKey?: 'last_wins' | 'error';
     onNullKey?: 'driver' | 'error';

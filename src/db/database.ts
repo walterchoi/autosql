@@ -182,6 +182,9 @@ export abstract class Database {
         };
     }
 
+    /** Where names without a schema go. Undefined on MySQL, where it is `database`. Throws if the database can't be reached. */
+    public defaultSchema(): Promise<string | undefined> { return Promise.resolve(undefined); }
+
     public updateSchema(schema: string | undefined): void {
         this.config.schema = schema;
     }

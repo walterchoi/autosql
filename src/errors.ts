@@ -47,6 +47,24 @@ export class KeyCollisionError extends Error {
     }
 }
 
+/** No row has a value for part of the table's key. Nothing was written. */
+export class MissingKeyError extends Error {
+    readonly code = 'AUTOSQL_MISSING_KEY';
+    constructor(message: string) {
+        super(message);
+        this.name = 'MissingKeyError';
+    }
+}
+
+/** A date such as 03/04/2026 that could be day first or month first, or that doesn't fit `dateOrder`. */
+export class DateOrderError extends Error {
+    readonly code = 'AUTOSQL_DATE_ORDER';
+    constructor(message: string) {
+        super(message);
+        this.name = 'DateOrderError';
+    }
+}
+
 /** Another writer holds the lock for this table. Retry, or raise `schemaLockTimeout`. */
 export class SchemaLockTimeoutError extends Error {
     constructor(message: string) {

@@ -58,6 +58,7 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
 
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
+        defaultSchema: async () => undefined,
         runWithSeparators: (_sep: any, fn: any) => fn(),
         runWithDateOrders: (_orders: any, fn: any) => fn(),
         runWithSignal: (_signal: any, fn: any) => fn(),

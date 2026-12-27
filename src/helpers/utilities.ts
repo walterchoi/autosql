@@ -88,6 +88,9 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
                 throw new Error("dialAddress needs `host` to be the server's name, which its TLS certificate is checked against.");
             }
         }
+        if (merged.resumableStagingMaxAgeDays !== undefined && (!Number.isInteger(merged.resumableStagingMaxAgeDays) || merged.resumableStagingMaxAgeDays < 1)) {
+            throw new Error("resumableStagingMaxAgeDays must be a whole number of days, 1 or more.");
+        }
         if (merged.connectTimeoutMs !== undefined
             && (!Number.isInteger(merged.connectTimeoutMs) || merged.connectTimeoutMs < 1 || merged.connectTimeoutMs > 600000)) {
             throw new Error("connectTimeoutMs must be a whole number of milliseconds from 1 to 600000 (ten minutes).");

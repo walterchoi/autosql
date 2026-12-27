@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
-import { Database, asQuery, driverErrorCode, isPlainTextBatch } from "./database";
+import { Database, asQuery, driverErrorCode, errorWithCode, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
 import { PGSQL_PERMANENT_ERRORS } from './permanentErrors/pgsql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
@@ -253,6 +253,17 @@ export class PostgresDatabase extends Database {
 
     // Rolling back closes the cursor.
     protected discardRead(): Promise<void> { return Promise.resolve(); }
+
+    private currentSchema: string | undefined;
+
+    public async defaultSchema(): Promise<string | undefined> {
+        if (this.currentSchema === undefined) {
+            const found = await this.runQuery("SELECT current_schema() AS name");
+            if (!found.success) throw errorWithCode(found.error ?? "unknown error", found.errorCode);
+            this.currentSchema = (found.results?.[0]?.name as string | null | undefined) ?? undefined;
+        }
+        return this.currentSchema;
+    }
 
     public takesArrays(): Promise<boolean> { return Promise.resolve(true); }
 

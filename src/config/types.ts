@@ -267,6 +267,8 @@ export interface DatabaseConfig {
       rejectedRowsSchema?: string;
       /** Default false: leftovers over 24 hours old are dropped by the next load or stream into the same table. */
       keepOrphanedStagingTables?: boolean;
+      /** Drop the staging table of a `sessionKey` stream when its last row is this many days old. Unset: only `abort()` drops it. */
+      resumableStagingMaxAgeDays?: number;
 
       /** Default `"temp_staging__"`. */
       stagingPrefix?: string;

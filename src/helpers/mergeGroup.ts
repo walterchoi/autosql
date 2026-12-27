@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import type { Database } from "../db/database";
 import type { DatabaseConfig, DataRow, InsertInput, QueryInput, QueryWithParams } from "../config/types";
 import { escapeIdentifier, placeholder, qualify } from "../db/utils/escape";
@@ -50,9 +51,22 @@ function buildLockRowsQuery(input: InsertInput, config: DatabaseConfig, pkFilter
     return { query, params, replaySafe: true, uncounted: true };
 }
 
+/** `buildLockRowsQuery` can't lock a row that isn't there yet, so two loads adding the same one would lose its first version.
+ * Released when the transaction ends. MySQL needs none: its gap locks make one of the two loads start again. */
+function buildLockTableQuery(input: InsertInput, config: DatabaseConfig): QueryWithParams | null {
+    if (config.sqlDialect === "mysql") return null;
+    const hash = crypto.createHash("sha256").update(`autosql_history ${qualify(input.table, config.sqlDialect, config.schema)}`).digest();
+    const query = config.sqlDialect === "pgsql"
+        ? `SELECT pg_advisory_xact_lock(${hash.readBigInt64BE()})`
+        : `DECLARE @got int; EXEC @got = sp_getapplock @Resource = N'autosql_history_${hash.toString("hex")}', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = -1; IF @got < 0 THROW 50000, 'autosql could not lock the table for its history.', 1;`;
+    return { query, params: [], replaySafe: true, uncounted: true };
+}
+
 /** Must run in one transaction. The gaps are filled first, or history would record a missing field as a change to null. */
 export function buildMergeGroup(db: Database, input: InsertInput, historyInput?: InsertInput, pkFilter?: DataRow): QueryInput[] {
     const group: QueryInput[] = [];
+    const lock = historyInput && buildLockTableQuery(input, db.getConfig());
+    if (lock) group.push(lock);
     if (historyInput) group.push(buildLockRowsQuery(input, db.getConfig(), pkFilter));
     if (input.absentColumns?.length) group.push(buildFillAbsentQuery(input, db.getConfig(), pkFilter));
     if (historyInput) group.push(db.getInsertChangedRowsToHistoryQuery(historyInput, undefined, pkFilter));

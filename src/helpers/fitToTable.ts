@@ -4,6 +4,7 @@ import { GROUPINGS } from "../config/groupings";
 import { chooseKey, suggestKey, withKey } from "./chooseKey";
 import { identifiesRow } from "./keyNames";
 import { unsettledDates } from "./dateOrder";
+import { DateOrderError, MissingKeyError } from "../errors";
 import { keepBlankColumns } from "./metadata";
 
 // SQL Server allows 900 bytes in a clustered key, and nvarchar takes two per character.
@@ -28,7 +29,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
     for (const [column, order] of Object.entries(config.columnDateOrders ?? {})) {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the table may lack the column
         const type = existing[column]?.type ?? "";
-        if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new Error(unsettledDates(column));
+        if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new DateOrderError(unsettledDates(column));
     }
     for (const column of Object.keys(existing).filter(name => existing[name].primary && existing[name].type === "decimal")) {
         if (looksDecimal(data, column)) {
@@ -67,7 +68,7 @@ export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader
         const { autoIncrement, default: value, ddlDefault } = existing[key];
         return !(key in sent) && !autoIncrement && value === undefined && (ddlDefault ?? null) === null;
     });
-    if (missing.length > 0) throw new Error(`${missing.map(key => `"${key}"`).join(" and ")} ${missing.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but no row in this load has a value for it. Nothing was written. Send it, or create the table again with the right primaryKey.`);
+    if (missing.length > 0) throw new MissingKeyError(`${missing.map(key => `"${key}"`).join(" and ")} ${missing.length > 1 ? "are" : "is"} part of the primary key of '${table ?? "this table"}', but no row in this load has a value for it. Nothing was written. Send it, or create the table again with the right primaryKey.`);
 }
 
 function warnKeyless(suggest: () => string[], config: DatabaseConfig, table?: string): void {

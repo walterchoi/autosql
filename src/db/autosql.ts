@@ -31,6 +31,8 @@ import {
     buildStreamStagingTableName,
     buildResumableStagingTableName,
     isExpiredStreamTable,
+    isResumableStreamTable,
+    buildIsStagingExpiredQuery,
     buildStagingColumnsQuery,
     isStagingMetaColumn,
     buildAddStreamStagingColumnsQuery,
@@ -91,7 +93,8 @@ export class AutoSQLHandler {
     }
 
     /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
-    async preview(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<AutoSQLPreview> {
+    async preview(table: string, data: DataRow[], inSchema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<AutoSQLPreview> {
+        const schema = await this.resolveSchema(inSchema);
         const separators = this.resolveSeparatorConsensus(data);
         const dateOrders = resolveDateOrders(data, this.db.getConfig());
         return this.db.runWithReport(report => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, () => this.db.runWithSchema(schema, async () => {
@@ -800,8 +803,25 @@ export class AutoSQLHandler {
         }));
     }
 
+    /** Without a schema, the catalog would be asked about one named after the database, and an existing table not found. */
+    private async resolveSchema(schema?: string): Promise<string | undefined> {
+        return schema || this.db.getConfig().schema || await this.db.defaultSchema();
+    }
+
+    private async inSchema(schema: string | undefined, table: string, load: (schema?: string) => Promise<QueryResult>): Promise<QueryResult> {
+        const start = new Date();
+        let found: string | undefined;
+        try {
+            found = await this.resolveSchema(schema);
+        } catch (error) {
+            const end = new Date();
+            return { start, end, duration: end.getTime() - start.getTime(), affectedRows: 0, success: false, error: errorMessage(error), errorCode: driverErrorCode(error), table };
+        }
+        return load(found);
+    }
+
     async autoSQL(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
-        return this.withReport(options?.signal, () => this.loadRows(table, data, schema, primaryKey, options));
+        return this.withReport(options?.signal, () => this.inSchema(schema, table, found => this.loadRows(table, data, found, primaryKey, options)));
     }
 
     private async loadRows(table: string, data: DataRow[], schema?: string, primaryKey?: string[], options?: AutoSQLOptions): Promise<QueryResult> {
@@ -931,7 +951,7 @@ export class AutoSQLHandler {
         primaryKey?: string[],
         options?: { signal?: AbortSignal }
     ): Promise<QueryResult> {
-        return this.withReport(options?.signal, () => this.loadChunks(table, chunks, schema, primaryKey));
+        return this.withReport(options?.signal, () => this.inSchema(schema, table, found => this.loadChunks(table, chunks, found, primaryKey)));
     }
 
     private async loadChunks(table: string, chunks: AsyncIterable<DataRow[]>, schema?: string, primaryKey?: string[]): Promise<QueryResult> {
@@ -1107,23 +1127,24 @@ export class AutoSQLHandler {
      * `opts.sessionKey` keeps staging between runs; see docs/streaming.md. */
     async openStream(
         table: string,
-        schema?: string,
+        inSchema?: string,
         primaryKey?: string[],
         opts?: OpenStreamOptions
     ): Promise<AutoSQLStreamHandle> {
-      return this.db.runWithSchema(schema, async () => {
         // Surfaces auth and connection errors before the first write.
         const ping = await this.db.runQuery({ query: 'SELECT 1', params: [] });
         if (!ping.success) {
             throw errorWithCode(`openStream: cannot connect to database — ${ping.error ?? "unknown error"}`, ping.errorCode);
         }
-
+      const schema = await this.resolveSchema(inSchema);
+      return this.db.runWithSchema(schema, async () => {
         const config = this.db.getConfig();
         const prefix = config.streamingStagingPrefix ?? DEFAULTS.streamingStagingPrefix;
 
         if (!config.keepOrphanedStagingTables) {
             await this._cleanupOrphanedStreamTables(table, prefix);
         }
+        await this.dropExpiredSessions(table, prefix, opts?.sessionKey);
 
         const sessionKey = opts?.sessionKey;
         if (sessionKey !== undefined && sessionKey.trim() === '') {
@@ -1178,8 +1199,21 @@ export class AutoSQLHandler {
             isExpiredStreamTable(name, table, prefix) && !this.activeStreamStagingTables.has(name));
     }
 
+    /** Never the session being opened, however old: the caller has come back for it. */
+    private async dropExpiredSessions(table: string, prefix: string, sessionKey?: string): Promise<void> {
+        const config = this.db.getConfig();
+        const days = config.resumableStagingMaxAgeDays;
+        if (days === undefined) return;
+        const own = sessionKey ? buildResumableStagingTableName(table, prefix, sessionKey) : undefined;
+        await this.dropLeftoverTables(prefix, async name => {
+            if (name === own || this.activeStreamStagingTables.has(name) || !isResumableStreamTable(name, table, prefix)) return false;
+            const { results } = await this.db.runQuery(buildIsStagingExpiredQuery(name, days, config));
+            return Number(results?.[0]?.expired ?? 0) === 1;
+        }, `whose last row is over ${days} day(s) old (resumableStagingMaxAgeDays)`);
+    }
+
     /** Never throws: a leftover table must not fail the load that found it. */
-    async dropLeftoverTables(prefix: string, isLeftover: (name: string) => boolean): Promise<void> {
+    async dropLeftoverTables(prefix: string, isLeftover: (name: string) => boolean | Promise<boolean>, why = 'left behind by a load that stopped more than 24 hours ago'): Promise<void> {
         const config = this.db.getConfig();
         const schema = config.schema || config.database || '';
         const [p1, p2] = config.sqlDialect === 'mysql' ? ['?', '?'] : config.sqlDialect === 'sqlserver' ? ['@p0', '@p1'] : ['$1', '$2'];
@@ -1191,8 +1225,8 @@ export class AutoSQLHandler {
 
         for (const row of result.results) {
             const name = (row.table_name || row.TABLE_NAME) as string;
-            if (!isLeftover(name)) continue;
-            this.db.warn(`autosql: dropping staging table '${name}', left behind by a load that stopped more than 24 hours ago.`);
+            if (!await isLeftover(name)) continue;
+            this.db.warn(`autosql: dropping staging table '${name}', ${why}.`);
             const dropped = await this.db.runTransaction([buildDropStreamStagingTableQuery(name, config)]);
             if (!dropped.success) this.db.error(`Failed to drop leftover staging table '${name}': ${dropped.error ?? "unknown error"}`);
         }

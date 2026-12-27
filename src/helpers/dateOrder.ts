@@ -1,3 +1,4 @@
+import { DateOrderError } from "../errors";
 import type { DatabaseConfig, DataRow, DateOrder, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 
@@ -40,9 +41,9 @@ export function toIsoDate(value: unknown, column: string, config?: DatabaseConfi
     const date = dayAndMonth(value);
     if (!date) return value;
     const order = config?.columnDateOrders?.[column] ?? config?.dateOrder ?? null;
-    if (order === null && date[0] !== date[1]) throw new Error(unsettledDates(column));
+    if (order === null && date[0] !== date[1]) throw new DateOrderError(unsettledDates(column));
     const [day, month] = order === "MDY" ? [date[1], date[0]] : [date[0], date[1]];
-    if (Number(month) > 12) throw new Error(`Column "${column}" has a date that doesn't fit dateOrder '${order ?? ""}'. ${FIX}`);
+    if (Number(month) > 12) throw new DateOrderError(`Column "${column}" has a date that doesn't fit dateOrder '${order ?? ""}'. ${FIX}`);
     return `${date[2]}-${month}-${day}`;
 }
 

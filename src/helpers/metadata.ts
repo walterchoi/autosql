@@ -8,7 +8,7 @@ import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defa
 import { predictIndexes } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
 import { keepUnsettledDatesAsText } from './dateOrder';
-import { Database } from '../db/database';
+import type { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../db/config/pgsqlConfig";
@@ -453,7 +453,8 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         // Unused; assigned only so the else branch rejects an unsupported dialect.
         let _dialectConfig: DialectConfig;
 
-        if (databaseOrConfig instanceof Database) {
+        // Not instanceof: that would load every dialect, which `autosql/infer` is there to avoid.
+        if ('getDialectConfig' in databaseOrConfig) {
             dbInstance = databaseOrConfig;
             validatedConfig = validateConfig(dbInstance.getConfig());
             _dialectConfig = dbInstance.getDialectConfig();

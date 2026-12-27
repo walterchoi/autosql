@@ -15,6 +15,11 @@
   new. With 150,000 rows on Postgres, 208 MB of extra memory became 35 MB or less. **A new table
   only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
 - **`preview` includes the tables made by `addNested`**, with their columns, key and DDL. It still writes nothing.
+- **`resumableStagingMaxAgeDays`** drops the staging tables of `sessionKey` streams that nobody came back for. Off by default, because it
+  deletes staged rows: without it, only `abort()` drops them.
+- **`autosql/infer`** gives you type and key inference without loading a database driver, connection code or worker threads.
+- **Two more errors have an `errorCode`:** `AUTOSQL_MISSING_KEY` when no row has part of the table's key, and `AUTOSQL_DATE_ORDER` for a date
+  that could be day first or month first.
 - **A better key suggestion for reports.** The warning that a table has no primary key now suggests the date and every dimension, such as
   `date`, `campaign` and `device`, if they tell the rows of the load apart. It never suggests a measure such as `clicks`. autosql still
   doesn't use such a key by itself, because two sales on one day look the same as a row and its correction.
@@ -40,6 +45,12 @@
   each row was then sent on its own, about 14 ms each: an estimated 12 minutes for 50,000 rows, which now take 6 to 8 seconds.
 - **MySQL: a streamed time with an offset is stored in UTC**, as `autoSQL` does. On a server set to another time zone it could be stored in that zone.
 - **A stream whose merge fails sends its rows again in batches** before trying them one by one, on all three databases.
+- **Postgres and SQL Server: loads work without a `schema` setting.** The second load into any table failed, because autosql looked for the
+  table in a schema named after the database. It now uses the connection's own schema (`dbo` on SQL Server).
+- **Postgres and SQL Server: one key several times in an `autoSQL` load no longer fails it.** The last row wins, as documented and as on
+  MySQL, and the result has a warning. `onDuplicateKey: 'error'` still refuses such a load.
+- **Postgres and SQL Server: history keeps every version when several loads add the same new row at once.** Some were lost.
+  Loads with `addHistory` into one table now take turns for their final step.
 - **Postgres: a stream page can hold more than 65,535 values.** `write()` failed, for example with 10,000 rows of 8 columns.
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
   the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as

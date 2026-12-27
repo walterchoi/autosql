@@ -118,7 +118,7 @@ Two opt-in checks stop a load whose primary key is wrong **before any DDL or wri
 
 | Option | Values | Fails with |
 | --- | --- | --- |
-| `onDuplicateKey` | `'last_wins'` (default, no check) / `'error'` | `DuplicateKeyError` |
+| `onDuplicateKey` | `'last_wins'` (default: the last row is stored, with a warning) / `'error'` | `DuplicateKeyError` |
 | `onNullKey` | `'driver'` (default, the database decides) / `'error'` | `NullKeyError` |
 
 ```ts
@@ -131,6 +131,7 @@ if (!r.success && r.keyError) {
 ```
 
 - **The key checked** is the one the load will upsert on: the live table's key, or the hint / inferred key of a new table. A keyless load has nothing to check. A key column no row carries (a defaulted or auto-increment key) is skipped.
+- Two more codes need no option: `AUTOSQL_MISSING_KEY`, when no row has a value for part of the table's key, and `AUTOSQL_DATE_ORDER`, for a date such as `03/04/2026` that could be day first or month first.
 - **`autoSQL` never throws**, so the typed error arrives on the result: `errorCode` is `AUTOSQL_DUPLICATE_KEY` or `AUTOSQL_NULL_KEY`, `keyError` is the error instance, and `error` is its message. On a stream, `write()` rejects with the error itself (`instanceof DuplicateKeyError`).
 - **Never a value.** The message and the error carry the key **column names and row indexes only**, because a key can be personal data. `rowIndexes` lists every row that shares its key with another row (the first occurrence included), ascending.
 - **Null means** `null`, `undefined`, `''`, and the text `'null'` or `'\N'`, the spellings autosql already reads as NULL. A blank in a non-key column is never an error. The null check runs first, and a blank key is never counted as a duplicate.
@@ -203,3 +204,15 @@ AutoSQL exposes the utilities that power `autoSQL`, usable independently: metada
 - **`parseDatabaseMetaData(rows, dialectConfig?)`** – transforms SQL column descriptions into autosql metadata.
 - **`tableChangesExist(alterTableChanges)`** – whether a proposed diff requires any schema change.
 - **`isMetaDataHeader(obj)`** – type guard for a metadata header shape.
+
+## Inference only: `autosql/infer`
+
+Type and key inference without a database driver, connection code or worker threads:
+
+```ts
+import { getMetaData } from 'autosql/infer';
+
+const columns = await getMetaData({ sqlDialect: 'pgsql' }, rows, ['order_id']);
+```
+
+It also exports `getDataHeaders`, `compareMetaData` and `buildColumnProfile`. It needs Node.js: it isn't made for browsers.

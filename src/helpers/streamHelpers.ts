@@ -37,6 +37,20 @@ export function buildResumableStagingTableName(table: string, prefix: string, se
     return `${prefix}${table}__${RESUMABLE_MARKER}${hash}`;
 }
 
+export function isResumableStreamTable(name: string, table: string, prefix: string): boolean {
+    const start = `${prefix}${table}__${RESUMABLE_MARKER}`;
+    return name.startsWith(start) && /^[0-9a-f]{8}$/.test(name.slice(start.length));
+}
+
+/** `expired` is 1 when the last row is that old. By the database's clock, and 0 for a table without rows, whose age is unknown. */
+export function buildIsStagingExpiredQuery(stagingTable: string, days: number, config: DatabaseConfig): QueryInput {
+    const last = `MAX(${qi(STAGING_STAGED_AT_COLUMN, config.sqlDialect)})`;
+    const limit = config.sqlDialect === 'mysql' ? `CURRENT_TIMESTAMP - INTERVAL ${assertSafeLength(days)} DAY`
+        : config.sqlDialect === 'sqlserver' ? `DATEADD(day, -${assertSafeLength(days)}, SYSUTCDATETIME())`
+        : `CURRENT_TIMESTAMP - INTERVAL '${assertSafeLength(days)} days'`;
+    return { query: `SELECT CASE WHEN ${last} < ${limit} THEN 1 ELSE 0 END AS expired FROM ${refFor(stagingTable, config)}`, params: [] };
+}
+
 /** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
 export function buildStagingColumnsQuery(stagingTable: string, config: DatabaseConfig): QueryInput {
     const schema = config.schema || config.database || '';

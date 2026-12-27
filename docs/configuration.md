@@ -21,7 +21,7 @@ const db = Database.create({
 - `sqlDialect: 'mysql' | 'pgsql' | 'sqlserver'` — **required.**
 - `host?`, `user?`, `password?`, `database?`, `port?: number`
 - `connectionLimit?: number` — max pooled connections, governing insert/introspection concurrency. Defaults to `5`.
-- `schema?: string` — target schema/database namespace. Everything autosql creates (target table, staging tables, history tables, audit tables) is qualified under this.
+- `schema?: string` — target schema/database namespace. Everything autosql creates (target table, staging tables, history tables, audit tables) is qualified under this. Without it: `database` on MySQL, the connection's current schema on Postgres (usually `public`), and `dbo` on SQL Server.
 - `table?: string` — default target table, if you don't pass one per call.
 
 ## Metadata control
@@ -200,6 +200,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 
 - `streamingStagingPrefix?: string` — prefix for per-run stream staging tables. Defaults to `"autosql_stream__"`.
 - `streamMaxRetries?: number` — max per-row widening retry rounds after a bulk merge failure. Defaults to `3`.
+- `resumableStagingMaxAgeDays?: number` — drop the staging table of a `sessionKey` stream once its last row is this many days old. Whole days, 1 or more. Unset by default, so only `abort()` drops them. `openStream` checks other sessions of the same table; never the one it opens, and never a table without rows. **It deletes staged rows**, so allow more time than any run may need before it resumes.
 - `keepOrphanedStagingTables?: boolean` — never drop staging tables left behind by killed loads and streams. Defaults to `false`: those over 24 hours old are dropped by the next load or stream into the same table. Turn it on if a load can run longer than 24 hours.
 
 ## TLS & SSH

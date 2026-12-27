@@ -180,7 +180,7 @@ At merge, a stream keeps **one row per primary key**, the last one staged. That 
 | A source duplicate **inside one `write()` chunk** | one row, the last wins, silently | `write()` rejects with `DuplicateKeyError`; nothing is staged |
 | A source duplicate **split across two `write()` calls** (two cursors, or two chunks) | one row, the last wins, silently | **same, silently.** The check looks inside one chunk only |
 
-This holds on a resumable stream, and in practice on a plain one too (the merge keeps the last row on all three dialects). A one-shot `autoSQL` is different: a source duplicate is **not** deduplicated, so MySQL keeps the last row and Postgres and SQL Server fail the statement.
+This holds on a resumable stream, and in practice on a plain one too (the merge keeps the last row on all three dialects). A one-shot `autoSQL` also keeps the last row, but reports it in `result.warnings`. Before 4.2.0, Postgres and SQL Server failed such a load.
 
 **If you need to know about source duplicates, check each page before you call `write()`.** `onDuplicateKey: 'error'` does this for one chunk. Anything that spans pages (a key that must be unique across the whole sync) is your pipeline's to check, because the stream cannot distinguish it from a legitimate re-send. The behaviours in the table are pinned by `tests/resent-page-vs-source-duplicate-live.test.ts` on MySQL, Postgres and SQL Server, so a change to them is a decision, not a side effect.
 

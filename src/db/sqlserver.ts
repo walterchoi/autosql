@@ -189,6 +189,9 @@ export class SqlServerDatabase extends Database {
         return new this.sql.Transaction(pool);
     }
 
+    // Where CREATE TABLE already puts a table without a schema, whatever the login's own default.
+    public defaultSchema(): Promise<string | undefined> { return Promise.resolve("dbo"); }
+
     public async takesArrays(): Promise<boolean> {
         // OPENJSON needs database compatibility level 130 (SQL Server 2016) or later.
         this.compatibilityLevel ??= this.runQuery({ query: "SELECT compatibility_level AS level FROM sys.databases WHERE database_id = DB_ID()", params: [] })
