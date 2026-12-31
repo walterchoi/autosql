@@ -14,6 +14,7 @@ import { keepManagedColumns } from "../helpers/timestamps";
 import { assertNoKeyCollision } from "./loadStrategy";
 import { writeRunAudit } from "../helpers/runAudit";
 import { appliedChanges, isNullValue } from "../helpers/utilities";
+import { splitForStatements, valueBytes, MYSQL_STATEMENT_BYTES, SQLSERVER_MAX_VALUES_ROWS } from "../helpers/statementSplit";
 import { DEFAULTS } from "../config/defaults";
 import {
     buildCreateStreamStagingTableQuery,
@@ -187,17 +188,29 @@ export class AutoSQLStreamHandle {
             const boundPerRow = this.requireColumns().length + (cursor !== undefined ? 1 : 0) + (recordNulls ? 1 : 0);
             const asArrays = chunk.length > 1 && await this.db.takesArrays()
                 && isPlainTextBatch(chunk.map(row => this.requireColumns().map(c => streamCell(row[c])))) && isPlainTextBatch([[cursor ?? null]]);
-            const cap = config.sqlDialect === 'sqlserver' ? 2000 : config.sqlDialect === 'pgsql' ? 65000 : Infinity;
-            const perStatement = asArrays ? chunk.length : Math.max(1, Math.floor(cap / boundPerRow));
-            for (let i = 0; i < chunk.length; i += perStatement) {
-                const sub = chunk.slice(i, i + perStatement);
-                const insertQ = buildInsertIntoStreamStagingQuery(this.stagingTable, this.requireColumns(), sub, config, cursor, recordNulls, asArrays);
-                // Repeats are harmless here because end() keeps only the last staged row for each key.
-                const replaySafe = this.resumable && !!this.primaryKey?.length && config.insertType !== 'INSERT';
-                const insertResult = await this.db.runTransaction([typeof insertQ === 'string' ? insertQ : { ...insertQ, replaySafe }]);
-                if (!insertResult.success) {
-                    this.failWithCode(`autoSQLStream: failed to write chunk to staging table '${this.stagingTable}': ${insertResult.error ?? "unknown error"}`, insertResult.errorCode);
-                }
+            // Sent as arrays, a page binds one value per column, so no count of rows limits it.
+            const maxRows = asArrays ? Infinity
+                : config.sqlDialect === 'sqlserver'
+                    ? Math.min(SQLSERVER_MAX_VALUES_ROWS, Math.max(1, Math.floor(2000 / boundPerRow)))
+                    : this.db.getMaxRowsPerInsert(boundPerRow);
+            const columns = this.requireColumns();
+            const parts = splitForStatements(chunk, maxRows, config.sqlDialect === 'mysql' ? MYSQL_STATEMENT_BYTES : Infinity,
+                row => {
+                    // The cursor and the list of null columns are bound on the row too.
+                    let bytes = cursor === undefined ? 0 : valueBytes(cursor);
+                    if (recordNulls) bytes += valueBytes(columns.filter(c => row[c] === null));
+                    return columns.reduce((sum, c) => sum + valueBytes(row[c]), bytes);
+                });
+            // Repeats are harmless here because end() keeps only the last staged row for each key.
+            const replaySafe = this.resumable && !!this.primaryKey?.length && config.insertType !== 'INSERT';
+            const inserts = parts.map(part => {
+                const insertQ = buildInsertIntoStreamStagingQuery(this.stagingTable, columns, part, config, cursor, recordNulls, asArrays);
+                return typeof insertQ === 'string' ? insertQ : { ...insertQ, replaySafe };
+            });
+            // One transaction: a chunk, and its cursor, is staged whole or not at all.
+            const insertResult = await this.db.runTransaction(inserts);
+            if (!insertResult.success) {
+                this.failWithCode(`autoSQLStream: failed to write chunk to staging table '${this.stagingTable}': ${insertResult.error ?? "unknown error"}`, insertResult.errorCode);
             }
         });
     }

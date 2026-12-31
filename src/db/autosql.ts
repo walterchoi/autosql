@@ -454,8 +454,9 @@ export class AutoSQLHandler {
 
         const effectiveMetaData = comparedMetaData?.updatedMetaData || metaData;
         const config = this.db.getConfig();
-        // Only a plain INSERT may be split further: an upsert's duplicate handling is per statement.
-        const insertStack = insertType === "INSERT"
+        // Only a plain INSERT is split further than insertStack asks: an upsert's duplicate handling is per
+        // statement. Postgres is the exception, since it refuses more than 65,535 values either way.
+        const insertStack = insertType === "INSERT" || config.sqlDialect === "pgsql"
             ? Math.min(config.insertStack ?? DEFAULTS.insertStack, this.db.getMaxRowsPerInsert(Object.keys(effectiveMetaData).length))
             : config.insertStack;
         const prepared = prepareAbsentFields(data, effectiveMetaData, insertType, config);

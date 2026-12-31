@@ -42,6 +42,15 @@
   `ERR_TLS_CERT_ALTNAME_INVALID`, as on Postgres; it was `HANDSHAKE_SSL_ERROR`.
 
 ### 🐛 Bug fixes
+- **A large page is staged whole or not at all.** When a stream's page needed several statements, each was committed on its
+  own with the cursor on it, so a failure part way recorded a page that was only partly staged. They now share one
+  transaction.
+- **MySQL: a page over `max_allowed_packet` no longer fails a stream.** It is split by size.
+- **SQL Server: a page or a set of rejected rows of more than 1,000 rows no longer fails** on the limit of one `VALUES`
+  list.
+- **Postgres: an upsert with many columns no longer fails** on the 65,535-value limit, which 100 rows of more than 655
+  columns reached.
+- **Rejected rows are written in statements each engine accepts.** Postgres failed above 16,383 of them.
 - **MySQL: streams no longer cut a number at its thousands separator.** `"1,234.5"` sent as text into a decimal column was stored as `1`,
   without an error. **Check numbers with separators that were streamed into MySQL.** `autoSQL` was never affected.
 - **MySQL: streams with `true`/`false` or a time ending in `Z` no longer load row by row.** MySQL refused such text, and

@@ -20,6 +20,11 @@ const ARRAY_INSERT_MIN_ROWS = 300;
 const FETCH_BYTES = 8 * 1024 * 1024;
 
 export class PostgresDatabase extends Database {
+    /** The protocol counts a statement's bound values in 16 bits. */
+    public getMaxRowsPerInsert(columnCount: number): number {
+        return Math.max(1, Math.floor(65_535 / Math.max(1, columnCount)));
+    }
+
     protected readonly builders = { table: PostgresTableQueryBuilder, index: PostgresIndexQueryBuilder, insert: PostgresInsertQueryBuilder };
     private schemaLockConnections: Map<string, PoolClient> = new Map();
 
