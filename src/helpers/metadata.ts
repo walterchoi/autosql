@@ -642,7 +642,10 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             }
 
             // `NOT NULL` may relax to `NULL`, never the reverse.
-            if (newColumn.allowNull && !oldColumn.allowNull) {
+            // Nor for a key, which can't be empty: asking for it fails the whole load, instead of only the rows without a value.
+            if (oldColumn.primary && newColumn.primary && !oldColumn.allowNull) {
+                modifiedColumn.allowNull = false;
+            } else if (newColumn.allowNull && !oldColumn.allowNull) {
                 modifiedColumn.allowNull = true;
                 nullableColumns.push(columnName);
             }

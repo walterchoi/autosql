@@ -2,7 +2,7 @@ import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, QueryResult, MetadataHeader, DataRow } from "../config/types";
-import { getInsertValues, tableChangesExist, throwIfFailedResults, createRowBinder } from "../helpers/utilities";
+import { getInsertValues, isNullValue, tableChangesExist, throwIfFailedResults, createRowBinder } from "../helpers/utilities";
 import { getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { headerForRow } from "../helpers/absentFields";
 import { withKey } from "../helpers/chooseKey";
@@ -10,9 +10,11 @@ import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
 import { splitForStatements, valueBytes, MYSQL_STATEMENT_BYTES, SQLSERVER_MAX_VALUES_ROWS } from "../helpers/statementSplit";
-import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, errorMessage } from "../errors";
+import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, RowsRefusedError, errorMessage } from "../errors";
 
 const FALLBACK_GROUP = 100;
+
+interface RefusedRow { row: DataRow; error: string }
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -48,7 +50,11 @@ export class DegradationPolicy {
             const { inserted } = await this.perRowInsertWithRetry(
                 input.table, input.data, input.metaData, input.insertType ?? config.insertType ?? 'UPDATE', maxRetries,
                 primaryKey.length ? primaryKey : undefined
-            );
+            ).catch((error: unknown) => {
+                // A load can write several tables, and those already written count too.
+                if (error instanceof RowsRefusedError) error.affectedRows += allInsertResults.reduce((sum, r, j) => sum + (r.success && j !== i ? r.affectedRows ?? 0 : 0), 0);
+                throw error;
+            });
             allInsertResults[i] = { ...allInsertResults[i], success: true, affectedRows: inserted, error: undefined };
         }
         return allInsertResults;
@@ -73,13 +79,14 @@ export class DegradationPolicy {
     ): Promise<{ inserted: number; rejected: DataRow[] }> {
         const config = this.db.getConfig();
         let pendingRows = rows;
+        let refused: RefusedRow[] = [];
         let workingMeta = metaData;
         let totalInserted = 0;
         let round = 0;
 
         while (pendingRows.length > 0 && round < maxRetries) {
             round++;
-            const failures: { row: DataRow; error: string }[] = [];
+            const failures: RefusedRow[] = [];
 
             /** Halves a refused group until only the bad rows are left. Each statement stores all of its rows or none. */
             const insert = async (group: DataRow[], header: MetadataHeader): Promise<void> => {
@@ -111,6 +118,7 @@ export class DegradationPolicy {
 
             // Assign before the break, or rows that landed in a fully successful round would be diverted as rejects.
             pendingRows = failures.map(f => f.row);
+            refused = failures;
             if (pendingRows.length === 0) break;
 
             if (round < maxRetries) {
@@ -142,20 +150,33 @@ export class DegradationPolicy {
         if (pendingRows.length > 0) {
             if (config.rejectedRowsTable) {
                 const bootstrap = await this.db.runTransaction(buildBootstrapRejectedRowsQuery(config));
-                const rejQ = this.rejectedRowsQueries(table, pendingRows.map(row => ({ row, error: 'failed after max retries' })));
+                const rejQ = this.rejectedRowsQueries(table, refused);
                 // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
                 const divert = bootstrap.success ? await this.db.runTransaction(rejQ) : bootstrap;
                 if (!divert.success) {
-                    throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
+                    throw this.refusal(`${label}: ${pendingRows.length} row(s) failed to insert AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`, refused, rows.length, primaryKeysOf(workingMeta), totalInserted);
                 }
                 this.noteRejected(pendingRows.length);
                 this.db.warn(`${label}: ${pendingRows.length} row(s) could not be inserted and were written to '${config.rejectedRowsTable}'.`);
             } else {
-                throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert after ${maxRetries} retry round(s). Configure rejectedRowsTable to capture them instead of throwing.`);
+                throw this.refusal(`${label}: ${pendingRows.length} row(s) failed to insert after ${maxRetries} retry round(s).`, refused, rows.length, primaryKeysOf(workingMeta), totalInserted, "Set rejectedRowsTable to keep such rows in a table instead of failing.");
             }
         }
 
         return { inserted: totalInserted, rejected: pendingRows };
+    }
+
+    /** Says what the database answered, and that the other rows are stored: a caller would otherwise take the whole load for lost. */
+    private refusal(what: string, refused: RefusedRow[], sent: number, keys: string[], affectedRows: number, advice = ""): RowsRefusedError {
+        const reasons = [...new Set(refused.map(r => r.error))];
+        const empty = keys.map(key => ({ key, rows: refused.filter(({ row }) => isNullValue(row[key], this.db.getConfig())).length })).filter(({ rows }) => rows > 0);
+        return new RowsRefusedError([
+            what,
+            `The other ${sent - refused.length} are stored.`,
+            `The database's reason: ${reasons.slice(0, 3).join(" | ")}${reasons.length > 3 ? ` | and ${reasons.length - 3} more` : ""}.`,
+            ...empty.map(({ key, rows }) => `"${key}" is part of the key, but empty in ${rows} of them. Text listed in nullValues, such as '', counts as empty.`),
+            advice,
+        ].filter(Boolean).join(" "), refused.length, affectedRows);
     }
 
     /** As many INSERTs as the engine's limits ask for, to run in one transaction. */
@@ -183,27 +204,27 @@ export class DegradationPolicy {
 
         const bindKey = createRowBinder(Object.fromEntries(pkCols.map(pk => [pk, header[pk]])), dialectConfig, config, true);
         let inserted = 0;
-        const rejected: DataRow[] = [];
+        const rejected: RefusedRow[] = [];
         for (const row of input.data) {
             const keyValues = bindKey(row);
             const pkFilter: DataRow = Object.fromEntries(pkCols.map((pk, i) => [pk, keyValues[i]]));
             const result = await this.db.runTransaction(buildMergeGroup(this.db, input, historyInput, pkFilter));
             this.throwIfFinal([{ ...result, table: input.table }]);
             if (result.success) inserted += 1; // history rows aren't counted
-            else rejected.push(row);
+            else rejected.push({ row, error: result.error ?? 'unknown error' });
         }
 
         if (rejected.length) {
             if (!config.rejectedRowsTable) {
-                throw new Error(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' and rejectedRowsTable is not configured.`);
+                throw this.refusal(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' and rejectedRowsTable is not configured.`, rejected, input.data.length, pkCols, inserted);
             }
             const bootstrap = await this.db.runTransaction(buildBootstrapRejectedRowsQuery(config));
             const divert = bootstrap.success
-                ? await this.db.runTransaction(this.rejectedRowsQueries(input.table, rejected.map(row => ({ row, error: 'failed to merge after per-row retry' }))))
+                ? await this.db.runTransaction(this.rejectedRowsQueries(input.table, rejected))
                 : bootstrap;
             // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
             if (!divert.success) {
-                throw new Error(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
+                throw this.refusal(`autoSQL: ${rejected.length} row(s) failed to merge into '${input.table}' AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`, rejected, input.data.length, pkCols, inserted);
             }
             this.noteRejected(rejected.length);
             this.db.warn(`autoSQL: ${rejected.length} row(s) could not be merged into '${input.table}' and were written to '${config.rejectedRowsTable}'.`);

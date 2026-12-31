@@ -65,6 +65,23 @@ export class DateOrderError extends Error {
     }
 }
 
+/** Some rows couldn't be stored, and there was nowhere else to put them. **The other rows are stored.** */
+export class RowsRefusedError extends Error {
+    readonly code = 'AUTOSQL_ROWS_REFUSED';
+    /** `affectedRows`: counted by the database, as for a load that succeeds. */
+    constructor(message: string, readonly refusedRows: number, public affectedRows: number) {
+        super(message);
+        this.name = 'RowsRefusedError';
+    }
+}
+
+/** What a failed load did store. */
+export function savedBeforeFailure(error: unknown): { affectedRows: number; refusedRows?: number } {
+    if (error instanceof RowsRefusedError) return { affectedRows: error.affectedRows, refusedRows: error.refusedRows };
+    const { affectedRows } = (error ?? {}) as { affectedRows?: unknown };
+    return { affectedRows: typeof affectedRows === "number" ? affectedRows : 0 };
+}
+
 /** Another writer holds the lock for this table. Retry, or raise `schemaLockTimeout`. */
 export class SchemaLockTimeoutError extends Error {
     constructor(message: string) {
