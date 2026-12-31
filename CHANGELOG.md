@@ -1,3 +1,18 @@
+## [4.2.1] - Unreleased
+
+### 🐛 Bug fixes
+- **A load that could store only some of its rows says so.** A stream, or `autoSQL` with `useStagingInsert: false`, stores the good rows when the database refuses
+  others. It then failed without an `errorCode`, and `affectedRows` was 0. Now `errorCode` is `AUTOSQL_ROWS_REFUSED`, `refusedRows` counts the rows that aren't
+  stored, `affectedRows` counts the stored ones, and `error` has the database's reason. It also points out an empty key column, which is easy to miss:
+  text such as `''` counts as empty unless you change `nullValues`.
+- **An empty value in a key column refuses only its own row in a stream.** On Postgres, MySQL and SQL Server the whole load failed, because autosql tried to make the
+  key column optional, which they don't allow. MariaDB already worked this way.
+- **`affectedRows` counts the tables that were saved** when a load writes several, for example with `addNested`, and one of them fails.
+- **`rejectedRowsTable` keeps the database's reason** for each row, instead of "failed after max retries".
+
+### 🔧 Maintenance
+- `js-yaml` 4.3.3 in the test tools, for GHSA-2xrw-5p2q-h55j. The published package never contained it.
+
 ## [4.2.0] - 2026-12-31
 
 ### ✨ New

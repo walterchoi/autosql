@@ -1118,7 +1118,8 @@ export function normalizeResultKeys(row: DataRow): DataRow {
     );
 }
 
-export function throwIfFailedResults(results: QueryResult[], action = "operation") {
+/** `stored`: each result is a target table of its own, so those that succeeded are saved although this throws. */
+export function throwIfFailedResults(results: QueryResult[], action = "operation", stored = false) {
     const failed = results.filter(r => !r.success);
 
     if (failed.length > 0) {
@@ -1128,7 +1129,8 @@ export function throwIfFailedResults(results: QueryResult[], action = "operation
           .join("\n");
 
       // Lets a top-level catch report the driver error code as QueryResult.errorCode.
-      const err = new Error(message) as Error & { code?: string };
+      const affectedRows = stored ? results.reduce((sum, r) => sum + (r.success ? r.affectedRows ?? 0 : 0), 0) : 0;
+      const err = Object.assign(new Error(message) as Error & { code?: string }, { affectedRows });
       const withCode = failed.find(r => r.errorCode === COMMIT_UNKNOWN) ?? failed.find(r => r.errorCode);
       if (withCode?.errorCode) err.code = withCode.errorCode;
       throw err;

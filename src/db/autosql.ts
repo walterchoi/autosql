@@ -8,7 +8,7 @@ import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryRe
 import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey, withoutRepeatedKeys } from "../helpers/keyValidation";
-import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage } from "../errors";
+import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage, savedBeforeFailure } from "../errors";
 import { resolveDatasetSeparators } from "../helpers/numberFormat";
 import { writeRunAudit } from "../helpers/runAudit";
 import { HistoryCoordinator } from "./historyCoordinator";
@@ -717,7 +717,8 @@ export class AutoSQLHandler {
             return this.degradation.applyPerRowFallback(insertInput, allInsertResults, "batch insert");
         }
 
-        throwIfFailedResults(allInsertResults, "data insert queries")
+        // Also used to fill staging, whose rows aren't stored yet.
+        throwIfFailedResults(allInsertResults, "data insert queries", options?.perRowFallback === true)
 
         return allInsertResults;
     }
@@ -938,9 +939,10 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
-            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, errorCode });
+            const saved = savedBeforeFailure(error);
+            await writeRunAudit(this.db, { table, success: false, rows: data.length, affectedRows: saved.affectedRows, durationMs, rowsPerSecond: 0, staged: !!config.useStagingInsert, bulkLoad: !!config.bulkLoad, errorCode });
             const keyError = error instanceof DuplicateKeyError || error instanceof NullKeyError ? error : undefined;
-            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: errorMessage(error), errorCode, ...(keyError && { keyError }) };
+            return { start, end, duration: durationMs, ...saved, success: false, error: errorMessage(error), errorCode, ...(keyError && { keyError }) };
         }
       })));
     }
@@ -1110,9 +1112,12 @@ export class AutoSQLHandler {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
+            const saved = savedBeforeFailure(error);
+            totalAffectedRows += saved.affectedRows;
             await writeRunAudit(this.db, { table, success: false, rows: totalRows, affectedRows: totalAffectedRows, durationMs, rowsPerSecond: 0, staged: !!this.db.getConfig().useStagingInsert, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
             // Earlier chunks are already committed.
             return {
+                ...saved,
                 start,
                 end,
                 duration: durationMs,

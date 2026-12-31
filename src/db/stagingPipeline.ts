@@ -342,7 +342,7 @@ export class StagingPipeline {
             return this.handler['degradation'].applyPerRowFallback(insertInput, allInsertResults, "staged merge");
         }
 
-        throwIfFailedResults(allInsertResults, 'insert from staging table queries')
+        throwIfFailedResults(allInsertResults, 'insert from staging table queries', true)
         return allInsertResults
     }
 
@@ -359,7 +359,7 @@ export class StagingPipeline {
         this.handler['degradation'].throwIfFinal(allResults);
         // Nothing to divert to: the failed table's transaction already rolled back, so surface it.
         if (!(options?.perRowFallback && this.db.getConfig().rejectedRowsTable)) {
-            throwIfFailedResults(allResults, 'insert from staging table queries');
+            throwIfFailedResults(allResults, 'insert from staging table queries', true);
             return allResults;
         }
 

@@ -399,6 +399,8 @@ export interface QueryResult {
     warnings?: string[];
     /** Loads only: rows written to `rejectedRowsTable` instead of the target. */
     rejectedRows?: number;
+    /** Failed loads only, with `errorCode` `AUTOSQL_ROWS_REFUSED`: rows that aren't stored anywhere. The others are, and `affectedRows` counts them. */
+    refusedRows?: number;
     /** Loads only: rows not added because a table without a primary key already had them. */
     repeatedRows?: number;
     /** Loads only: who chose the primary key. */

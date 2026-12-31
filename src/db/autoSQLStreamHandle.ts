@@ -1,5 +1,5 @@
 import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
-import { errorMessage } from "../errors";
+import { errorMessage, savedBeforeFailure } from "../errors";
 import type { Database } from "./database";
 import { StagedSample, buildCountStagedKeysQuery, canSample } from '../helpers/stagedSample';
 import { driverErrorCode, isPlainTextBatch } from "./database";
@@ -375,8 +375,9 @@ export class AutoSQLStreamHandle {
             const durationMs = end.getTime() - start.getTime();
             const errorCode = driverErrorCode(error);
             // The failure may precede the staging read, so the row count is unknown.
-            await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: 0, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
-            return { start, end, duration: durationMs, affectedRows: 0, success: false, error: errorMessage(error), errorCode };
+            const saved = savedBeforeFailure(error);
+            await writeRunAudit(this.db, { table: this.table, success: false, rows: 0, affectedRows: saved.affectedRows, durationMs, rowsPerSecond: 0, staged: true, bulkLoad: !!this.db.getConfig().bulkLoad, errorCode });
+            return { start, end, duration: durationMs, ...saved, success: false, error: errorMessage(error), errorCode };
         } finally {
             // The failure may be transient, and dropping would lose rows staged by earlier runs.
             const keepForResume = this.resumable && !promoted;
