@@ -31,7 +31,9 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
             if (config.sqlDialect === "sqlserver") await db.runQuery(db.getCreateSchemaQuery("test_schema"));
             await drop();
         });
-        afterEach(drop);
+        // Put back here too: a test that fails part way must not leave statements breaking for the next.
+        let restore = () => {};
+        afterEach(async () => { restore(); await drop(); });
         afterAll(async () => { await db.closeConnection(); });
 
         const count = async (table: string) => {
@@ -81,7 +83,8 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
                 typeof q !== "string" && /^INSERT INTO .*autosql_stream__/.test(q.query) && ++seen === nth
                     ? { ...q, query: `${q.query} nonsense` }
                     : q));
-            return () => { db.runTransaction = run; };
+            restore = () => { db.runTransaction = run; };
+            return restore;
         };
 
         // Enough rows for at least five statements on each engine.
