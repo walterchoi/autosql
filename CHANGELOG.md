@@ -1,4 +1,4 @@
-## [4.2.1] - Unreleased
+## [4.2.1] - 2026-12-31
 
 ### 🐛 Bug fixes
 - **A load that could store only some of its rows says so.** A stream, or `autoSQL` with `useStagingInsert: false`, stores the good rows when the database refuses
