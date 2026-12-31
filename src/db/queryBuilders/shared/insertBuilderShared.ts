@@ -76,6 +76,8 @@ export function flattenInsertParams(rows: DataRow[], header: MetadataHeader, cfg
 export interface HistoryHooks {
     // Must be NULL-safe: a change to or from NULL counts as a difference.
     colDiff: (t1Col: string, t2Col: string) => string;
+    /** For a JSON column, where the database has no way to compare the type itself. */
+    comparableJson?: (column: string) => string;
     /** The current time, or just after `last` (which can be null) if that isn't earlier: the time is part of the history key. */
     now: (fractionDigits: number | undefined, last: string) => string;
     /** False if `now` doesn't need `last`. */
@@ -102,7 +104,11 @@ export function buildHistoryQuery(dialect: supportedDialects, resolved: Resolved
     const valuesCols = filteredCols.map(col => q(col)).join(", ");
     const selectCols = filteredCols.map(col => `${t1}.${q(col)}`).join(", ");
     const joinCondition = primaryKeys.map(pk => `${t1}.${q(pk)} = ${t2}.${q(pk)}`).join(" AND ");
-    const diffCondition = nonPrimaryCols.map(col => hooks.colDiff(`${t1}.${q(col)}`, `${t2}.${q(col)}`)).join(" OR ") || "1 = 0";
+    const cell = (alias: string, col: string) => {
+        const column = `${alias}.${q(col)}`;
+        return header[col].type === "json" && hooks.comparableJson ? hooks.comparableJson(column) : column;
+    };
+    const diffCondition = nonPrimaryCols.map(col => hooks.colDiff(cell(t1, col), cell(t2, col))).join(" OR ") || "1 = 0";
 
     const params: unknown[] = [];
     const pkFilterClause = (alias: string) => pkFilter

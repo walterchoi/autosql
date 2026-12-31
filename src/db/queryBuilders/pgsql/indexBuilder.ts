@@ -62,7 +62,7 @@ export const PostgresIndexQueryBuilder = {
         return getAddPrimaryKeyQuery("pgsql", table, primaryKeys, schema);
     },
 
-    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string): QueryInput {
+    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string, unique = true): QueryInput {
         // relname isn't schema-qualified: without the pg_namespace join, a same-named table in another schema matches.
         let query = `
             SELECT i.relname AS index_name, array_to_string(array_agg(a.attname), ', ') AS columns
@@ -72,7 +72,7 @@ export const PostgresIndexQueryBuilder = {
             JOIN pg_namespace n ON n.oid = t.relnamespace
             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
             WHERE t.relname = $1
-            AND ix.indisunique = true AND NOT ix.indisprimary
+            AND ix.indisunique = ${unique ? "true" : "false"} AND NOT ix.indisprimary
         `;
 
         const params = [table];

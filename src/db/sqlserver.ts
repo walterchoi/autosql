@@ -1,6 +1,9 @@
 import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import crypto from "crypto";
+import { once } from "events";
+import type { Socket } from "net";
 import { Database, asQuery, isPlainTextBatch } from "./database";
+import type { ServerLimits } from "../helpers/queryStream";
 import type { AlterPlan, ArrayInsertBuilder } from "./database";
 import type { MssqlModule, MssqlPool, MssqlTransaction } from "./mssqlTypes";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
@@ -80,10 +83,13 @@ export class SqlServerDatabase extends Database {
             password: this.config.password,
             database: this.config.database,
             ...(this.config.connectTimeoutMs !== undefined ? { connectionTimeout: this.config.connectTimeoutMs } : {}),
+            // The driver's default stops any statement after 15 seconds. The other two databases have no limit.
+            requestTimeout: 0,
             pool: { max: this.config.connectionLimit || 5, min: 0, idleTimeoutMillis: 30000 },
             options: {
                 ...sslOptions,
                 enableArithAbort: true,
+                ...(this.config.dialAddress ? { connector: () => this.dialled() } : {}),
             },
         });
         pool.on("error", this.ignoreLostConnection);
@@ -94,6 +100,18 @@ export class SqlServerDatabase extends Database {
             throw this.normalizeError(error);
         }
         this.connection = pool;
+    }
+
+    /** tedious waits for a connected socket, and doesn't close one that is still connecting when its time runs out. */
+    private async dialled(): Promise<Socket> {
+        const socket = this.dial(1433);
+        const timer = setTimeout(() => { socket.destroy(new Error("connect timeout")); }, this.config.connectTimeoutMs ?? 15000);
+        try {
+            await once(socket, "connect");
+            return socket;
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** Omitting `ssl` means no forced TLS and a trusted self-signed cert, the local-dev default.
@@ -172,12 +190,18 @@ export class SqlServerDatabase extends Database {
         return new this.sql.Transaction(pool);
     }
 
-    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
-        if (rowCount < ARRAY_INSERT_MIN_ROWS) return null;
+    // Where CREATE TABLE already puts a table without a schema, whatever the login's own default.
+    public defaultSchema(): Promise<string | undefined> { return Promise.resolve("dbo"); }
+
+    public async takesArrays(): Promise<boolean> {
         // OPENJSON needs database compatibility level 130 (SQL Server 2016) or later.
         this.compatibilityLevel ??= this.runQuery({ query: "SELECT compatibility_level AS level FROM sys.databases WHERE database_id = DB_ID()", params: [] })
             .then(r => Number(r.results?.[0]?.level ?? 0));
-        if (await this.compatibilityLevel < 130) return null;
+        return await this.compatibilityLevel >= 130;
+    }
+
+    public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
+        if (rowCount < ARRAY_INSERT_MIN_ROWS || !await this.takesArrays()) return null;
         const schema = this.getConfig().schema;
         const target = qualify(table, "sqlserver", schema);
         const head = `INSERT INTO ${target} (${columns.map(c => escapeIdentifier(c, "sqlserver")).join(", ")}) SELECT ${columns.map((_, i) => `c${i}`).join(", ")} FROM OPENJSON(@p0) WITH (`;
@@ -211,6 +235,7 @@ export class SqlServerDatabase extends Database {
     }
 
     private running = new WeakMap<object, { cancel: () => void }>();
+    private reading = new WeakMap<object, Promise<void>>();
 
     // mssql refuses to roll back while a request runs, so that has to be cancelled first.
     protected interrupt(client: MssqlTransaction): void { this.running.get(client)?.cancel(); }
@@ -290,7 +315,7 @@ export class SqlServerDatabase extends Database {
         const { query, params = [] } = asQuery(queryOrParams);
 
         const request = client ? new this.sql.Request(client) : pool.request();
-        if (client) this.running.set(client, request as unknown as { cancel: () => void });
+        if (client) this.running.set(client, request);
         // By default a string is declared at its own length, so each batch would recompile; one fixed width reuses the plan.
         params.forEach((value: unknown, i: number) => {
             if (value === null || value === undefined || (typeof value === "string" && value.length <= 4000)) {
@@ -312,6 +337,38 @@ export class SqlServerDatabase extends Database {
         } catch (error) {
             throw this.normalizeError(error);
         }
+    }
+
+    /** SQL Server has no read-only transactions. */
+    protected startReadOnly(client: MssqlTransaction): Promise<void> { return this.begin(client); }
+
+    protected async setServerLimits(client: MssqlTransaction, { lockTimeoutMs = -1 }: ServerLimits): Promise<() => Promise<void>> {
+        const { rows: [{ before }] } = await this.executeQuery("SELECT @@LOCK_TIMEOUT AS before", client);
+        const set = async (ms: number) => { await this.executeQuery(`SET LOCK_TIMEOUT ${ms}`, client); };
+        await set(lockTimeoutMs);
+        return () => set(Number(before));
+    }
+
+    protected async *readRows(client: MssqlTransaction, { query, params = [] }: QueryWithParams): AsyncGenerator<DataRow, void, undefined> {
+        const request = new this.sql.Request(client);
+        params.forEach((value: unknown, i) => { request.input(`p${i}`, value); });
+        const done = new Promise<void>(resolve => { request.on("done", () => { resolve(); }); });
+        this.reading.set(client, done);
+        this.running.set(client, request);
+        const rows = request.toReadableStream({ highWaterMark: 100 });
+        // Errors arrive on the stream.
+        void (params.length > 0 ? request.query(query) : request.batch(query)).catch(() => undefined);
+        try {
+            yield* rows;
+        } catch (error) {
+            throw this.normalizeError(error);
+        }
+    }
+
+    /** The connection takes no ROLLBACK until the cancelled request is over. */
+    protected async discardRead(client: MssqlTransaction): Promise<void> {
+        this.interrupt(client);
+        await Promise.race([this.reading.get(client), new Promise((_, reject) => { setTimeout(() => { reject(new Error("The query did not stop.")); }, 5000).unref(); })]);
     }
 
     private getLockResource(table: string): string {

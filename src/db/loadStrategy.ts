@@ -8,6 +8,7 @@ import { buildKeyCollisionQuery } from "../helpers/keyCollision";
 import { getTempTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { prepareAbsentFields } from "../helpers/absentFields";
+import { withoutRepeatedKeys } from "../helpers/keyValidation";
 import { findRepeatColumn } from "../helpers/repeatedRows";
 import { createLoadStagingPrefix } from "../helpers/stagingNames";
 
@@ -44,8 +45,15 @@ export class RowStoreLoadStrategy implements LoadStrategy {
         private history: HistoryCoordinator,
     ) {}
 
-    async load(ctx: LoadContext): Promise<QueryResult[]> {
+    private withoutRepeatedKeys(sent: InsertInput): InsertInput {
+        const { input, keyColumns } = withoutRepeatedKeys(sent, this.db.getDialectConfig(), this.db.getConfig());
+        if (input !== sent) this.db.warn(`${sent.data.length - input.data.length} row(s) for '${sent.table}' have the same ${keyColumns.join(" + ")} as a later row in this load, which replaces them. To refuse such a load, set onDuplicateKey: 'error'.`);
+        return input;
+    }
+
+    async load(context: LoadContext): Promise<QueryResult[]> {
         const config = this.db.getConfig();
+        const ctx = { ...context, insertInput: context.insertInput.map(input => this.withoutRepeatedKeys(input)) };
         if (!config.useStagingInsert) return this.handler['insertData'](ctx.insertInput, { perRowFallback: true });
 
         // One prefix for the whole load, so its split and nested tables are covered too.

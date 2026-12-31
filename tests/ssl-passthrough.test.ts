@@ -1,4 +1,4 @@
-// mysql2 rejects `ssl: true`, so it must become `{}`; pg takes `true` as is (SDH-598).
+// mysql2 rejects `ssl: true`, so it must become an object; pg takes `true` as is (SDH-598).
 
 jest.mock("mysql2/promise", () => ({ createPool: jest.fn(() => ({ pool: { config: {} } })) }));
 jest.mock("pg", () => ({ Pool: jest.fn(() => ({ options: {}, on: jest.fn() })) }));
@@ -25,13 +25,13 @@ const poolCfgPg = async (ssl?: any) => {
 };
 
 describe("ssl passthrough", () => {
-    describe("MySQL (mysql2 rejects ssl:true → normalise to {})", () => {
-        test("ssl:true → ssl:{}", async () => {
-            expect((await poolCfgMysql(true)).ssl).toEqual({});
+    describe("MySQL (mysql2 rejects ssl:true, and only checks the host name if asked)", () => {
+        test("ssl:true → an object that checks the host name", async () => {
+            expect((await poolCfgMysql(true)).ssl).toEqual({ verifyIdentity: true });
         });
-        test("ssl object is passed through as-is", async () => {
+        test("ssl object is passed through, plus the host name check", async () => {
             const ssl = { ca: "PEM", rejectUnauthorized: true, servername: "db.example.com" };
-            expect((await poolCfgMysql(ssl)).ssl).toEqual(ssl);
+            expect((await poolCfgMysql(ssl)).ssl).toEqual({ ...ssl, verifyIdentity: true });
         });
         test("omitted → no ssl key (back-compat)", async () => {
             expect("ssl" in (await poolCfgMysql(undefined))).toBe(false);

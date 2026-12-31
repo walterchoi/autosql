@@ -20,7 +20,8 @@ export interface QueryBuilders {
         getDropPrimaryKeyQuery(table: string, schema?: string): QueryInput;
         getDropUniqueConstraintQuery(table: string, indexName: string, schema?: string): QueryInput;
         getAddPrimaryKeyQuery(table: string, primaryKeys: string[], schema?: string): QueryInput;
-        getUniqueIndexesQuery(table: string, columnName?: string, schema?: string): QueryInput;
+        /** `unique: false` lists the plain indexes instead. */
+        getUniqueIndexesQuery(table: string, columnName?: string, schema?: string, unique?: boolean): QueryInput;
         generateConstraintConflictBreakdownQuery(table: string, structure: { uniques: Record<string, string[]>; primary: string[] }, schema?: string, stagingPrefix?: string): QueryInput;
     };
     insert: {

@@ -83,10 +83,10 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         await drop("daily_ads2");
         const first = ok(await db.autoSQL("daily_ads2", ads(0)));
         expect(first.keySource).toBe("none");
-        expect(first.warnings.join()).toMatch(/no primary key[\s\S]*pass primaryKey: \["campaign","date"\]|no primary key[\s\S]*pass primaryKey: \["date","campaign"\]/);
+        expect(first.warnings.join()).toMatch(/no primary key[\s\S]*pass primaryKey: \["date","campaign","channel"\]/);
         const keyed = await connect({ updatePrimaryKey: true });
-        ok(await keyed.autoSQL("daily_ads2", ads(100), undefined, ["date", "campaign"]));
-        expect(await key("daily_ads2")).toBe("campaign+date");
+        ok(await keyed.autoSQL("daily_ads2", ads(100), undefined, ["date", "campaign", "channel"]));
+        expect(await key("daily_ads2")).toBe("campaign+channel+date");
         expect((await stored("daily_ads2")).map(r => Number(r.clicks)).sort((a, b) => a - b)).toEqual(ads(100).map(r => r.clicks).sort((a: number, b: number) => a - b));
     });
     test("a key passed without updatePrimaryKey adds rows and says so", async () => {
@@ -188,16 +188,15 @@ export const keyDesignSuite = (config: DatabaseConfig) => describe(`choosing a k
         await drop("sales", "sales_items");
         const n = await connect({ addNested: true, nestedTables: ["sales_items"] });
         const load = (id: (i: number) => number, from: number) => rows(20, i => ({ account_id: i % 2, sale_id: id(i), items: [{ sku: `k${(i + from) % 4}`, qty: 1 }] }));
-        const restarting = (i: number) => Math.floor(i / 2);
-        ok(await n.autoSQL("sales", load(restarting, 0)));
-        ok(await n.autoSQL("sales", load(restarting, 1)));
-        expect((await stored("sales_items")).length).toBe(40);
-
-        // Known gap, as before 4.0: with one item per sale in the first load, a sale id that is unique alone is taken for the key.
-        await drop("sales", "sales_items");
-        ok(await n.autoSQL("sales", load(i => i, 0)));
-        ok(await n.autoSQL("sales", load(i => i, 1)));
-        expect((await stored("sales_items")).length).toBe(20);
+        // Sale ids that restart for each account, and ones that are unique alone.
+        for (const id of [(i: number) => Math.floor(i / 2), (i: number) => i]) {
+            await drop("sales", "sales_items");
+            ok(await n.autoSQL("sales", load(id, 0)));
+            ok(await n.autoSQL("sales", load(id, 1)));
+            expect(await key("sales_items")).toBe((await key("sales")).split("+").concat("autosql_position").sort().join("+"));
+            const items = await stored("sales_items");
+            expect(items.map(r => r.sku).sort()).toEqual(load(id, 1).map(r => r.items[0].sku as string).sort());
+        }
     });
     test("adding the key after a correction was stored twice fails and changes nothing", async () => {
         await drop("daily_ads4");

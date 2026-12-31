@@ -1,7 +1,7 @@
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
 import type { InsertInput, QueryResult, QueryInput, AlterTableChanges, MetadataHeader } from "../config/types";
-import { getTempTableName, createRowBinder, splitInsertData, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
+import { getTempTableName, createRowBinder, throwIfFailedResults, normalizeResultKeys, getTrueTableName } from "../helpers/utilities";
 import { DEFAULTS } from "../config/defaults";
 import { COMMIT_UNKNOWN } from "../errors";
 import { driverErrorCode } from "./database";
@@ -9,6 +9,9 @@ import { ABSENT_MARKER, markAbsentFields } from "../helpers/absentFields";
 import { buildAddAbsentMarkerQuery, buildMergeGroup } from "../helpers/mergeGroup";
 import { isExpiredLoadStagingTable } from "../helpers/stagingNames";
 import { insertColumns, primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
+
+/** Arrays have no parameter cap to stay under, and larger statements than this were no faster. */
+const ARRAY_INSERT_ROWS = 1000;
 
 /** Holds the handler because table configuration and direct insert are worker-dispatched. */
 export class StagingPipeline {
@@ -87,7 +90,10 @@ export class StagingPipeline {
         if (!build) return null;
         const bindRow = createRowBinder(header, this.db.getDialectConfig(), config, true);
         const queries: QueryInput[] = [];
-        for (const chunk of splitInsertData(input.data, config)) {
+        const stack = config.insertStack ?? DEFAULTS.insertStack;
+        const rowsPerStatement = stack < DEFAULTS.insertStack ? stack : Math.max(stack, ARRAY_INSERT_ROWS);
+        for (let i = 0; i < input.data.length; i += rowsPerStatement) {
+            const chunk = input.data.slice(i, i + rowsPerStatement);
             const query = build(chunk.map(bindRow));
             if (!query) return null;
             queries.push(query);

@@ -34,6 +34,7 @@ async function* makeChunks(chunks: Record<string, any>[][]): AsyncIterable<Recor
 function buildMockDb(overrides: Partial<Database> = {}): Database {
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
+        defaultSchema: async () => undefined,
         runWithSeparators: (_sep: any, fn: any) => fn(),
         runWithDateOrders: (_orders: any, fn: any) => fn(),
         runWithSignal: (_signal: any, fn: any) => fn(),
@@ -74,7 +75,7 @@ describe("autoSQLChunked — basic flow (useStagingInsert: false)", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
     });
@@ -218,7 +219,7 @@ describe("autoSQLChunked — advisory lock sequencing", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
     });
@@ -264,7 +265,7 @@ describe("autoSQLChunked — lock skipped when useSchemaLock: false", () => {
         (handler as any).prepareInsertData = jest.fn().mockResolvedValue([
             makeInsertInput("users", [{ id: 1 }])
         ]);
-        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue([]);
+        (handler as any).extractNestedInputs = jest.fn().mockResolvedValue({ nestedInputs: [], lengths: [] });
         (handler as any).configureTables = jest.fn().mockResolvedValue([OK]);
         (handler as any).insertData = jest.fn().mockResolvedValue([OK]);
 

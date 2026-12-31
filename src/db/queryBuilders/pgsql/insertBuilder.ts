@@ -15,5 +15,6 @@ export function upsertTail(_table: string, columns: string[], header: MetadataHe
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const PostgresInsertQueryBuilder = insertBuilderWithTail("pgsql", upsertTail, {
     colDiff: (a, b) => `${a} IS DISTINCT FROM ${b}`,
+    comparableJson: (column) => `${column}::jsonb`,
     now: (_digits, last) => `GREATEST(CURRENT_TIMESTAMP, ${last} + INTERVAL '1 microsecond')`,
 });

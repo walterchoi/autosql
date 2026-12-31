@@ -60,6 +60,17 @@ export interface OpenStreamOptions {
   onDuplicateKey?: 'last_wins' | 'error';
   /** Checked per `write()` chunk against the declared `primaryKey`; does nothing without one. */
   onNullKey?: 'driver' | 'error';
+  /** Types for columns you already know, such as text for a code with leading zeros. The rest are inferred, and so is what you
+   * leave out of a column, such as `allowNull`. A column that no row has is not added. */
+  assumeSchema?: MetadataHeader;
+}
+
+/** `dropped: false` means the staged rows are still there, and the next stream with this `sessionKey` takes them up again. */
+export interface AbortResult {
+  dropped: boolean;
+  stagingTable: string;
+  error?: string;
+  errorCode?: string;
 }
 
 export interface TablePreview {
@@ -105,6 +116,9 @@ export interface AlterTableChanges {
 export interface DatabaseConfig {
       sqlDialect: supportedDialects;
       host?: string;
+      /** Connect to this IP address instead of looking up `host`, which stays the name for TLS. For an address you have already
+       * checked, so that a second lookup can't lead somewhere else. */
+      dialAddress?: string;
       user?: string;
       password?: string;
       database?: string;
@@ -264,6 +278,8 @@ export interface DatabaseConfig {
       rejectedRowsSchema?: string;
       /** Default false: leftovers over 24 hours old are dropped by the next load or stream into the same table. */
       keepOrphanedStagingTables?: boolean;
+      /** Drop the staging table of a `sessionKey` stream when its last row is this many days old. Unset: only `abort()` drops it. */
+      resumableStagingMaxAgeDays?: number;
 
       /** Default `"temp_staging__"`. */
       stagingPrefix?: string;
@@ -287,7 +303,7 @@ export interface DatabaseConfig {
         key?: string;
         rejectUnauthorized?: boolean;
         servername?: string;
-        /** MySQL only: also checks that the certificate belongs to `host`. `mysql2` doesn't unless asked; the others always do. */
+        /** MySQL only, default `true`: checks that the certificate belongs to `host`. The other databases always do. */
         verifyIdentity?: boolean;
       };
       /** MySQL only. Lets `caching_sha2_password` log in without TLS on `mysql2` 3.26+. Prefer `ssl`; see docs/security.md. */

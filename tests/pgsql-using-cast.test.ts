@@ -12,7 +12,7 @@ describe("Postgres USING cast uses server type tokens, not local ones (A12)", ()
     test("text -> numeric and the default cast translate the target type", () => {
         expect(getUsingClause("c", "varchar", "double")).toBe(`NULLIF("c", '')::double precision`);
         // A binary source has no specific branch, so datetime falls to the default cast.
-        expect(getUsingClause("c", "binary", "datetime")).toBe(`NULLIF("c", '')::timestamp without time zone`);
+        expect(getUsingClause("c", "binary", "datetime")).toBe(`"c"::timestamp without time zone`);
     });
 });
 

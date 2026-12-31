@@ -22,6 +22,7 @@ export type {
     SSHKeys,
     AutoSQLOptions,
     OpenStreamOptions,
+    AbortResult,
     AutoSQLPreview,
     TablePreview,
     KeySource,
@@ -29,5 +30,6 @@ export type {
 } from "./config/types";
 
 export { getSchemaAt, detectSchemaDrift, computeChecksum } from "./helpers/schemaHistory";
-export { SchemaDriftError, LoadAbortedError, KeyCollisionError, ConnectTimeoutError } from "./errors";
+export { SchemaDriftError, MissingKeyError, DateOrderError, LoadAbortedError, KeyCollisionError, ConnectTimeoutError, QueryAbortedError } from "./errors";
 export type { AutoSQLStreamHandle } from "./db/autosql";
+export type { QueryStream, QueryStreamOptions, PgReadSettings } from "./helpers/queryStream";

@@ -4,7 +4,8 @@ import { escapeIdentifier, escapeLiteral, assertSafeLength, placeholder, qualify
 import { MYSQL_CONFIG } from '../db/config/mysqlConfig';
 import { PGSQL_CONFIG } from '../db/config/pgsqlConfig';
 import { SQL_SERVER_CONFIG } from '../db/config/sqlServerConfig';
-import { NULL_VALUES, sqlize } from './utilities';
+import { isNumeric } from '../config/groupings';
+import { NULL_VALUES, isNullValue, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
 import { isKeyedUpsert, primaryKeysOf } from '../db/queryBuilders/shared/insertBuilderShared';
@@ -34,6 +35,20 @@ const RESUMABLE_MARKER = 'rs_';
 export function buildResumableStagingTableName(table: string, prefix: string, sessionKey: string): string {
     const hash = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 8);
     return `${prefix}${table}__${RESUMABLE_MARKER}${hash}`;
+}
+
+export function isResumableStreamTable(name: string, table: string, prefix: string): boolean {
+    const start = `${prefix}${table}__${RESUMABLE_MARKER}`;
+    return name.startsWith(start) && /^[0-9a-f]{8}$/.test(name.slice(start.length));
+}
+
+/** `expired` is 1 when the last row is that old. By the database's clock, and 0 for a table without rows, whose age is unknown. */
+export function buildIsStagingExpiredQuery(stagingTable: string, days: number, config: DatabaseConfig): QueryInput {
+    const last = `MAX(${qi(STAGING_STAGED_AT_COLUMN, config.sqlDialect)})`;
+    const limit = config.sqlDialect === 'mysql' ? `CURRENT_TIMESTAMP - INTERVAL ${assertSafeLength(days)} DAY`
+        : config.sqlDialect === 'sqlserver' ? `DATEADD(day, -${assertSafeLength(days)}, SYSUTCDATETIME())`
+        : `CURRENT_TIMESTAMP - INTERVAL '${assertSafeLength(days)} days'`;
+    return { query: `SELECT CASE WHEN ${last} < ${limit} THEN 1 ELSE 0 END AS expired FROM ${refFor(stagingTable, config)}`, params: [] };
 }
 
 /** Lets an adopted stream validate against the table that exists, not the shape of its own first chunk. */
@@ -132,7 +147,7 @@ function stringifyUnknown(v: unknown): string {
     return String(v);
 }
 
-function streamCell(v: unknown): string | null {
+export function streamCell(v: unknown): string | null {
     if (v === null || v === undefined) return null;
     if (v instanceof Date) return v.toISOString();
     if (typeof v === "object") return JSON.stringify(v);
@@ -145,7 +160,8 @@ export function buildInsertIntoStreamStagingQuery(
     rows: DataRow[],
     config: DatabaseConfig,
     cursor?: string,
-    recordNulls = false
+    recordNulls = false,
+    asArrays = false
 ): QueryInput {
     const dialect = config.sqlDialect;
     const tableRef = refFor(stagingTable, config);
@@ -166,7 +182,23 @@ export function buildInsertIntoStreamStagingQuery(
     };
     const escapedCols = insertColumns.map(c => qi(c, dialect)).join(', ');
 
-    // The caller chunks rows to stay under SQL Server's 2,100-parameter cap.
+    if (asArrays) {
+        const cells = rows.map(row => insertColumns.map(col => cellFor(row, col)));
+        const names = insertColumns.map((_, i) => `c${i}`).join(', ');
+        // The staging numbers must follow the page's order: the merge keeps the last row of each key.
+        if (dialect === 'pgsql') return {
+            query: `INSERT INTO ${tableRef} (${escapedCols}) SELECT ${names} FROM unnest(${insertColumns.map((_, i) => `$${i + 1}::text[]`).join(', ')}) WITH ORDINALITY AS page(${names}, n) ORDER BY n`,
+            params: insertColumns.map((_, i) => cells.map(row => row[i]))
+        };
+        // nvarchar(4000) reads a longer cell as NULL.
+        const width = (i: number) => cells.some(row => (row[i]?.length ?? 0) > 4000) ? 'max' : '4000';
+        return {
+            query: `INSERT INTO ${tableRef} (${escapedCols}) SELECT ${names} FROM OPENJSON(@p0) WITH (${insertColumns.map((_, i) => `c${i} nvarchar(${width(i)}) '$[${i}]'`).join(', ')}, n int '$[${insertColumns.length}]') ORDER BY n`,
+            params: [JSON.stringify(cells.map((row, n) => [...row, n]))]
+        };
+    }
+
+    // The caller chunks rows to stay under the database's parameter cap.
     const params: unknown[] = [];
     const rowPlaceholders = rows.map(row => `(${insertColumns.map(col => {
         params.push(cellFor(row, col));
@@ -178,12 +210,22 @@ export function buildInsertIntoStreamStagingQuery(
     };
 }
 
+/** The last-staged row of each key. */
+function latestRows(stagingRef: string, keys: string[], dialect: supportedDialects): string {
+    return `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
+        + `${keys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
+        + `) AS ${qi('_autosql_rn', dialect)} FROM ${stagingRef}) ${qi('_autosql_d', dialect)} `
+        + `WHERE ${qi('_autosql_rn', dialect)} = 1)`;
+}
+
 export function buildSelectFromStreamStagingQuery(
     stagingTable: string,
-    config: DatabaseConfig
+    config: DatabaseConfig,
+    latestPer: string[] = []
 ): QueryInput {
     const tableRef = refFor(stagingTable, config);
-    return { query: `SELECT * FROM ${tableRef}`, params: [] };
+    const rows = latestPer.length > 0 ? `${latestRows(tableRef, latestPer, config.sqlDialect)} ${qi('_autosql_l', config.sqlDialect)}` : tableRef;
+    return { query: `SELECT * FROM ${rows} ORDER BY ${qi(STAGING_SEQ_COLUMN, config.sqlDialect)}`, params: [] };
 }
 
 export function buildDropStreamStagingTableQuery(
@@ -195,7 +237,7 @@ export function buildDropStreamStagingTableQuery(
 }
 
 const MYSQL_NUMERIC = ['int', 'bigint', 'smallint', 'tinyint', 'mediumint'];
-const MYSQL_FLOAT   = ['float', 'double'];
+// float and double go in as text, which MySQL converts exactly. Its DECIMAL has no decimals unless told, so 12.5 became 13.
 const MYSQL_DATE    = ['date'];
 const MYSQL_DATETIME = ['datetime', 'datetimetz', 'timestamp'];
 const MYSQL_TIME    = ['time'];
@@ -236,7 +278,6 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
         decimalTarget: (len, dec) => `DECIMAL(${len},${dec})`,
         groups: [
             { types: MYSQL_NUMERIC, target: 'SIGNED' },
-            { types: MYSQL_FLOAT, target: 'DECIMAL' },
             { types: MYSQL_DATETIME, target: 'DATETIME' },
             { types: MYSQL_DATE, target: 'DATE' },
             { types: MYSQL_TIME, target: 'TIME' },
@@ -276,10 +317,19 @@ const CAST_DIALECTS: Record<'mysql' | 'pgsql' | 'sqlserver', CastDialect> = {
     },
 };
 
+/** MySQL's CAST refuses 'true' and a trailing Z, which the other two read as they are. Matches `sqlize`. */
+function readableByMysql(q: string, type: string): string {
+    if (MYSQL_BOOL.includes(type)) return `CASE WHEN LOWER(${q}) IN ('true', 't', 'yes') THEN '1' WHEN LOWER(${q}) IN ('false', 'f', 'no') THEN '0' ELSE ${q} END`;
+    if (MYSQL_DATE.includes(type) || MYSQL_DATETIME.includes(type)) return `TRIM(TRAILING 'Z' FROM ${q})`;
+    return q;
+}
+
 function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDef: { type: string | null; length?: number; decimal?: number; fractionDigits?: number }, expression?: string): string {
     const cfg = CAST_DIALECTS[dialect];
-    const q = expression ?? qi(col, dialect);
     const t = (colDef.type || '').toLowerCase();
+    const q = dialect === 'mysql' ? readableByMysql(expression ?? qi(col, dialect), t) : expression ?? qi(col, dialect);
+    // An existing Postgres NUMERIC can have no limits, and a default scale would round its values.
+    if (t === 'decimal' && colDef.length === undefined && dialect === 'pgsql') return cfg.wrap(q, 'DECIMAL');
     if (t === 'decimal') {
         const len = assertSafeLength(colDef.length  ?? 10, 'length');
         const dec = assertSafeLength(colDef.decimal ?? 2, 'decimal');
@@ -291,19 +341,23 @@ function castColumn(dialect: 'mysql' | 'pgsql' | 'sqlserver', col: string, colDe
     return q;
 }
 
+const PLAIN_NUMBER = /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i;
+
 /** True when the database would read some staged text differently from autosql, so the rows must be converted here. */
 export function needsConversion(rows: DataRow[], metaData: MetadataHeader, config: DatabaseConfig): boolean {
     // Read as a plain decimal, "1.234" would be stored as 1.234 instead of 1234.
     if (config.thousandsSeparator === '.') return true;
     return Object.keys(metaData).some(column => {
         const { type, fractionDigits } = metaData[column];
+        // MySQL stores "1,234.5" as 1, without an error.
+        if (isNumeric(type ?? '')) return rows.some(({ [column]: value }) => typeof value === 'string' && !PLAIN_NUMBER.test(value) && !isNullValue(value, config));
         if (!['date', 'datetime', 'datetimetz', 'timestamp', 'timestamptz'].includes(type ?? '')) return false;
         if (config.columnDateOrders && column in config.columnDateOrders) return true;
         const cutsFractions = config.sqlDialect === 'mysql' ? !fractionDigits : fractionDigits !== undefined;
         return rows.some(row => {
             const text: unknown = row[column];
             if (typeof text !== 'string') return false;
-            return (cutsFractions && hasFraction(text)) || (type !== 'datetimetz' && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
+            return (cutsFractions && hasFraction(text)) || ((type !== 'datetimetz' || config.sqlDialect === 'mysql') && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
                 || (!!config.sourceTimeZone && !/(Z|[+-]\d{2}:?\d{2})$/.test(text));
         });
     });
@@ -330,10 +384,7 @@ export function buildMergeFromStreamQuery(
     const dedupKeys = primaryKeysOf(metaData);
     const wantsDedup = !!dedupOnPrimaryKey && dedupKeys.length > 0;
     const dedupedRef = wantsDedup
-        ? `(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `
-          + `${dedupKeys.map(k => qi(k, dialect)).join(', ')} ORDER BY ${qi(STAGING_SEQ_COLUMN, dialect)} DESC`
-          + `) AS ${qi('_autosql_rn', dialect)} FROM ${rawStagingRef}) ${qi('_autosql_d', dialect)} `
-          + `WHERE ${qi('_autosql_rn', dialect)} = 1)`
+        ? latestRows(rawStagingRef, dedupKeys, dialect)
         : rawStagingRef;
     const absent = replaySafe ? gaps?.absentColumns ?? [] : [];
     const stored = (column: string) => qi(`_autosql_k${absent.indexOf(column)}`, dialect);

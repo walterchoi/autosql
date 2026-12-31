@@ -16,6 +16,9 @@ export interface MssqlRequest {
     query(sql: string): Promise<MssqlResult>;
     batch(sql: string): Promise<MssqlResult>;
     bulk(table: MssqlTable): Promise<unknown>;
+    cancel(): void;
+    on(event: "done", listener: () => void): unknown;
+    toReadableStream(options?: object): AsyncIterable<Record<string, unknown>>;
 }
 
 export interface MssqlTransaction {

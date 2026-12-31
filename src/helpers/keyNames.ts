@@ -47,8 +47,11 @@ export function isGenericId(column: string): boolean {
 
 /** Counts from 1 in every order, so it is never a key alone. `position`, `seq` and `item_no` aren't here: they can also be
  * a ranking, an export's row or a product. */
+/** Added to the items of a nested list that nothing else tells apart. Named after autosql, because it deletes by it. */
+export const LIST_POSITION = "autosql_position";
+
 export function isLineNumber(column: string): boolean {
-    return /^line( item)?( (no|num|number|nr))?$/.test(words(column).join(" "));
+    return column === LIST_POSITION || /^line( item)?( (no|num|number|nr))?$/.test(words(column).join(" "));
 }
 
 export function isLineId(column: string): boolean {

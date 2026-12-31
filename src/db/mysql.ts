@@ -7,6 +7,8 @@ import type { AlterPlan, KeyComparisons } from "./database";
 import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
+import { unlessGivenUp } from "../helpers/queryStream";
+import type { ServerLimits } from "../helpers/queryStream";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
@@ -15,6 +17,7 @@ import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
 import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
+import { errorMessage } from "../errors";
 import { AutoSQLHandler } from "./autosql";
 const DIALECT_CONFIG = MYSQL_CONFIG
 
@@ -71,10 +74,10 @@ export class MySQLDatabase extends Database {
                 supportBigNumbers: true,
                 // mysql2 can default to 3-byte utf8, which rejects emoji on INSERT even when the table is utf8mb4.
                 charset: this.config.charset || DIALECT_CONFIG.charset,
-                // mysql2 rejects `ssl: true`; `{}` enables TLS with default verification.
-                ...(ssl ? { ssl: ssl === true ? {} : ssl } : {}),
+                // mysql2 rejects `ssl: true`, and unless asked accepts a trusted certificate that belongs to another host.
+                ...(ssl ? { ssl: ssl === true ? { verifyIdentity: true } : { ...ssl, verifyIdentity: ssl.verifyIdentity ?? true } } : {}),
                 ...(this.config.allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval: this.config.allowPublicKeyRetrieval } : {}),
-                ...(this.config.sshStream ? { stream: this.config.sshStream } : {})
+                ...(this.config.sshStream ? { stream: this.config.sshStream } : this.config.dialAddress ? { stream: () => this.dial(3306) } : {})
             });
             return Promise.resolve();
         } catch (error) {
@@ -102,7 +105,12 @@ export class MySQLDatabase extends Database {
         try {
             return await (this.connection as Pool).getConnection();
         } catch (error) {
-            throw this.connectError(error, driverErrorCode(error) === "ETIMEDOUT");
+            const code = driverErrorCode(error);
+            // By message: mysql2 replaces Node's code with its own for every TLS failure.
+            if (errorMessage(error).includes("does not match certificate's altnames")) {
+                throw errorWithCode(`${errorMessage(error)} Set \`host\` to a name on the certificate (add \`dialAddress\` to connect to an IP address).`, "ERR_TLS_CERT_ALTNAME_INVALID", error);
+            }
+            throw this.connectError(error, code === "ETIMEDOUT");
         }
     }
 
@@ -258,6 +266,54 @@ export class MySQLDatabase extends Database {
         }
     }
 
+    /** These outlive the transaction, and the connection goes back to the pool. */
+    protected async setServerLimits(client: PoolConnection, { statementTimeoutMs, lockTimeoutMs, idleTimeoutMs, timeZone }: ServerLimits): Promise<() => Promise<void>> {
+        const { rows: [{ version }] } = await this.executeQuery("SELECT VERSION() AS version", client);
+        const mariaDb = /mariadb/i.test(String(version));
+        const seconds = (ms: number | undefined) => ms === undefined ? undefined : Math.ceil(ms / 1000);
+        const wanted = Object.entries({
+            ...(mariaDb ? { max_statement_time: statementTimeoutMs === undefined ? undefined : statementTimeoutMs / 1000 } : { max_execution_time: statementTimeoutMs }),
+            // For the table itself, and for its rows if the query locks them.
+            lock_wait_timeout: seconds(lockTimeoutMs),
+            innodb_lock_wait_timeout: seconds(lockTimeoutMs),
+            net_write_timeout: seconds(idleTimeoutMs),
+            // Named zones, UTC included, need tables that many servers never loaded.
+            time_zone: timeZone !== undefined && /^(utc|etc\/utc|gmt|z)$/i.test(timeZone) ? "+00:00" : timeZone,
+        }).filter((setting): setting is [string, string | number] => setting[1] !== undefined);
+        const names = wanted.map(([name]) => name);
+        const { rows: [before] } = await this.executeQuery(`SELECT ${names.map(name => `@@SESSION.${name} AS ${name}`).join(", ")}`, client);
+        // In one statement, all of them are set or none.
+        const set = async (values: unknown[]) => { await this.executeQuery({ query: `SET ${names.map(name => `SESSION ${name} = ?`).join(", ")}`, params: values }, client); };
+        await set(wanted.map(([, value]) => value));
+        return () => set(names.map((name): unknown => name === "time_zone" ? before[name] : Number(before[name])));
+    }
+
+    protected async *readRows(client: PoolConnection, { query, params = [] }: QueryWithParams): AsyncGenerator<DataRow, void, undefined> {
+        // Only the callback connection underneath can stream. It stops reading the socket while nobody takes rows.
+        const raw = (client as unknown as { connection: { stream: NodeJS.EventEmitter; query(sql: string, values: unknown[]): { stream(options: object): AsyncIterable<DataRow> } } }).connection;
+        // mysql2 doesn't tell a query being read that the server hung up, so the read would wait for ever.
+        let hungUp: () => void = () => undefined;
+        const lost = new Promise<never>((_, reject) => {
+            hungUp = () => { reject(errorWithCode("The server closed the connection during the read. It does so when you take longer between batches than idleTimeoutMs, or than its own net_write_timeout.", "PROTOCOL_CONNECTION_LOST")); };
+        });
+        lost.catch(() => undefined);
+        const socket = raw.stream;
+        socket.once("close", hungUp);
+        async function* rows(): AsyncGenerator<DataRow, void, undefined> { yield* raw.query(query, params).stream({ highWaterMark: 100 }); }
+        try {
+            yield* unlessGivenUp(rows(), lost);
+        } catch (error) {
+            // MariaDB's number for statementTimeoutMs, which mysql2 has no name for.
+            if (error instanceof Error && (error as { errno?: number }).errno === 1969) throw Object.assign(error, { code: "ER_STATEMENT_TIMEOUT" });
+            throw error;
+        } finally {
+            socket.removeListener("close", hungUp);
+        }
+    }
+
+    // The server keeps sending the rest of the result, and the protocol has no way to refuse it.
+    protected discardRead(): Promise<void> { return Promise.reject(new Error("The rest of the result was not read.")); }
+
     // MySQL commits implicitly around every DDL statement, so a transaction only costs two round trips.
     protected canAutocommit(queries: QueryWithParams[]): boolean {
         return super.canAutocommit(queries)
@@ -277,8 +333,8 @@ export class MySQLDatabase extends Database {
         return { query: `CREATE SCHEMA IF NOT EXISTS ${escapeIdentifier(schemaName, "mysql")};` };
     }
 
-    protected async orderAlterQueries({ table, changes, dropUniques, changesKey }: AlterPlan): Promise<QueryInput[]> {
-        const queries = [...dropUniques, ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig())];
+    protected async orderAlterQueries({ table, changes, dropIndexes, changesKey }: AlterPlan): Promise<QueryInput[]> {
+        const queries = [...dropIndexes, ...this.builders.table.getAlterTableQuery(table, changes, this.getConfig().schema, this.getConfig())];
         const relaxed = columnsToRelax(changes, this.getConfig());
         if (relaxed.length > 0) {
             const found = await this.runQuery(MySQLTableQueryBuilder.getColumnDefinitionsQuery(this.getConfig().schema ?? this.getConfig().database ?? "", table));

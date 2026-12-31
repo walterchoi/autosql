@@ -33,6 +33,7 @@ await db.autoConfigureTable(
 - **`establishConnection()`** – creates and stores a live database connection.
 - **`testConnection()`** – attempts to connect, returns success as a boolean.
 - **`runQuery(queryOrParams: QueryInput | QueryInput[])`** – executes a query or list of queries.
+- **`queryStream(query: string, options?)`** – reads a large result in batches, without holding all of it in memory. See [Reading large results](#reading-large-results).
 - **`runTransaction(queries: QueryInput[])`** – runs the queries **atomically on a single pinned connection** (`BEGIN` → … → `COMMIT`, automatic `ROLLBACK` on failure, transient-error retry). Use this for transactional work.
 - **`startTransaction(client)` / `commit(client)` / `rollback(client)`** – low-level transaction control; each **requires a pinned connection** (managed internally by `runTransaction`). Prefer `runTransaction()`.
 - **`runTransactionsWithConcurrency(queryGroups: QueryInput[][])`** – runs multiple query batches in parallel.
@@ -75,6 +76,49 @@ Each method works with the same `Database` instance.
 - **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
 - **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.
 
+### Reading large results
+
+`runQuery` returns the whole result at once. `queryStream` hands it over in batches:
+
+```ts
+const stream = db.queryStream('SELECT * FROM orders WHERE total > $1', { params: [100], maxRows: 50_000, timeoutMs: 60_000 });
+for await (const rows of stream) {
+  await send(rows); // the database waits while you work
+}
+if (stream.truncated) { /* maxRows or maxBytes left rows out */ }
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `params` | none | Values for the placeholders: `?` on MySQL, `$1` on Postgres, `@p0` on SQL Server |
+| `batchSize` | 1000 | Rows in each batch. A batch also ends at about 8 MB |
+| `maxRows`, `maxBytes` | none | Stop early and set `truncated`. Bytes are an estimate |
+| `timeoutMs` | none | For the whole read, including your own work between batches |
+| `signal` | none | An `AbortSignal` |
+| `statementTimeoutMs` | none | The server ends the query after this long, even if your process has died |
+| `lockTimeoutMs` | none | How long the server waits for a lock |
+| `idleTimeoutMs` | none | How long the server waits for you between batches |
+| `timeZone` | the server's | The session's time zone, such as `UTC` or `+10:00` |
+| `pgSettings` | the server's | Postgres only: `extra_float_digits`, `IntervalStyle`, `DateStyle` and `bytea_output`, which decide how values are written as text |
+
+The last five are set on the server, inside the read transaction. Afterwards the connection is as it was, so nothing leaks into the next query.
+
+| | Postgres | MySQL | MariaDB | SQL Server |
+| --- | --- | --- | --- | --- |
+| `statementTimeoutMs` | **each batch**, so set `timeoutMs` too. `57014` | the whole read, your own work included. `ER_QUERY_TIMEOUT` | as MySQL. `ER_STATEMENT_TIMEOUT` | refused: it has no such limit |
+| `lockTimeoutMs` | `55P03` | whole seconds, rounded up. `ER_LOCK_WAIT_TIMEOUT` | as MySQL | `1222` |
+| `idleTimeoutMs` | ends the read: `25P03` | whole seconds. Only counts once the server has more to send than the network holds. `PROTOCOL_CONNECTION_LOST` | as MySQL | refused |
+| `timeZone` | an unknown one gives `22023` | `ER_UNKNOWN_TIME_ZONE`. Names other than `UTC` need the server's time zone tables | as MySQL | refused: its sessions have none |
+
+A code in the table is what `error.code` holds. An option that a database can't keep to throws at once instead of being ignored.
+
+⚠ **Dates and times arrive as JavaScript `Date`s, which keep milliseconds only.** To get microseconds, or a MySQL time exactly as stored, select the column as text: `col::text`, or `CAST(col AS CHAR)`.
+
+- **It reads only.** MySQL and Postgres refuse writes. SQL Server has no read-only transactions, so there a write is rolled back.
+- **It holds one connection until the loop ends.** `break` or an error ends it too. On MySQL that closes the connection, because the server can't be told to stop sending.
+- **It throws,** with the driver's code on `error.code`. A stopped read throws `QueryAbortedError`, code `AUTOSQL_ABORTED`. A read that has begun is not tried again.
+- On Postgres the query must be one a cursor accepts: `SELECT`, `VALUES` or `WITH`.
+
 ### Stopping a load
 
 Pass `signal` in the options of `autoSQL`, `openStream`, or as the fifth argument of `autoSQLChunked`:
@@ -92,7 +136,7 @@ Two opt-in checks stop a load whose primary key is wrong **before any DDL or wri
 
 | Option | Values | Fails with |
 | --- | --- | --- |
-| `onDuplicateKey` | `'last_wins'` (default, no check) / `'error'` | `DuplicateKeyError` |
+| `onDuplicateKey` | `'last_wins'` (default: the last row is stored, with a warning) / `'error'` | `DuplicateKeyError` |
 | `onNullKey` | `'driver'` (default, the database decides) / `'error'` | `NullKeyError` |
 
 ```ts
@@ -105,6 +149,7 @@ if (!r.success && r.keyError) {
 ```
 
 - **The key checked** is the one the load will upsert on: the live table's key, or the hint / inferred key of a new table. A keyless load has nothing to check. A key column no row carries (a defaulted or auto-increment key) is skipped.
+- Two more codes need no option: `AUTOSQL_MISSING_KEY`, when no row has a value for part of the table's key, and `AUTOSQL_DATE_ORDER`, for a date such as `03/04/2026` that could be day first or month first.
 - **`autoSQL` never throws**, so the typed error arrives on the result: `errorCode` is `AUTOSQL_DUPLICATE_KEY` or `AUTOSQL_NULL_KEY`, `keyError` is the error instance, and `error` is its message. On a stream, `write()` rejects with the error itself (`instanceof DuplicateKeyError`).
 - **Never a value.** The message and the error carry the key **column names and row indexes only**, because a key can be personal data. `rowIndexes` lists every row that shares its key with another row (the first occurrence included), ascending.
 - **Null means** `null`, `undefined`, `''`, and the text `'null'` or `'\N'`, the spellings autosql already reads as NULL. A blank in a non-key column is never an error. The null check runs first, and a blank key is never counted as a duplicate.
@@ -133,7 +178,9 @@ plan.numberFormat;              // { thousands: '.', decimal: ',' } when a forma
 plan.rowCount;                  // number of input rows
 ```
 
-Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` applies; tables made by `addNested` are not included), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do to those tables.
+Returns an `AutoSQLPreview`: a `tables` array (one entry per target table — more than one when `autoSplit` applies, or when `addNested` makes tables, which come after their parent), the effective `numberFormat`, and the input `rowCount`. It runs the same inference/diff pipeline as `autoSQL` (surrogate keys, timestamps, number-format detection, splits), so the plan matches what a real load would do to those tables.
+
+**Nested tables:** `autosql_position` appears among a new table's columns if the load would add it. Where a table has it, a load also deletes the rows past the end of each list it is sent. `preview` doesn't list those rows, and leaves out a nested table whose lists are all empty.
 
 **`preview` vs `safeMode`:** `safeMode` runs a load but **skips DDL** (inserts into whatever the table already supports); `preview` runs **no** load and executes **no** DDL — it only reports what would happen.
 
@@ -175,3 +222,15 @@ AutoSQL exposes the utilities that power `autoSQL`, usable independently: metada
 - **`parseDatabaseMetaData(rows, dialectConfig?)`** – transforms SQL column descriptions into autosql metadata.
 - **`tableChangesExist(alterTableChanges)`** – whether a proposed diff requires any schema change.
 - **`isMetaDataHeader(obj)`** – type guard for a metadata header shape.
+
+## Inference only: `autosql/infer`
+
+Type and key inference without a database driver, connection code or worker threads:
+
+```ts
+import { getMetaData } from 'autosql/infer';
+
+const columns = await getMetaData({ sqlDialect: 'pgsql' }, rows, ['order_id']);
+```
+
+It also exports `getDataHeaders`, `compareMetaData` and `buildColumnProfile`. It needs Node.js: it isn't made for browsers.

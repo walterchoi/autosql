@@ -1,15 +1,14 @@
 import { errorMessage } from "../errors";
-import { isText } from "../config/groupings";
 import type { DatabaseConfig, DataRow } from '../config/types';
 import { isNullValue, normalizeNumber, validateConfig, shuffleArray, sqlize } from './utilities';
-import { GROUPINGS, isNumeric } from '../config/groupings';
+import { GROUPINGS, isNumeric, isText } from '../config/groupings';
 import { collateTypes } from './columnTypes';
 import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
 import { keepUnsettledDatesAsText } from './dateOrder';
-import { Database } from '../db/database';
+import type { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
 import { PGSQL_CONFIG } from "../db/config/pgsqlConfig";
@@ -454,7 +453,8 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         // Unused; assigned only so the else branch rejects an unsupported dialect.
         let _dialectConfig: DialectConfig;
 
-        if (databaseOrConfig instanceof Database) {
+        // Not instanceof: that would load every dialect, which `autosql/infer` is there to avoid.
+        if ('getDialectConfig' in databaseOrConfig) {
             dbInstance = databaseOrConfig;
             validatedConfig = validateConfig(dbInstance.getConfig());
             _dialectConfig = dbInstance.getDialectConfig();
@@ -532,10 +532,12 @@ export function keepBlankColumns(inferred: MetadataHeader, data: DataRow[], exis
     return { ...inferred, ...Object.fromEntries(blank.map(column => [column, { ...existing[column], allowNull: true, unique: undefined }])) };
 }
 
-/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
+const INTEGER_DIGITS: Record<string, number> = { boolean: 1, tinyint: 3, smallint: 5, int: 10, bigint: 19 };
+
 /** Enough for any number, date, time or boolean once it is text. */
 const STORED_TEXT_WIDTH = 40;
 
+/** `untouched`: columns of the table that this load doesn't supply. They stay in the table, but aren't written. */
 export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHeadersOriginal: MetadataHeader, dialectConfig?: DialectConfig, logger?: { warn?: (msg: string) => void }): { changes: AlterTableChanges; updatedMetaData: MetadataHeader; untouched: MetadataHeader } {
     if(!oldHeadersOriginal) {
         return { 
@@ -602,7 +604,7 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
                 logger?.warn?.(`Converting ${columnName}: ${oldType} → ${recommendedType}`);
                 modifiedColumn.type = recommendedType;
                 modifiedColumn.previousType = oldType;
-                modifiedColumn.fractionDigits = newColumn.fractionDigits;
+                modifiedColumn.fractionDigits = GROUPINGS.dateGroup.includes(recommendedType) ? newColumn.fractionDigits : undefined;
                 modified = true;
             } else {
                 modifiedColumn.type = recommendedType;
@@ -620,7 +622,8 @@ export function compareMetaData(oldHeadersOriginal: MetadataHeader | null, newHe
             } else {
 
                 if (dialectConfig?.decimals.includes(modifiedColumn.type || newColumn.type || oldColumn.type || "varchar")) {
-                    const oldPreDecimal = oldLength - oldDecimal;
+                    // An integer column's length is only the longest value seen, or missing.
+                    const oldPreDecimal = Math.max(oldLength - oldDecimal, INTEGER_DIGITS[oldType] ?? 0);
                     const newPreDecimal = newLength - newDecimal;
 
                     const maxPreDecimal = Math.max(oldPreDecimal, newPreDecimal);

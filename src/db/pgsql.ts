@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
-import { Database, asQuery, driverErrorCode, isPlainTextBatch } from "./database";
+import { Database, asQuery, driverErrorCode, errorWithCode, isPlainTextBatch } from "./database";
 import type { ArrayInsertBuilder } from "./database";
 import { PGSQL_PERMANENT_ERRORS } from './permanentErrors/pgsql';
 import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
@@ -12,11 +12,20 @@ import { PostgresIndexQueryBuilder } from "./queryBuilders/pgsql/indexBuilder";
 import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder";
 import { AutoSQLHandler } from "./autosql";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
+import { rowBytes } from "../helpers/queryStream";
+import type { ServerLimits } from "../helpers/queryStream";
 const DIALECT_CONFIG = PGSQL_CONFIG
 
 const ARRAY_INSERT_MIN_ROWS = 300;
 
+const FETCH_BYTES = 8 * 1024 * 1024;
+
 export class PostgresDatabase extends Database {
+    /** The protocol counts a statement's bound values in 16 bits. */
+    public getMaxRowsPerInsert(columnCount: number): number {
+        return Math.max(1, Math.floor(65_535 / Math.max(1, columnCount)));
+    }
+
     protected readonly builders = { table: PostgresTableQueryBuilder, index: PostgresIndexQueryBuilder, insert: PostgresInsertQueryBuilder };
     private schemaLockConnections: Map<string, PoolClient> = new Map();
 
@@ -38,7 +47,10 @@ export class PostgresDatabase extends Database {
                 throw new Error("Missing required dependency 'pg'. Please install it to use PgDatabase.");
             }
 
-            const ssl = this.config.ssl;
+            const { dialAddress, host } = this.config;
+            // pg takes the name for TLS from `host`, unless it is told.
+            const ssl = this.config.ssl && dialAddress && dialAddress !== host
+                ? { servername: host, ...(this.config.ssl === true ? {} : this.config.ssl) } : this.config.ssl;
             this.warnInsecureTlsAndTunnelConflict(ssl);
             const sshStream = this.config.sshStream;
             const connectionTimeoutMillis = this.config.connectTimeoutMs;
@@ -50,7 +62,7 @@ export class PostgresDatabase extends Database {
                 }
             };
             const pool = new Pg.Pool({
-                host: this.config.host,
+                host: dialAddress ?? host,
                 user: this.config.user,
                 password: this.config.password,
                 database: this.config.database,
@@ -65,7 +77,10 @@ export class PostgresDatabase extends Database {
             });
             pool.on("error", this.ignoreLostConnection);
             // The pool listens only while a client is idle. For one in use, the next query reports the loss.
-            pool.on("connect", client => { client.on("error", () => undefined); });
+            pool.on("connect", client => {
+                // The first error is the reason; a plain "connection terminated" follows it.
+                client.on("error", error => { if (!this.lost.has(client)) this.lost.set(client, error); });
+            });
             this.connection = pool;
             return Promise.resolve();
         } catch (error) {
@@ -230,6 +245,45 @@ export class PostgresDatabase extends Database {
             if (!pinned && conn) conn.release();
         }
     }
+
+    protected async setServerLimits(client: PoolClient, { statementTimeoutMs, lockTimeoutMs, idleTimeoutMs, timeZone, pgSettings }: ServerLimits): Promise<undefined> {
+        const settings = Object.entries({ statement_timeout: statementTimeoutMs, lock_timeout: lockTimeoutMs, idle_in_transaction_session_timeout: idleTimeoutMs, TimeZone: timeZone, ...pgSettings })
+            .filter(([, value]) => value !== undefined);
+        // `true` keeps each to this transaction, like SET LOCAL.
+        await client.query(`SELECT ${settings.map((_, i) => `set_config($${i * 2 + 1}, $${i * 2 + 2}, true)`).join(", ")}`, settings.flatMap(([name, value]) => [name, String(value)]));
+    }
+
+    protected async *readRows(client: PoolClient, { query, params = [] }: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined> {
+        // With parameters or not, the server refuses a second statement in the extended protocol.
+        await client.query({ text: `DECLARE _autosql_read NO SCROLL CURSOR FOR ${query}`, values: params, queryMode: "extended" } as pg.QueryConfig);
+        // A fetch arrives whole, so its size follows the width of the rows seen so far.
+        let next = Math.min(fetchSize, 50);
+        for (;;) {
+            // The server says why it closed the connection, such as idleTimeoutMs, before the next fetch finds it closed.
+            const { rows } = await client.query<DataRow>(`FETCH ${next} FROM _autosql_read`).catch((error: unknown) => { throw this.lost.get(client) ?? error; });
+            yield* rows;
+            if (rows.length < next) return;
+            const width = Math.max(1, ...rows.slice(-50).map(rowBytes));
+            next = Math.max(1, Math.min(fetchSize, Math.floor(FETCH_BYTES / width)));
+        }
+    }
+
+    // Rolling back closes the cursor.
+    protected discardRead(): Promise<void> { return Promise.resolve(); }
+
+    private currentSchema: string | undefined;
+    private lost = new WeakMap<object, Error>();
+
+    public async defaultSchema(): Promise<string | undefined> {
+        if (this.currentSchema === undefined) {
+            const found = await this.runQuery("SELECT current_schema() AS name");
+            if (!found.success) throw errorWithCode(found.error ?? "unknown error", found.errorCode);
+            this.currentSchema = (found.results?.[0]?.name as string | null | undefined) ?? undefined;
+        }
+        return this.currentSchema;
+    }
+
+    public takesArrays(): Promise<boolean> { return Promise.resolve(true); }
 
     public async getArrayInsertBuilder(table: string, columns: string[], rowCount: number): Promise<ArrayInsertBuilder | null> {
         // Costs a catalog lookup, so it only pays from a few statements up.

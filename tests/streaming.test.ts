@@ -113,6 +113,8 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
         runQuery: jest.fn().mockResolvedValue(OK_RESULT),
         runTransaction: jest.fn().mockResolvedValue(OK_RESULT),
         getDialectConfig: jest.fn().mockReturnValue(MYSQL_CONFIG),
+        takesArrays: jest.fn().mockResolvedValue(false),
+        getMaxRowsPerInsert: () => Infinity,
         getInsertStatementQuery: jest.fn().mockReturnValue({ query: "INSERT INTO t VALUES (?)", params: [1] }),
         log: jest.fn(), warn: jest.fn(), error: jest.fn(),
         acquireSchemaLock: jest.fn(), releaseSchemaLock: jest.fn(),
@@ -169,9 +171,9 @@ describe("AutoSQLStreamHandle", () => {
         const handle = new AutoSQLStreamHandle(handler as any, db as any, "users", "autosql_stream__users__abc12345", undefined, undefined);
         (handle as any).stagingCreated = true;
 
-        await expect(handle.abort()).resolves.toBeUndefined();
+        await expect(handle.abort()).resolves.toMatchObject({ dropped: false, error: "permission denied" });
 
-        expect(db.error).toHaveBeenCalledWith(expect.stringContaining("failed to drop staging table during abort"));
+        expect(db.warn).toHaveBeenCalledWith(expect.stringContaining("could not drop the staging table"));
         expect(handler.releaseStreamStaging).toHaveBeenCalledWith("autosql_stream__users__abc12345");
     });
 });

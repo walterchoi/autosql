@@ -24,9 +24,23 @@ await stream.abort();
 
 1. **`openStream(table, schema?, primaryKey?, opts?)`** — runs a connectivity check and drops per-run staging tables over 24 hours old, left by crashed runs (configurable with `keepOrphanedStagingTables`). Pass `opts.sessionKey` for a staging table that survives between runs — see [Resuming a stream across runs](#resuming-a-stream-across-runs).
 2. **`write(chunk)`** — on the first call, creates an all-text (`LONGTEXT` / `TEXT`) staging table unique to this run. Each subsequent call appends rows to it.
-3. **`end()`** — reads all staged rows **into memory**, infers the schema with `getMetaData`, applies any necessary DDL via `configureTables`, then issues a bulk `INSERT … SELECT` with dialect-specific type casts. If the bulk merge fails, a per-row fallback fires — failed rows trigger a schema widening pass before each retry round (up to `streamMaxRetries`). The staging table is then dropped in the `finally` block — except for a resumable stream whose rows did not reach the target, which keeps its table so the run can be retried.
+3. **`end()`** — reads the staged rows in batches and works out the schema from the first 10,000 plus every later row that shows something new, such as a longer value, another type or a null. It then applies any necessary DDL via `configureTables`, then issues a bulk `INSERT … SELECT` with dialect-specific type casts. If the bulk merge fails, a per-row fallback fires — failed rows trigger a schema widening pass before each retry round (up to `streamMaxRetries`). That fallback reads all staged rows **into memory**, and so do the cases [below](#when-end-reads-everything-into-memory). The staging table is then dropped in the `finally` block — except for a resumable stream whose rows did not reach the target, which keeps its table so the run can be retried.
 4. **`abort()`** — drops the staging table without merging. Safe to call even if `write()` was never called.
 5. **`suspend()`** — *(resumable streams only)* stops without merging **and** without dropping, so a later run can pick the table up. Throws on a non-resumable stream.
+
+## When `end()` reads everything into memory
+
+A sample can't always give the same answer as all rows. `end()` then reads every staged row at once:
+
+- **A new table without a `primaryKey`.** Only all rows can show which column identifies a row. **Pass `primaryKey` to `openStream` to keep a large first load small in memory.**
+- An existing table with `updatePrimaryKey: true` and no `primaryKey`, or one with a `UNIQUE` column besides its key.
+- `inferUnique` on a new table, or `sampling`, `booleanColumns`, `numberFormat`, `thousandsSeparator` or a `numberFormatMinEvidence` above 1.
+- Numbers written like `1,234` or `1.234.567`, whose meaning depends on the rest of the load.
+- Rows that autosql has to convert itself, such as `26/03/2026`, or `true` going into a number column.
+- A key that was sent twice, unless the stream has a `sessionKey` and every row has every field.
+- A merge that failed, so that its rows are tried one by one.
+
+Which columns of a new table get an index is judged from the sample, so it can differ from what all rows would have given.
 
 ## Error handling & the async contract
 
@@ -95,7 +109,7 @@ Other behaviour worth knowing:
 
   Widening respects **`safeMode`** — the existing switch for whether autosql performs DDL at all. With `safeMode: true` there is no DDL to widen with, so an unknown column is refused loudly rather than silently dropped. A per-run (keyless) stream also keeps the refusal: its column set came from its own first chunk moments earlier, so an unknown key there is a caller inconsistency, not source drift across runs.
 - ⚠ **Retrying `end()` is only safely idempotent under `insertType: 'UPDATE'` with a primary key**, where the merge upserts. Under `'INSERT'`, or with no primary key, a retry re-sends rows that the per-row fallback had already landed before failing, duplicating them in the target. If you can't guarantee a key, treat a failed `end()` as needing reconciliation rather than a blind retry. An `errorCode` of `AUTOSQL_COMMIT_UNKNOWN` means the rows may already be in the target.
-- **Inference sees every staged row.** `end()` re-reads the whole staging table, so types and lengths are inferred from the full accumulated dataset — not just the resumed run's chunk.
+- **Inference covers every staged row.** `end()` goes through the whole staging table, so types and lengths fit everything staged so far, not just the resumed run's chunk. If a re-sent page replaced a row, only the newer one counts.
 - **Orphan cleanup leaves session-keyed tables alone**, including other session keys' tables for the same target. Only per-run staging tables over 24 hours old are swept.
 - ⚠ **One writer per session key.** autosql does not serialise writers; two concurrent streams sharing a key both append and duplicate rows at merge.
 - ⚠ **Lifetime is the caller's responsibility for now.** A table that survives between runs also survives a connection being deleted or a sync being abandoned, which is storage in your warehouse that nothing will reclaim. Call `abort()` when you retire a session. A built-in session registry and sweeper is planned.
@@ -124,7 +138,7 @@ for (; page; page = nextPage(page)) {
 await stream.end();
 ```
 
-`stagingState()` returns `{ stagedRows, cursors, lastCursor, firstStagedAt, lastStagedAt }`. It
+`stagingState()` returns `{ stagedRows, cursors, rowsByCursor, lastCursor, firstStagedAt, lastStagedAt }`. It
 reads the staging table rather than the handle, so it works on a stream whose rows a *different*
 process staged — which is the whole point after a lambda dies.
 
@@ -156,6 +170,25 @@ Two things worth knowing about them:
 autosql still owns no part of *your* pagination: it doesn't know what a cursor means, only that
 it should keep it next to the rows it arrived with and hand it back.
 
+## Declaring column types
+
+A stream infers types from its rows. If you know better, pass `assumeSchema` when you open it:
+
+```ts
+const stream = await db.openStream('orders', 'my_schema', ['id'], {
+  assumeSchema: { code: { type: 'varchar', length: 20 }, amount: { type: 'decimal', length: 38, decimal: 18 }, at: { type: 'datetime', fractionDigits: 6 } },
+});
+```
+
+Send numbers beyond 2^53, long decimals and microseconds as strings, because JavaScript numbers and `Date`s can't hold them. Empty text, `'null'` and
+`'\N'` are stored as null, also in a column declared as text. **For an exact copy, set [`nullValues: []`](configuration.md)** in the `Database` config: then only a
+real `null` or `undefined` becomes null.
+
+## When the staging table can't be dropped
+
+`abort()` resolves to `{ dropped, stagingTable, error?, errorCode? }`. With `dropped: false`, for example for a login without the right to drop tables, the staged
+rows are still there, and the next stream with the same `sessionKey` would load them. `end()` reports the same in `result.warnings`; its own rows are saved.
+
 ## A re-sent page versus a source duplicate
 
 At merge, a stream keeps **one row per primary key**, the last one staged. That is what makes re-sending a page safe (above). The same rule means autosql **cannot tell a re-sent page from a duplicate that is really in your source**: both are "this key was staged twice", and both collapse silently to the last row. By default nothing is reported.
@@ -166,7 +199,7 @@ At merge, a stream keeps **one row per primary key**, the last one staged. That 
 | A source duplicate **inside one `write()` chunk** | one row, the last wins, silently | `write()` rejects with `DuplicateKeyError`; nothing is staged |
 | A source duplicate **split across two `write()` calls** (two cursors, or two chunks) | one row, the last wins, silently | **same, silently.** The check looks inside one chunk only |
 
-This holds on a resumable stream, and in practice on a plain one too (the merge keeps the last row on all three dialects). A one-shot `autoSQL` is different: a source duplicate is **not** deduplicated, so MySQL keeps the last row and Postgres and SQL Server fail the statement.
+This holds on a resumable stream, and in practice on a plain one too (the merge keeps the last row on all three dialects). A one-shot `autoSQL` also keeps the last row, but reports it in `result.warnings`. Before 4.2.0, Postgres and SQL Server failed such a load.
 
 **If you need to know about source duplicates, check each page before you call `write()`.** `onDuplicateKey: 'error'` does this for one chunk. Anything that spans pages (a key that must be unique across the whole sync) is your pipeline's to check, because the stream cannot distinguish it from a legitimate re-send. The behaviours in the table are pinned by `tests/resent-page-vs-source-duplicate-live.test.ts` on MySQL, Postgres and SQL Server, so a change to them is a decision, not a side effect.
 

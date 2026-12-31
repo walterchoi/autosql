@@ -96,6 +96,8 @@ describe("normalizeNumber function", () => {
 
     test("handles optional inputs correctly", () => {
         expect(normalizeNumber("1$234$567^89012345", "$", "^")).toBe("1234567.89012345");
+        for (const [input, expected] of [["1000", "1000"], ["-20260", "-20260"], ["1234.56", "1234.56"], ["12,34.5", null], ["1,2345", null]] as const) expect(normalizeNumber(input, ",", ".")).toBe(expected);
+        for (const [input, expected] of [["1000", "1000"], ["1234,56", "1234.56"], ["1234.5", null]] as const) expect(normalizeNumber(input, ".", ",")).toBe(expected);
         expect(normalizeNumber("1,234", ",", ".")).toBe("1234");
         expect(normalizeNumber("1.234", ",", ".")).toBe("1.234");
         expect(normalizeNumber("1.234", ".", ",")).toBe("1234");

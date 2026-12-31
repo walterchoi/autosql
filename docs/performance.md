@@ -80,8 +80,8 @@ commit alone and the retry would store the rows twice.
 - **Avoid `useStagingInsert: false` for wide rows on SQL Server.** Past 2,098 values per statement (100 rows x 21
   columns) each value is inlined: 100 rows x 30 columns takes 2.6 s, against 0.1 s with staging. Lower `insertStack`, or
   use the staged default.
-- **This is the floor for the default statement sequence, not for the hardware.** `bulkLoad: true` and a
-  larger `insertStack` lower it; both stay opt-in.
+- **This is the floor for the default statement sequence, not for the hardware.** `bulkLoad: true` lowers it
+  and stays opt-in. Since 4.2.0, staging on Postgres and SQL Server sends 1,000 rows per statement, not the 100 measured here.
 
 ## Reproducing
 

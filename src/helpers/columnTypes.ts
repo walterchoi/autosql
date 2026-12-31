@@ -226,6 +226,19 @@ export function collateTypes(typeSetOrArray: Set<string | null> | (string | null
                 continue;
             }
 
+            // Text next to an object needs room for any object, and a varchar is only as long as the text seen.
+            if (currentType === "json" || overallType === "json") {
+                const other: string = currentType === "json" ? overallType : currentType;
+                overallType = GROUPINGS.textGroup.includes(other) && other !== "varchar" ? other : "text";
+                continue;
+            }
+
+            // A time has no day, so as a datetime the database would make one up.
+            if (currentTypeGroup === "date" && overallTypeGroup === "date" && (currentType === "time" || overallType === "time")) {
+                overallType = "varchar";
+                continue;
+            }
+
             if (currentTypeGroup !== overallTypeGroup) {
                 if ((currentType === "exponent" && overallTypeGroup === "int") || (overallType === "exponent" && currentTypeGroup === "int")) {
                     collatedType = "exponent";
@@ -240,8 +253,6 @@ export function collateTypes(typeSetOrArray: Set<string | null> | (string | null
                             break;
                         }
                     }
-                } else if ((overallTypeGroup !== null && ["specialText", "date"].includes(overallTypeGroup)) || (currentTypeGroup !== null && ["specialText", "date"].includes(currentTypeGroup))) {
-                    collatedType = "varchar";
                 }
 
                 overallType = collatedType || "varchar";

@@ -63,12 +63,12 @@ export const MySQLIndexQueryBuilder = {
         return getAddPrimaryKeyQuery("mysql", table, primaryKeys, schema);
     },
 
-    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string): QueryInput {
+    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string, unique = true): QueryInput {
         let query = `
             SELECT DISTINCT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) AS columns
             FROM information_schema.statistics
             WHERE table_name = ?
-            AND non_unique = 0
+            AND non_unique = ${unique ? 0 : 1}
             AND index_name != 'PRIMARY'
         `;
         

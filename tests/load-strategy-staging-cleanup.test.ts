@@ -7,6 +7,7 @@ function makeStrategy(overrides: { resolveConflictsThrows?: Error; removeStaging
     const dbError = jest.fn();
     const db: any = {
         getConfig: () => ({ useStagingInsert: true, addHistory: false }),
+        getDialectConfig: () => ({}),
         error: dbError,
         runWithSignal: (_signal: any, fn: any) => fn(),
     };

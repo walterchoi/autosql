@@ -11,11 +11,11 @@ function makeHandler(extraConfig: Record<string, any> = {}) {
         sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d",
         ...extraConfig,
     });
-    // rows[0] is the row's already normalized values, encoded so the stub can decide per row.
-    db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
+    // The rows' already normalized values, encoded so the stub can refuse a statement that holds the bad one.
+    db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows), params: [] });
     db.runWriteOnce = jest.fn(async (q: any) => {
-        const vals = JSON.parse(q.query);
-        return String(vals[0]) === BAD_ID ? { success: false, error: "boom" } : { success: true, affectedRows: 1 };
+        const rows = JSON.parse(q.query);
+        return rows.some((vals: any[]) => String(vals[0]) === BAD_ID) ? { success: false, error: "boom" } : { success: true, affectedRows: rows.length };
     });
     db.runTransaction = jest.fn(async () => ({ success: true }));
     return { db, handler: db.autoSQLHandler as any };
@@ -30,7 +30,6 @@ describe("perRowInsertWithRetry — non-streaming graceful degradation", () => {
 
         expect(inserted).toBe(2);
         expect(rejected).toEqual([{ id: 999 }]);
-        expect(db.runWriteOnce).toHaveBeenCalledTimes(3);
         // One call creates the rejected-rows table and one inserts into it.
         expect(db.runTransaction).toHaveBeenCalledTimes(2);
     });
@@ -42,6 +41,17 @@ describe("perRowInsertWithRetry — non-streaming graceful degradation", () => {
         await expect(handler.perRowInsertWithRetry("t", rows, META, "INSERT", 1))
             .rejects.toThrow(/failed to insert/i);
         expect(db.runTransaction).not.toHaveBeenCalled();
+    });
+
+    test("one bad row among 1,000 costs a few statements, not 1,000", async () => {
+        const { db, handler } = makeHandler({ rejectedRowsTable: "rej" });
+        const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1 }));
+
+        const { inserted, rejected } = await handler.perRowInsertWithRetry("t", rows, META, "INSERT", 1);
+
+        expect(inserted).toBe(999);
+        expect(rejected).toEqual([{ id: 999 }]);
+        expect(db.runWriteOnce.mock.calls.length).toBeLessThan(30);
     });
 
     test("no diversion when every row succeeds", async () => {
@@ -62,17 +72,12 @@ describe("perRowInsertWithRetry — widens between rounds, then succeeds (maxRet
 
     function makeWideningHandler() {
         const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
-        db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
-        let longNameAttempts = 0;
+        db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows), params: [] });
         db.runWriteOnce = jest.fn(async (q: any) => {
-            const [, name] = JSON.parse(q.query);
-            if (String(name).length > 5) {
-                longNameAttempts++;
-                return longNameAttempts === 1
-                    ? { success: false, error: "value too long for column 'name'" }
-                    : { success: true, affectedRows: 1 };
-            }
-            return { success: true, affectedRows: 1 };
+            const rows = JSON.parse(q.query);
+            return rows.some(([, name]: any[]) => String(name).length > 5) && handler.configureTables.mock.calls.length === 0
+                ? { success: false, error: "value too long for column 'name'" }
+                : { success: true, affectedRows: rows.length };
         });
         db.runTransaction = jest.fn(async () => ({ success: true }));
         const handler = db.autoSQLHandler as any;
@@ -100,7 +105,7 @@ describe("perRowInsertWithRetry — widens between rounds, then succeeds (maxRet
 
     test("a schema-widening failure (configureTables rejects) doesn't abort the retry — round 2 still runs, and still fails since nothing actually widened", async () => {
         const db: any = Database.create({ sqlDialect: "pgsql", host: "localhost", user: "u", password: "p", database: "d" });
-        db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows[0]), params: [] });
+        db.getInsertStatementQuery = (_table: string, rows: any[]) => ({ query: JSON.stringify(rows), params: [] });
         db.runWriteOnce = jest.fn(async () => ({ success: false, error: "value too long for column 'name'" }));
         db.runTransaction = jest.fn(async () => ({ success: true }));
         const handler = db.autoSQLHandler as any;

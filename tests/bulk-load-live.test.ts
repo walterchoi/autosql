@@ -27,10 +27,6 @@ Object.values(DB_CONFIG).forEach((config) => {
         beforeAll(async () => {
             db = Database.create({ ...config, schema: "test_schema", useWorkers: false, bulkLoad: true });
             await db.establishConnection();
-            // LOAD DATA LOCAL INFILE needs this server flag, which resets when the container restarts.
-            if (config.sqlDialect === "mysql") {
-                await db.runQuery({ query: "SET GLOBAL local_infile=1", params: [] }).catch(() => {});
-            }
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${tempRef}`, params: [] }).catch(() => {});
             await db.runQuery({ query: `DROP TABLE IF EXISTS ${ref}`, params: [] }).catch(() => {});
         });

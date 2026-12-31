@@ -84,7 +84,7 @@ export const SqlServerIndexQueryBuilder = {
         return getAddPrimaryKeyQuery("sqlserver", table, primaryKeys, schema);
     },
 
-    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string): QueryInput {
+    getUniqueIndexesQuery(table: string, columnName?: string, schema?: string, unique = true): QueryInput {
         let query = `
             SELECT i.name AS index_name, STRING_AGG(c.name, ', ') AS columns
             FROM sys.indexes i
@@ -92,7 +92,7 @@ export const SqlServerIndexQueryBuilder = {
             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             JOIN sys.tables t ON t.object_id = i.object_id
             JOIN sys.schemas s ON s.schema_id = t.schema_id
-            WHERE i.is_unique = 1 AND i.is_primary_key = 0
+            WHERE i.is_unique = ${unique ? 1 : 0} AND i.is_primary_key = 0
               AND t.name = @p0
         `;
         const params: string[] = [table];

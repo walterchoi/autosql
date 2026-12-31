@@ -29,12 +29,39 @@ export class LoadAbortedError extends Error {
     }
 }
 
+/** A `queryStream` stopped by its `signal` or `timeoutMs`. */
+export class QueryAbortedError extends Error {
+    readonly code = ABORTED;
+    constructor(timeoutMs?: number) {
+        super(timeoutMs === undefined ? 'The query was stopped by its signal.' : `The query was stopped because it took longer than ${timeoutMs} ms (timeoutMs).`);
+        this.name = 'QueryAbortedError';
+    }
+}
+
 /** With `onKeyCollision: 'error'`. Carries no key value, which may be personal data. */
 export class KeyCollisionError extends Error {
     readonly code = 'AUTOSQL_KEY_COLLISION';
     constructor(table: string, clashes: number) {
         super(`${clashes} key(s) going into '${table}' differ from another key only in case, accents or trailing spaces. The database treats them as the same key, so one row would replace the other. Nothing was written.`);
         this.name = 'KeyCollisionError';
+    }
+}
+
+/** No row has a value for part of the table's key. Nothing was written. */
+export class MissingKeyError extends Error {
+    readonly code = 'AUTOSQL_MISSING_KEY';
+    constructor(message: string) {
+        super(message);
+        this.name = 'MissingKeyError';
+    }
+}
+
+/** A date such as 03/04/2026 that could be day first or month first, or that doesn't fit `dateOrder`. */
+export class DateOrderError extends Error {
+    readonly code = 'AUTOSQL_DATE_ORDER';
+    constructor(message: string) {
+        super(message);
+        this.name = 'DateOrderError';
     }
 }
 

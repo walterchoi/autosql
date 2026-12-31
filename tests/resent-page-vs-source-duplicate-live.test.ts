@@ -89,16 +89,12 @@ ALL_DIALECT_CONFIGS.forEach((config) => {
             expect(await rows()).toEqual([[1, "last"], [2, "b"]]);
         });
 
-        test("a one-shot autoSQL with a source duplicate does NOT silently dedup: MySQL keeps the last row, Postgres and SQL Server fail the statement", async () => {
+        test("a one-shot autoSQL with a source duplicate keeps the last row, and says so in a warning", async () => {
             const result = await db.autoSQL(T, [{ id: 1, v: "first" }, { id: 2, v: "b" }, { id: 1, v: "last" }], undefined, ["id"]);
 
-            if (config.sqlDialect === "mysql") {
-                expect(result.success).toBe(true);
-                expect(await rows()).toEqual([[1, "last"], [2, "b"]]);
-            } else {
-                // `ON CONFLICT ... DO UPDATE` and `MERGE` refuse to touch one row twice in a statement.
-                expect(result.success).toBe(false);
-            }
+            expect(result.error).toBeUndefined();
+            expect(await rows()).toEqual([[1, "last"], [2, "b"]]);
+            expect(result.warnings?.join()).toMatch(/1 row\(s\) for 'resent_vs_dup' have the same id/);
         });
     });
 });

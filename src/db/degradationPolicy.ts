@@ -9,7 +9,10 @@ import { withKey } from "../helpers/chooseKey";
 import { buildMergeGroup } from "../helpers/mergeGroup";
 import { buildBootstrapRejectedRowsQuery, buildInsertRejectedRowsQuery } from "../helpers/streamHelpers";
 import { DEFAULTS } from "../config/defaults";
+import { splitForStatements, valueBytes, MYSQL_STATEMENT_BYTES, SQLSERVER_MAX_VALUES_ROWS } from "../helpers/statementSplit";
 import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, errorMessage } from "../errors";
+
+const FALLBACK_GROUP = 100;
 
 /** Holds the handler because schema widening is worker-dispatched (`configureTables`). */
 export class DegradationPolicy {
@@ -78,18 +81,32 @@ export class DegradationPolicy {
             round++;
             const failures: { row: DataRow; error: string }[] = [];
 
-            for (const row of pendingRows) {
+            /** Halves a refused group until only the bad rows are left. Each statement stores all of its rows or none. */
+            const insert = async (group: DataRow[], header: MetadataHeader): Promise<void> => {
                 // Sqlize as the bulk path does: bound raw, a locale-formatted number could never land.
-                const header = headerForRow(workingMeta, row, insertType, config);
-                const normalisedRow = getInsertValues(header, row, this.db.getDialectConfig(), this.db.getConfig(), true);
-                const insertQ = this.db.getInsertStatementQuery(table, [normalisedRow], header, insertType);
+                const values = group.map(row => getInsertValues(header, row, this.db.getDialectConfig(), this.db.getConfig(), true));
+                const insertQ = this.db.getInsertStatementQuery(table, values, header, insertType);
                 const result = await this.db.runWriteOnce(typeof insertQ === "string" ? { query: insertQ } : insertQ);
                 this.throwIfFinal([{ ...result, table }]);
                 if (result.success) {
-                    totalInserted += result.affectedRows ?? 1;
+                    totalInserted += result.affectedRows ?? group.length;
+                } else if (group.length === 1) {
+                    failures.push({ row: group[0], error: result.error ?? 'unknown error' });
                 } else {
-                    failures.push({ row, error: result.error ?? 'unknown error' });
+                    const half = Math.ceil(group.length / 2);
+                    await insert(group.slice(0, half), header);
+                    await insert(group.slice(half), header);
                 }
+            };
+            // Rows that lack different fields need different statements.
+            for (let i = 0; i < pendingRows.length;) {
+                const header = headerForRow(workingMeta, pendingRows[i], insertType, config);
+                const columns = Object.keys(header).join("\0");
+                const limit = Math.min(FALLBACK_GROUP, this.db.getMaxRowsPerInsert(Object.keys(header).length));
+                let end = i + 1;
+                while (end < pendingRows.length && end - i < limit && Object.keys(headerForRow(workingMeta, pendingRows[end], insertType, config)).join("\0") === columns) end++;
+                await insert(pendingRows.slice(i, end), header);
+                i = end;
             }
 
             // Assign before the break, or rows that landed in a fully successful round would be diverted as rejects.
@@ -125,12 +142,9 @@ export class DegradationPolicy {
         if (pendingRows.length > 0) {
             if (config.rejectedRowsTable) {
                 const bootstrap = await this.db.runTransaction(buildBootstrapRejectedRowsQuery(config));
-                const rejQ = buildInsertRejectedRowsQuery(
-                    config, table,
-                    pendingRows.map(row => ({ row, error: 'failed after max retries' }))
-                );
+                const rejQ = this.rejectedRowsQueries(table, pendingRows.map(row => ({ row, error: 'failed after max retries' })));
                 // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
-                const divert = bootstrap.success ? await this.db.runTransaction([rejQ]) : bootstrap;
+                const divert = bootstrap.success ? await this.db.runTransaction(rejQ) : bootstrap;
                 if (!divert.success) {
                     throw new Error(`${label}: ${pendingRows.length} row(s) failed to insert AND could not be written to rejectedRowsTable '${config.rejectedRowsTable}': ${divert.error ?? 'unknown error'}. No rows were silently dropped — resolve the rejects-table error (e.g. permissions or an incompatible existing table) and retry.`);
                 }
@@ -142,6 +156,17 @@ export class DegradationPolicy {
         }
 
         return { inserted: totalInserted, rejected: pendingRows };
+    }
+
+    /** As many INSERTs as the engine's limits ask for, to run in one transaction. */
+    private rejectedRowsQueries(table: string, failures: { row: DataRow; error: string }[]) {
+        const config = this.db.getConfig();
+        // Each rejected row binds four values.
+        const limit = this.db.getMaxRowsPerInsert(4);
+        const maxRows = config.sqlDialect === "sqlserver" ? Math.min(SQLSERVER_MAX_VALUES_ROWS, limit) : limit;
+        const maxBytes = config.sqlDialect === "mysql" ? MYSQL_STATEMENT_BYTES : Infinity;
+        return splitForStatements(failures, maxRows, maxBytes, f => valueBytes(f.row) + valueBytes(f.error) + valueBytes(table))
+            .map(part => buildInsertRejectedRowsQuery(config, table, part));
     }
 
     /** Before-image and merge share ONE transaction per PK, so a violation leaves neither history nor data.
@@ -174,9 +199,7 @@ export class DegradationPolicy {
             }
             const bootstrap = await this.db.runTransaction(buildBootstrapRejectedRowsQuery(config));
             const divert = bootstrap.success
-                ? await this.db.runTransaction([
-                    buildInsertRejectedRowsQuery(config, input.table, rejected.map(row => ({ row, error: 'failed to merge after per-row retry' })))
-                  ])
+                ? await this.db.runTransaction(this.rejectedRowsQueries(input.table, rejected.map(row => ({ row, error: 'failed to merge after per-row retry' }))))
                 : bootstrap;
             // runTransaction returns {success:false} instead of throwing; unchecked, rows would vanish from a "successful" load (A5).
             if (!divert.success) {

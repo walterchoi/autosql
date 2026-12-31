@@ -29,12 +29,12 @@ describe("buildMergeFromStreamQuery — per-dialect CAST clauses (pre-dedup char
         const d: supportedDialects = "mysql";
         expect(selectListOf(d, metaData)).toBe([
             `CAST(${q("a_int", d)} AS SIGNED)`,
-            `CAST(${q("a_float", d)} AS DECIMAL)`,
+            q("a_float", d),
             `CAST(${q("a_decimal", d)} AS DECIMAL(12,4))`,
-            `CAST(${q("a_datetime", d)} AS DATETIME)`,
-            `CAST(${q("a_date", d)} AS DATE)`,
+            `CAST(TRIM(TRAILING 'Z' FROM ${q("a_datetime", d)}) AS DATETIME)`,
+            `CAST(TRIM(TRAILING 'Z' FROM ${q("a_date", d)}) AS DATE)`,
             `CAST(${q("a_time", d)} AS TIME)`,
-            `CAST(${q("a_bool", d)} AS SIGNED)`,
+            `CAST(CASE WHEN LOWER(${q("a_bool", d)}) IN ('true', 't', 'yes') THEN '1' WHEN LOWER(${q("a_bool", d)}) IN ('false', 'f', 'no') THEN '0' ELSE ${q("a_bool", d)} END AS SIGNED)`,
             q("a_text", d),
         ].join(", "));
     });

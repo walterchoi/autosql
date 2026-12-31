@@ -58,6 +58,7 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
 
     return {
         runWithSchema: (_s: any, fn: any) => fn(),
+        defaultSchema: async () => undefined,
         runWithSeparators: (_sep: any, fn: any) => fn(),
         runWithDateOrders: (_orders: any, fn: any) => fn(),
         runWithSignal: (_signal: any, fn: any) => fn(),
@@ -81,6 +82,9 @@ function makeDb(configOverrides: Partial<DatabaseConfig> = {}) {
         }),
         runQuery,
         runWriteOnce: runQuery,
+        takesArrays: jest.fn().mockResolvedValue(false),
+        getMaxRowsPerInsert: jest.fn().mockReturnValue(Infinity),
+        async *queryStream(query: string) { yield (await runQuery({ query })).results; },
         runTransaction,
         getDialectConfig: jest.fn().mockReturnValue(MYSQL_CONFIG),
         getInsertStatementQuery: jest.fn().mockReturnValue({ query: "INSERT INTO `users` VALUES (?)", params: [1] }),
@@ -445,7 +449,8 @@ describe("end() — per-row fallback on bulk merge failure", () => {
         const db = makeDb();
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string;
-            if (sql && sql.includes("autosql_stream__") && sql.includes("SELECT")) {
+            // The merge in the database, then the same rows sent in one batch.
+            if (sql && ((sql.includes("autosql_stream__") && sql.includes("SELECT")) || /^INSERT INTO \S*users/.test(sql))) {
                 return Promise.resolve(fail());
             }
             return Promise.resolve(ok({ affectedRows: 1 }));
@@ -489,12 +494,28 @@ describe("end() — per-row fallback on bulk merge failure", () => {
     });
 });
 
+describe("end() — the merge fails but the rows can be sent in one batch", () => {
+    test("no row is sent on its own", async () => {
+        const db = makeDb();
+        (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
+            const sql = queries[0]?.query as string;
+            return Promise.resolve(sql.includes("autosql_stream__") && sql.includes("SELECT") ? fail() : ok({ affectedRows: 3 }));
+        });
+        const handle = makeHandle(makeHandler(db), db, { stagingCreated: true });
+        (handle as any)._perRowMerge = jest.fn();
+        const result = await handle.end();
+        expect(result).toMatchObject({ success: true, affectedRows: 3 });
+        expect((handle as any)._perRowMerge).not.toHaveBeenCalled();
+    });
+});
+
 describe("end() — rejected rows capture", () => {
     function makeRejectedDb() {
         const db = makeDb({ rejectedRowsTable: "rejected_rows", streamMaxRetries: 1 });
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string;
-            if (sql && sql.includes("autosql_stream__") && sql.includes("SELECT")) {
+            // The merge in the database, then the same rows sent in one batch.
+            if (sql && ((sql.includes("autosql_stream__") && sql.includes("SELECT")) || /^INSERT INTO \S*users/.test(sql))) {
                 return Promise.resolve(fail());
             }
             return Promise.resolve(ok({ affectedRows: 1 }));
@@ -529,7 +550,8 @@ describe("end() — rejected rows capture", () => {
         const db = makeDb({ streamMaxRetries: 1 });
         (db.runTransaction as jest.Mock).mockImplementation((queries: any[]) => {
             const sql = queries[0]?.query as string;
-            if (sql && sql.includes("autosql_stream__") && sql.includes("SELECT")) {
+            // The merge in the database, then the same rows sent in one batch.
+            if (sql && ((sql.includes("autosql_stream__") && sql.includes("SELECT")) || /^INSERT INTO \S*users/.test(sql))) {
                 return Promise.resolve(fail());
             }
             return Promise.resolve(ok({ affectedRows: 1 }));

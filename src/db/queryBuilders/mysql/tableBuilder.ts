@@ -18,6 +18,14 @@ function typedColumn(columnName: string, column: ColumnDefinition): string {
     return `${q(columnName)} ${type}${fraction}${length}`;
 }
 
+/** Left to themselves, MariaDB before 10.10 and MySQL before 8.0 make a TIMESTAMP required, store the current time for a null, and
+ * change it on every update. A default stops the last. Only MariaDB reads `M!` comments, so on MySQL a missing time is still an error. */
+function timestampRules(columnName: string, column: ColumnDefinition, rules: string): string {
+    if (serverTypeOf(requireType(columnName, column), DIALECT_CONFIG) !== "timestamp") return rules;
+    if (column.allowNull) return / NULL\b/.test(rules) ? rules : ` NULL${rules}`;
+    return /\bDEFAULT\b/.test(rules) ? rules : `${rules} /*M! DEFAULT CURRENT_TIMESTAMP${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""} */`;
+}
+
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLTableQueryBuilder = {
@@ -28,7 +36,7 @@ export const MySQLTableQueryBuilder = {
             if (column.autoIncrement && !["int", "bigint", "smallint", "tinyint"].includes(type)) {
                 throw new Error(`AUTO_INCREMENT is not supported on type ${type} in MySQL`);
             }
-            return `${typedColumn(columnName, column)}${column.autoIncrement ? " AUTO_INCREMENT" : ""}${nullabilityAndDefault(column, DIALECT_CONFIG)}`;
+            return `${typedColumn(columnName, column)}${column.autoIncrement ? " AUTO_INCREMENT" : ""}${timestampRules(columnName, column, nullabilityAndDefault(column, DIALECT_CONFIG))}`;
         });
         const { clauses, indexes, remainingIndexSlots } = keyClauses("mysql", table, headers, DIALECT_CONFIG.maxIndexCount || 64);
 
@@ -62,21 +70,14 @@ export const MySQLTableQueryBuilder = {
         });
     
         for (const [columnName, column] of Object.entries(changes.addColumns)) {
-            alterStatements.push(`ADD COLUMN ${typedColumn(columnName, column)}${addedColumnRules(column, DIALECT_CONFIG)}`);
+            alterStatements.push(`ADD COLUMN ${typedColumn(columnName, column)}${timestampRules(columnName, column, addedColumnRules(column, DIALECT_CONFIG))}`);
         };
 
         for (const [columnName, column] of Object.entries(changes.modifyColumns)) {
-            let columnDef = typedColumn(columnName, column);
-
-            if (changes.nullableColumns.includes(columnName)) {
-                columnDef += " NULL";
-            } else if (!column.allowNull) {
-                columnDef += " NOT NULL";
-            }
-
-            if (column.default !== undefined) {
-                columnDef += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
-            }
+            const allowNull = column.allowNull || changes.nullableColumns.includes(columnName);
+            let rules = changes.nullableColumns.includes(columnName) ? " NULL" : column.allowNull ? "" : " NOT NULL";
+            if (column.default !== undefined) rules += ` DEFAULT ${renderColumnDefault(column.default, DIALECT_CONFIG)}`;
+            const columnDef = `${typedColumn(columnName, column)}${timestampRules(columnName, { ...column, allowNull }, rules)}`;
 
             if (column.type && column.previousType && column.previousType !== column.type) {
                 const updateQuery = getUsingClause(columnName, column.previousType, column.type, table, schema);
