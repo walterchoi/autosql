@@ -4,9 +4,9 @@ import type { Database } from "./database";
 import { StagedSample, buildCountStagedKeysQuery, canSample } from '../helpers/stagedSample';
 import { driverErrorCode, isPlainTextBatch } from "./database";
 import type { AutoSQLHandler } from "./autosql";
-import type { DatabaseConfig, MetadataHeader, QueryResult, QueryStats, QueryWithParams, DataRow, OpenStreamOptions } from "../config/types";
-import { assertKeyIntegrity } from "../helpers/keyValidation";
-import { applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
+import type { ColumnDefinition, DatabaseConfig, MetadataHeader, QueryResult, QueryStats, QueryWithParams, DataRow, OpenStreamOptions, AbortResult } from "../config/types";
+import { assertKeyIntegrity, nullOrCell } from "../helpers/keyValidation";
+import { fillColumnDefaults, applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
 import { fitToTable } from "../helpers/fitToTable";
@@ -64,6 +64,7 @@ export class AutoSQLStreamHandle {
     /** Reporting only; `stagingState()` reads the table for the truth. */
     private cursorsWritten = new Set<string>();
     private readonly keyChecks: Pick<OpenStreamOptions, 'onDuplicateKey' | 'onNullKey'>;
+    private readonly assumeSchema: MetadataHeader;
 
     constructor(
         handler: AutoSQLHandler,
@@ -84,6 +85,8 @@ export class AutoSQLStreamHandle {
         this.resumable = resume?.resumable ?? false;
         this.recordsNulls = resume?.recordsNulls ?? true;
         this.signal = options?.signal;
+        this.assumeSchema = options?.assumeSchema ?? {};
+        fillColumnDefaults(this.assumeSchema); // refuses a column without a type now, not at end()
         this.keyChecks = { onDuplicateKey: options?.onDuplicateKey, onNullKey: options?.onNullKey };
 
         // Stops write() from creating a table that already exists.
@@ -125,7 +128,7 @@ export class AutoSQLStreamHandle {
         if (chunk.length === 0) return;
         const cursor = opts?.cursor;
         // Checked before anything is recorded, so a rejected chunk leaves the handle unchanged.
-        if (this.primaryKey?.length) assertKeyIntegrity(chunk, this.primaryKey, this.keyChecks);
+        if (this.primaryKey?.length) assertKeyIntegrity(chunk, this.primaryKey, this.keyChecks, (_column, value) => nullOrCell(value, this.db.getConfig()));
         if (cursor !== undefined) {
             if (!this.resumable) {
                 throw new Error(`autoSQLStream: a cursor is only meaningful on a stream opened with a sessionKey — a per-run staging table is dropped at the end of the run, so nothing could read the cursor back.`);
@@ -266,7 +269,7 @@ export class AutoSQLStreamHandle {
             const converted = <T>(fn: () => T) => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, fn));
 
             const tPrepare = perf();
-            const inferredMeta = fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete);
+            const inferredMeta = this.withDeclaredTypes(fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete));
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             applyKeyChange({ changes, updatedMetaData }, config);
             keepManagedColumns(updatedMetaData, currentMetaData);
@@ -378,10 +381,7 @@ export class AutoSQLStreamHandle {
             // The failure may be transient, and dropping would lose rows staged by earlier runs.
             const keepForResume = this.resumable && !promoted;
             if (this.stagingCreated && !keepForResume) {
-                const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
-                await this.db.runWithSignal(undefined, () => this.db.runTransaction([dropQ])).catch((e: unknown) => {
-                    this.db.error(`autoSQLStream: failed to drop staging table '${this.stagingTable}': ${errorMessage(e)}`);
-                });
+                await this.dropStaging();
             } else if (keepForResume) {
                 this.db.warn(`autoSQLStream: end() did not promote staged rows for '${this.table}'; keeping resumable staging table '${this.stagingTable}' so the run can be retried. Call abort() to discard it.`);
             }
@@ -470,11 +470,13 @@ export class AutoSQLStreamHandle {
     async stagingState(): Promise<{
         stagedRows: number;
         cursors: string[];
+        /** A page that was sent again counts each time. */
+        rowsByCursor: Record<string, number>;
         lastCursor: string | null;
         firstStagedAt: Date | null;
         lastStagedAt: Date | null;
     }> {
-        const empty = { stagedRows: 0, cursors: [], lastCursor: null, firstStagedAt: null, lastStagedAt: null };
+        const empty = { stagedRows: 0, cursors: [], rowsByCursor: {}, lastCursor: null, firstStagedAt: null, lastStagedAt: null };
         if (!this.stagingCreated) return empty;
         return this.db.runWithSchema(this.schema, async () => {
             const result = await this.db.runQuery(buildStagingStateQuery(this.stagingTable, this.db.getConfig()));
@@ -483,11 +485,15 @@ export class AutoSQLStreamHandle {
             const rows = result.results;
             let stagedRows = 0;
             const cursors: string[] = [];
+            const counts: [string, number][] = [];
             const stamps: Date[] = [];
             for (const r of rows) {
                 stagedRows += Number(pick(r, 'row_count')) || 0;
                 const c = pick(r, 'cursor_value');
-                if (c !== null && c !== undefined) cursors.push(String(c));
+                if (c !== null && c !== undefined) {
+                    cursors.push(String(c));
+                    counts.push([String(c), Number(pick(r, 'row_count')) || 0]);
+                }
                 for (const k of ['first_staged_at', 'last_staged_at']) {
                     const v = pick(r, k);
                     if (v) stamps.push(v instanceof Date ? v : new Date(v));
@@ -497,6 +503,7 @@ export class AutoSQLStreamHandle {
             return {
                 stagedRows,
                 cursors,
+                rowsByCursor: Object.fromEntries(counts),
                 lastCursor: cursors.length ? cursors[cursors.length - 1] : null,
                 firstStagedAt: stamps.length ? stamps[0] : null,
                 lastStagedAt: stamps.length ? stamps[stamps.length - 1] : null,
@@ -518,16 +525,32 @@ export class AutoSQLStreamHandle {
     }
 
     /** On a resumable stream this also discards rows from earlier runs; use {@link suspend} to keep them. */
-    async abort(): Promise<void> {
+    async abort(): Promise<AbortResult> {
         this.ended = true;
         return this.db.runWithSchema(this.schema, async () => {
-            if (this.stagingCreated) {
-                const dropQ = buildDropStreamStagingTableQuery(this.stagingTable, this.db.getConfig());
-                await this.db.runTransaction([dropQ]).catch((e: unknown) => {
-                    this.db.error(`autoSQLStream: failed to drop staging table during abort: ${errorMessage(e)}`);
-                });
-            }
+            const result = this.stagingCreated ? await this.dropStaging() : { dropped: true, stagingTable: this.stagingTable };
             this.handler.releaseStreamStaging(this.stagingTable);
+            return result;
         });
+    }
+
+    /** Never rejects. runTransaction reports a refused DROP in its result, so a catch alone would miss it. */
+    private async dropStaging(): Promise<AbortResult> {
+        const stagingTable = this.stagingTable;
+        const { success, error, errorCode } = await this.db.runWithSignal(undefined, () => this.db.runTransaction([buildDropStreamStagingTableQuery(stagingTable, this.db.getConfig())]))
+            .catch((e: unknown) => ({ success: false, error: errorMessage(e), errorCode: driverErrorCode(e) }));
+        if (success) return { dropped: true, stagingTable };
+        const next = this.resumable ? " The next stream with this sessionKey would load its rows again: drop it first." : "";
+        this.db.warn(`autoSQLStream: could not drop the staging table '${stagingTable}': ${error ?? "unknown error"}.${next}`);
+        return { dropped: false, stagingTable, error, errorCode };
+    }
+
+    private withDeclaredTypes(inferred: MetadataHeader): MetadataHeader {
+        const declared = Object.entries(this.assumeSchema).filter(([column]) => this.requireColumns().includes(column)).map(([column, definition]) => {
+            // A column whose values are all empty isn't inferred at all.
+            const { allowNull, primary, unique, index } = inferred[column] as ColumnDefinition | undefined ?? { allowNull: true };
+            return [column, { ...fillColumnDefaults({ [column]: definition })[column], ...Object.fromEntries(Object.entries({ allowNull, primary, unique, index }).filter(([name]) => definition[name as keyof typeof definition] === undefined)) }];
+        });
+        return { ...inferred, ...Object.fromEntries(declared) as MetadataHeader };
     }
 }

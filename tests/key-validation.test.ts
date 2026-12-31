@@ -1,15 +1,15 @@
 import { DuplicateKeyError, NullKeyError } from "../src/errors";
-import { assertKeyIntegrity, findDuplicateKeyRows, findNullKeyRows, isNullishKeyCell } from "../src/helpers/keyValidation";
+import { assertKeyIntegrity, findDuplicateKeyRows, findNullKeyRows, nullOrCell } from "../src/helpers/keyValidation";
 import * as autosql from "../src";
 
 const SECRET = "pii-key-7731@example.com";
 
-describe("isNullishKeyCell", () => {
+describe("nullOrCell", () => {
     test.each([null, undefined, "", "null", "\\N"])("%p is nullish", (v) => {
-        expect(isNullishKeyCell(v)).toBe(true);
+        expect(nullOrCell(v)).toBeNull();
     });
     test.each([0, "0", false, " ", "NULL", "x"])("%p is a real value", (v) => {
-        expect(isNullishKeyCell(v)).toBe(false);
+        expect(nullOrCell(v)).toBe(v);
     });
 });
 

@@ -95,6 +95,24 @@ if (stream.truncated) { /* maxRows or maxBytes left rows out */ }
 | `maxRows`, `maxBytes` | none | Stop early and set `truncated`. Bytes are an estimate |
 | `timeoutMs` | none | For the whole read, including your own work between batches |
 | `signal` | none | An `AbortSignal` |
+| `statementTimeoutMs` | none | The server ends the query after this long, even if your process has died |
+| `lockTimeoutMs` | none | How long the server waits for a lock |
+| `idleTimeoutMs` | none | How long the server waits for you between batches |
+| `timeZone` | the server's | The session's time zone, such as `UTC` or `+10:00` |
+| `pgSettings` | the server's | Postgres only: `extra_float_digits`, `IntervalStyle`, `DateStyle` and `bytea_output`, which decide how values are written as text |
+
+The last five are set on the server, inside the read transaction. Afterwards the connection is as it was, so nothing leaks into the next query.
+
+| | Postgres | MySQL | MariaDB | SQL Server |
+| --- | --- | --- | --- | --- |
+| `statementTimeoutMs` | **each batch**, so set `timeoutMs` too. `57014` | the whole read, your own work included. `ER_QUERY_TIMEOUT` | as MySQL. `ER_STATEMENT_TIMEOUT` | refused: it has no such limit |
+| `lockTimeoutMs` | `55P03` | whole seconds, rounded up. `ER_LOCK_WAIT_TIMEOUT` | as MySQL | `1222` |
+| `idleTimeoutMs` | ends the read: `25P03` | whole seconds. Only counts once the server has more to send than the network holds. `PROTOCOL_CONNECTION_LOST` | as MySQL | refused |
+| `timeZone` | an unknown one gives `22023` | `ER_UNKNOWN_TIME_ZONE`. Names other than `UTC` need the server's time zone tables | as MySQL | refused: its sessions have none |
+
+A code in the table is what `error.code` holds. An option that a database can't keep to throws at once instead of being ignored.
+
+⚠ **Dates and times arrive as JavaScript `Date`s, which keep milliseconds only.** To get microseconds, or a MySQL time exactly as stored, select the column as text: `col::text`, or `CAST(col AS CHAR)`.
 
 - **It reads only.** MySQL and Postgres refuse writes. SQL Server has no read-only transactions, so there a write is rolled back.
 - **It holds one connection until the loop ends.** `break` or an error ends it too. On MySQL that closes the connection, because the server can't be told to stop sending.

@@ -4,9 +4,9 @@ import { isKeyedUpsert, primaryKeysOf } from "../db/queryBuilders/shared/insertB
 import { DuplicateKeyError, NullKeyError } from "../errors";
 import { isNullValue, sqlize } from "./utilities";
 
-/** The cell values type inference treats as NULL. */
-export function isNullishKeyCell(value: unknown): boolean {
-    return isNullValue(value);
+/** Null for what is stored as null, which `nullValues` can change: with `[]` an empty text is a key like any other. */
+export function nullOrCell(value: unknown, config?: DatabaseConfig): unknown {
+    return isNullValue(value, config) ? null : value;
 }
 
 /** Staging and parameter binding both stringify, so `1` and `'1'` land as the same key and must compare equal here. */
@@ -17,13 +17,13 @@ function keyCell(value: unknown): string {
 }
 
 function keyCells(row: DataRow, keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): unknown[] {
-    return keyColumns.map((col): unknown => normalize ? normalize(col, row[col]) : row[col]);
+    return keyColumns.map((col): unknown => normalize ? normalize(col, row[col]) : nullOrCell(row[col]));
 }
 
 export function findNullKeyRows(rows: DataRow[], keyColumns: string[], normalize?: (column: string, value: unknown) => unknown): number[] {
     const out: number[] = [];
     rows.forEach((row, i) => {
-        if (keyCells(row, keyColumns, normalize).some(isNullishKeyCell)) out.push(i);
+        if (keyCells(row, keyColumns, normalize).some(cell => cell === null || cell === undefined)) out.push(i);
     });
     return out;
 }
@@ -34,7 +34,7 @@ export function findDuplicateKeyRows(rows: DataRow[], keyColumns: string[], norm
     const duplicated = new Set<number>();
     rows.forEach((row, i) => {
         const cells = keyCells(row, keyColumns, normalize);
-        if (cells.some(isNullishKeyCell)) return;
+        if (cells.some(cell => cell === null || cell === undefined)) return;
         // JSON-encoded so a separator inside a value can't make two keys look alike.
         const key = JSON.stringify(cells.map(keyCell));
         const first = firstSeen.get(key);
@@ -55,7 +55,7 @@ export function keepLastOfEachKey(rows: DataRow[], keyColumns: string[], normali
     const places = new Map<string, number>();
     for (const row of rows) {
         const cells = keyCells(row, keyColumns, normalize);
-        const key = cells.some(isNullishKeyCell) ? null : JSON.stringify(cells.map(keyCell));
+        const key = cells.some(cell => cell === null || cell === undefined) ? null : JSON.stringify(cells.map(keyCell));
         const place = key === null ? undefined : places.get(key);
         if (place === undefined) {
             if (key !== null) places.set(key, kept.length);

@@ -60,6 +60,17 @@ export interface OpenStreamOptions {
   onDuplicateKey?: 'last_wins' | 'error';
   /** Checked per `write()` chunk against the declared `primaryKey`; does nothing without one. */
   onNullKey?: 'driver' | 'error';
+  /** Types for columns you already know, such as text for a code with leading zeros. The rest are inferred, and so is what you
+   * leave out of a column, such as `allowNull`. A column that no row has is not added. */
+  assumeSchema?: MetadataHeader;
+}
+
+/** `dropped: false` means the staged rows are still there, and the next stream with this `sessionKey` takes them up again. */
+export interface AbortResult {
+  dropped: boolean;
+  stagingTable: string;
+  error?: string;
+  errorCode?: string;
 }
 
 export interface TablePreview {

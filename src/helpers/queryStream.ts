@@ -1,4 +1,4 @@
-import type { DataRow } from "../config/types";
+import type { DataRow, supportedDialects } from "../config/types";
 
 export interface QueryStreamOptions {
     params?: unknown[];
@@ -11,7 +11,39 @@ export interface QueryStreamOptions {
     /** For the whole read, including the time your own code takes between batches. */
     timeoutMs?: number;
     signal?: AbortSignal;
+    /** Kept by the server, so it still ends the query if this process dies. On Postgres it limits each batch, so set `timeoutMs` too.
+     * Not on SQL Server, which has no such limit. */
+    statementTimeoutMs?: number;
+    /** How long the server waits for a lock. MySQL and MariaDB count whole seconds, rounded up. */
+    lockTimeoutMs?: number;
+    /** How long the server waits for you between batches. Not on SQL Server. */
+    idleTimeoutMs?: number;
+    /** The session's time zone, such as `UTC` or `+10:00`. Not on SQL Server, whose sessions have none. */
+    timeZone?: string;
+    /** Postgres only: how values are written as text, which a server or a login can have changed. */
+    pgSettings?: PgReadSettings;
 }
+
+export interface PgReadSettings {
+    /** 1 or more gives floats their exact value, the default since Postgres 12. */
+    extra_float_digits?: number;
+    IntervalStyle?: "postgres" | "postgres_verbose" | "sql_standard" | "iso_8601";
+    /** Such as `ISO, YMD`. Only `ISO` is taken: the driver misreads dates in the other styles. */
+    DateStyle?: "ISO" | "ISO, YMD" | "ISO, MDY" | "ISO, DMY";
+    bytea_output?: "hex" | "escape";
+}
+
+const PG_SETTINGS: { [name in keyof Required<PgReadSettings>]: (string | number)[] } = {
+    extra_float_digits: [0, 1, 2, 3],
+    IntervalStyle: ["postgres", "postgres_verbose", "sql_standard", "iso_8601"],
+    DateStyle: ["ISO", "ISO, YMD", "ISO, MDY", "ISO, DMY"],
+    bytea_output: ["hex", "escape"],
+};
+
+/** The options that the server itself keeps to. */
+export type ServerLimits = Pick<QueryStreamOptions, "statementTimeoutMs" | "lockTimeoutMs" | "idleTimeoutMs" | "timeZone" | "pgSettings">;
+
+const MAX_SERVER_MS = 2_147_483_647;
 
 export interface ReadProgress { rowCount: number; byteCount: number; truncated: boolean; }
 
@@ -34,10 +66,25 @@ export class QueryStream implements AsyncIterable<DataRow[]>, Readonly<ReadProgr
     }
 }
 
-export function assertStreamOptions(options: QueryStreamOptions): void {
-    for (const name of ["batchSize", "maxRows", "maxBytes", "timeoutMs"] as const) {
+export function assertStreamOptions(options: QueryStreamOptions, dialect?: supportedDialects): void {
+    for (const name of ["batchSize", "maxRows", "maxBytes", "timeoutMs", "statementTimeoutMs", "lockTimeoutMs", "idleTimeoutMs"] as const) {
         const value = options[name];
         if (value !== undefined && (!Number.isInteger(value) || value < 1)) throw new Error(`queryStream: ${name} must be a positive whole number.`);
+    }
+    for (const name of ["statementTimeoutMs", "lockTimeoutMs", "idleTimeoutMs"] as const) {
+        if ((options[name] ?? 0) > MAX_SERVER_MS) throw new Error(`queryStream: ${name} can't be more than ${MAX_SERVER_MS}.`);
+    }
+    if (options.timeZone !== undefined && !/^[A-Za-z0-9_+\-:/]{1,64}$/.test(options.timeZone)) throw new Error("queryStream: timeZone must be a name such as 'UTC' or an offset such as '+10:00'.");
+    for (const [name, value] of Object.entries(options.pgSettings ?? {}) as [keyof PgReadSettings, string | number | undefined][]) {
+        if (dialect !== undefined && dialect !== "pgsql") throw new Error("queryStream: pgSettings is for Postgres only.");
+        // Never any setting: a caller could pass on a name such as `role`.
+        const allowed = Object.hasOwn(PG_SETTINGS, name) ? PG_SETTINGS[name] : undefined;
+        if (!allowed) throw new Error(`queryStream: pgSettings takes ${Object.keys(PG_SETTINGS).join(", ")}, not ${name}.`);
+        if (value !== undefined && !allowed.includes(value)) throw new Error(`queryStream: pgSettings.${name} must be one of ${allowed.join(" / ")}.`);
+    }
+    // Ignoring one would leave the caller believing that the server is protected.
+    for (const name of ["statementTimeoutMs", "idleTimeoutMs", "timeZone"] as const) {
+        if (dialect === "sqlserver" && options[name] !== undefined) throw new Error(`queryStream: SQL Server has no ${name}.${name === "timeZone" ? "" : " Use timeoutMs, which cancels the query from here."}`);
     }
 }
 

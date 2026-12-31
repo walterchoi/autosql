@@ -138,7 +138,7 @@ for (; page; page = nextPage(page)) {
 await stream.end();
 ```
 
-`stagingState()` returns `{ stagedRows, cursors, lastCursor, firstStagedAt, lastStagedAt }`. It
+`stagingState()` returns `{ stagedRows, cursors, rowsByCursor, lastCursor, firstStagedAt, lastStagedAt }`. It
 reads the staging table rather than the handle, so it works on a stream whose rows a *different*
 process staged — which is the whole point after a lambda dies.
 
@@ -169,6 +169,25 @@ Two things worth knowing about them:
 
 autosql still owns no part of *your* pagination: it doesn't know what a cursor means, only that
 it should keep it next to the rows it arrived with and hand it back.
+
+## Declaring column types
+
+A stream infers types from its rows. If you know better, pass `assumeSchema` when you open it:
+
+```ts
+const stream = await db.openStream('orders', 'my_schema', ['id'], {
+  assumeSchema: { code: { type: 'varchar', length: 20 }, amount: { type: 'decimal', length: 38, decimal: 18 }, at: { type: 'datetime', fractionDigits: 6 } },
+});
+```
+
+Send numbers beyond 2^53, long decimals and microseconds as strings, because JavaScript numbers and `Date`s can't hold them. Empty text, `'null'` and
+`'\N'` are stored as null, also in a column declared as text. **For an exact copy, set [`nullValues: []`](configuration.md)** in the `Database` config: then only a
+real `null` or `undefined` becomes null.
+
+## When the staging table can't be dropped
+
+`abort()` resolves to `{ dropped, stagingTable, error?, errorCode? }`. With `dropped: false`, for example for a login without the right to drop tables, the staged
+rows are still there, and the next stream with the same `sessionKey` would load them. `end()` reports the same in `result.warnings`; its own rows are saved.
 
 ## A re-sent page versus a source duplicate
 

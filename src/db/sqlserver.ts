@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { once } from "events";
 import type { Socket } from "net";
 import { Database, asQuery, isPlainTextBatch } from "./database";
+import type { ServerLimits } from "../helpers/queryStream";
 import type { AlterPlan, ArrayInsertBuilder } from "./database";
 import type { MssqlModule, MssqlPool, MssqlTransaction } from "./mssqlTypes";
 import { SQL_SERVER_PERMANENT_ERRORS } from "./permanentErrors/sqlserver";
@@ -340,6 +341,13 @@ export class SqlServerDatabase extends Database {
 
     /** SQL Server has no read-only transactions. */
     protected startReadOnly(client: MssqlTransaction): Promise<void> { return this.begin(client); }
+
+    protected async setServerLimits(client: MssqlTransaction, { lockTimeoutMs = -1 }: ServerLimits): Promise<() => Promise<void>> {
+        const { rows: [{ before }] } = await this.executeQuery("SELECT @@LOCK_TIMEOUT AS before", client);
+        const set = async (ms: number) => { await this.executeQuery(`SET LOCK_TIMEOUT ${ms}`, client); };
+        await set(lockTimeoutMs);
+        return () => set(Number(before));
+    }
 
     protected async *readRows(client: MssqlTransaction, { query, params = [] }: QueryWithParams): AsyncGenerator<DataRow, void, undefined> {
         const request = new this.sql.Request(client);

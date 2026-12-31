@@ -1,6 +1,8 @@
 services:
   mysql:
     image: mysql:latest
+    # For bulkLoad. Set here, because a test that sets it on the server helps only the tests after it.
+    command: ["--local-infile=1"]
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: mysql

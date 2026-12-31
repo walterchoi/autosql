@@ -13,6 +13,7 @@ import { PostgresInsertQueryBuilder } from "./queryBuilders/pgsql/insertBuilder"
 import { AutoSQLHandler } from "./autosql";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { rowBytes } from "../helpers/queryStream";
+import type { ServerLimits } from "../helpers/queryStream";
 const DIALECT_CONFIG = PGSQL_CONFIG
 
 const ARRAY_INSERT_MIN_ROWS = 300;
@@ -76,7 +77,10 @@ export class PostgresDatabase extends Database {
             });
             pool.on("error", this.ignoreLostConnection);
             // The pool listens only while a client is idle. For one in use, the next query reports the loss.
-            pool.on("connect", client => { client.on("error", () => undefined); });
+            pool.on("connect", client => {
+                // The first error is the reason; a plain "connection terminated" follows it.
+                client.on("error", error => { if (!this.lost.has(client)) this.lost.set(client, error); });
+            });
             this.connection = pool;
             return Promise.resolve();
         } catch (error) {
@@ -242,13 +246,21 @@ export class PostgresDatabase extends Database {
         }
     }
 
+    protected async setServerLimits(client: PoolClient, { statementTimeoutMs, lockTimeoutMs, idleTimeoutMs, timeZone, pgSettings }: ServerLimits): Promise<undefined> {
+        const settings = Object.entries({ statement_timeout: statementTimeoutMs, lock_timeout: lockTimeoutMs, idle_in_transaction_session_timeout: idleTimeoutMs, TimeZone: timeZone, ...pgSettings })
+            .filter(([, value]) => value !== undefined);
+        // `true` keeps each to this transaction, like SET LOCAL.
+        await client.query(`SELECT ${settings.map((_, i) => `set_config($${i * 2 + 1}, $${i * 2 + 2}, true)`).join(", ")}`, settings.flatMap(([name, value]) => [name, String(value)]));
+    }
+
     protected async *readRows(client: PoolClient, { query, params = [] }: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined> {
         // With parameters or not, the server refuses a second statement in the extended protocol.
         await client.query({ text: `DECLARE _autosql_read NO SCROLL CURSOR FOR ${query}`, values: params, queryMode: "extended" } as pg.QueryConfig);
         // A fetch arrives whole, so its size follows the width of the rows seen so far.
         let next = Math.min(fetchSize, 50);
         for (;;) {
-            const { rows } = await client.query<DataRow>(`FETCH ${next} FROM _autosql_read`);
+            // The server says why it closed the connection, such as idleTimeoutMs, before the next fetch finds it closed.
+            const { rows } = await client.query<DataRow>(`FETCH ${next} FROM _autosql_read`).catch((error: unknown) => { throw this.lost.get(client) ?? error; });
             yield* rows;
             if (rows.length < next) return;
             const width = Math.max(1, ...rows.slice(-50).map(rowBytes));
@@ -260,6 +272,7 @@ export class PostgresDatabase extends Database {
     protected discardRead(): Promise<void> { return Promise.resolve(); }
 
     private currentSchema: string | undefined;
+    private lost = new WeakMap<object, Error>();
 
     public async defaultSchema(): Promise<string | undefined> {
         if (this.currentSchema === undefined) {

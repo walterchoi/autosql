@@ -1,4 +1,4 @@
-## [4.2.0] - Unreleased
+## [4.2.0] - 2026-12-31
 
 ### ✨ New
 - **`dialAddress`** connects to an IP address you have already checked, while `host` stays the name that TLS checks the certificate
@@ -11,6 +11,12 @@
   `docs/configuration.md`.
 - **`queryStream`** reads a large result in batches, with limits on rows, bytes and time, in a read-only transaction. Reading
   400 MB took 46 to 114 MB of extra memory, against about 480 MB with `runQuery`. See `docs/api.md`.
+- **`queryStream` can set limits on the server itself:** `statementTimeoutMs`, `lockTimeoutMs`, `idleTimeoutMs`, `timeZone`, and on Postgres
+  `pgSettings`. They still end a query after your process has died, and nothing leaks into the next one. `docs/api.md` lists what each database supports.
+- **`openStream` takes `assumeSchema`**, the types of columns you already know, as `autoSQL` does.
+- **`abort()` says whether the staging table is gone.** A refused `DROP` was hidden, and the next stream with that `sessionKey` loaded the old rows
+  again. `end()` now warns about it too.
+- **`stagingState()` returns `rowsByCursor`.**
 - **A stream's `end()` no longer holds every row in memory.** It keeps the first 10,000 rows and any later one that shows something
   new. With 150,000 rows on Postgres, 208 MB of extra memory became 35 MB or less. **A new table
   only benefits if you pass a `primaryKey`.** `docs/streaming.md` lists when all rows are still read.
@@ -51,6 +57,13 @@
 - **Postgres: an upsert with many columns no longer fails** on the 65,535-value limit, which 100 rows of more than 655
   columns reached.
 - **Rejected rows are written in statements each engine accepts.** Postgres failed above 16,383 of them.
+- **MariaDB before 10.10 (and MySQL before 8.0): a missing time is stored as null.** It was stored as the current time, without an error, because these
+  servers make a `TIMESTAMP` column required unless told otherwise. On MariaDB, a required time also no longer changes to the current time when a
+  later load updates the row without sending it.
+  - **⚠ Existing tables keep the old column, and go on storing wrong times.** This finds the columns:
+    `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND DATA_TYPE = 'timestamp' AND IS_NULLABLE = 'NO';`
+  - To repair one, use its own type: `ALTER TABLE your_table MODIFY COLUMN your_column TIMESTAMP NULL DEFAULT NULL;`. Then load the rows again, because the
+    wrong times already stored can't be told from real ones.
 - **MySQL: streams no longer cut a number at its thousands separator.** `"1,234.5"` sent as text into a decimal column was stored as `1`,
   without an error. **Check numbers with separators that were streamed into MySQL.** `autoSQL` was never affected.
 - **MySQL: streams with `true`/`false` or a time ending in `Z` no longer load row by row.** MySQL refused such text, and
@@ -61,6 +74,7 @@
   table in a schema named after the database. It now uses the connection's own schema (`dbo` on SQL Server).
 - **Postgres and SQL Server: history keeps every version when several loads add the same new row at once.** Some were lost.
   Loads with `addHistory` into one table now take turns for their final step.
+- **`nullValues: []` works for keys too.** Checks on the key still took an empty text, `'null'` and `'\N'` for a missing value.
 - **Postgres: a stream page can hold more than 65,535 values.** `write()` failed, for example with 10,000 rows of 8 columns.
 - **Numbers from 1000 up are no longer taken for text when the load also has a decimal.** One `12.5` or `1,234.5` anywhere settled
   the number format, and then a plain `1000` didn't fit it. Streams were hit whatever you sent, and `autoSQL` when numbers came as

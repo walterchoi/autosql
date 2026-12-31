@@ -76,7 +76,7 @@ describe.each(["mysql", "pgsql"] as const)("dialAddress and TLS (%s)", dialect =
     test("an IP address as host is refused, and the error says what to set", async () => {
         const { logins, error } = await query("127.0.0.1");
         expect(logins).toBe(0);
-        expect(error).toMatch(/dialAddress.*ssl\.verifyIdentity: false/);
+        expect(error).toMatch(/Set `host` to a name on the certificate.*dialAddress/);
     });
 });
 

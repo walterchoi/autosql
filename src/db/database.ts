@@ -14,7 +14,7 @@ import { setSSH } from '../helpers/ssh';
 import { ABORTED, COMMIT_UNKNOWN, CONNECT_TIMEOUT, ConnectTimeoutError, LoadAbortedError, QueryAbortedError, SchemaLockTimeoutError, errorMessage } from '../errors';
 import { LoadReport } from '../helpers/loadReport';
 import { QueryStream, assertStreamOptions, limitRows, unlessGivenUp } from '../helpers/queryStream';
-import type { QueryStreamOptions, ReadProgress } from '../helpers/queryStream';
+import type { QueryStreamOptions, ReadProgress, ServerLimits } from '../helpers/queryStream';
 
 export function asQuery(query: QueryInput): QueryWithParams {
     return typeof query === "string" ? { query, params: [] } : query;
@@ -502,7 +502,7 @@ export abstract class Database {
     /** Reads a result in batches, without holding all of it in memory. In a read-only transaction, which SQL Server doesn't have:
      * there it is rolled back instead. Uses one connection until the loop ends, `break` included. */
     public queryStream(query: string, options: QueryStreamOptions = {}): QueryStream {
-        assertStreamOptions(options);
+        assertStreamOptions(options, this.config.sqlDialect);
         if (!isValidSingleQuery(query, this.config.sqlDialect)) throw new Error("queryStream: only one SQL statement can be read.");
         return new QueryStream(progress => this.readInBatches({ query, params: options.params ?? [] }, options, progress));
     }
@@ -527,7 +527,11 @@ export abstract class Database {
         signal.addEventListener("abort", stop, { once: true });
         const rows = this.readRows(client, query, options.batchSize ?? 1000);
         let clean = false;
+        let restore: (() => Promise<void>) | undefined;
         try {
+            if ([options.statementTimeoutMs, options.lockTimeoutMs, options.idleTimeoutMs, options.timeZone, ...Object.values(options.pgSettings ?? {}) as unknown[]].some(limit => limit !== undefined)) {
+                restore = await Promise.race([this.setServerLimits(client, options), gaveUp]);
+            }
             for await (const batch of unlessGivenUp(limitRows(rows, options, progress), gaveUp)) {
                 throwIfStopped();
                 yield batch;
@@ -541,7 +545,7 @@ export abstract class Database {
         } finally {
             signal.removeEventListener("abort", stop);
             clearTimeout(fallback);
-            await this.endRead(client, clean && !progress.truncated);
+            await this.endRead(client, clean && !progress.truncated, restore);
         }
     }
 
@@ -565,9 +569,10 @@ export abstract class Database {
         }
     }
 
-    private async endRead(client: unknown, readToEnd: boolean): Promise<void> {
+    private async endRead(client: unknown, readToEnd: boolean, restore?: () => Promise<void>): Promise<void> {
         try {
             if (!readToEnd) await this.discardRead(client);
+            await restore?.();
             await this.rollback(client);
         } catch {
             this.destroyConnection(client);
@@ -579,6 +584,9 @@ export abstract class Database {
     protected async startReadOnly(client: unknown): Promise<void> {
         await this.executeQuery("START TRANSACTION READ ONLY;", client);
     }
+
+    /** Inside the read transaction. Returns what puts the connection back as it was, if the rollback doesn't. */
+    protected abstract setServerLimits(client: unknown, limits: ServerLimits): Promise<(() => Promise<void>) | undefined>;
 
     /** `fetchSize` is a hint. */
     protected abstract readRows(client: unknown, query: QueryWithParams, fetchSize: number): AsyncGenerator<DataRow, void, undefined>;

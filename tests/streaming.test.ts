@@ -171,9 +171,9 @@ describe("AutoSQLStreamHandle", () => {
         const handle = new AutoSQLStreamHandle(handler as any, db as any, "users", "autosql_stream__users__abc12345", undefined, undefined);
         (handle as any).stagingCreated = true;
 
-        await expect(handle.abort()).resolves.toBeUndefined();
+        await expect(handle.abort()).resolves.toMatchObject({ dropped: false, error: "permission denied" });
 
-        expect(db.error).toHaveBeenCalledWith(expect.stringContaining("failed to drop staging table during abort"));
+        expect(db.warn).toHaveBeenCalledWith(expect.stringContaining("could not drop the staging table"));
         expect(handler.releaseStreamStaging).toHaveBeenCalledWith("autosql_stream__users__abc12345");
     });
 });
