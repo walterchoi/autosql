@@ -2,14 +2,17 @@ services:
   mysql:
     image: mysql:latest
     # For bulkLoad. Set here, because a test that sets it on the server helps only the tests after it.
-    command: ["--local-infile=1"]
+    # The rest, and keeping the data in memory, stops MySQL from waiting for the disk: on a busy PC each new table took seconds, and
+    # tests ran out of time. Nothing in it needs to outlive the container.
+    command: ["--local-infile=1", "--skip-log-bin", "--innodb-flush-log-at-trx-commit=0", "--innodb-doublewrite=0"]
+    tmpfs:
+      - /var/lib/mysql
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: mysql
     ports:
       - "3306:3306"
     volumes:
-      - mysql_data:/var/lib/mysql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
@@ -69,6 +72,5 @@ services:
       start_period: 40s
 
 volumes:
-  mysql_data:
   pg_data:
   sqlserver_data:
