@@ -88,6 +88,9 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
                 throw new Error("dialAddress needs `host` to be the server's name, which its TLS certificate is checked against.");
             }
         }
+        for (const order of [merged.dateOrder, ...Object.values(merged.columnDateOrders ?? {})] as unknown[]) {
+            if (order !== undefined && order !== null && order !== "DMY" && order !== "MDY") throw new Error(`dateOrder and columnDateOrders take 'DMY' or 'MDY', not ${JSON.stringify(order)}.`);
+        }
         if (merged.resumableStagingMaxAgeDays !== undefined && (!Number.isInteger(merged.resumableStagingMaxAgeDays) || merged.resumableStagingMaxAgeDays < 1)) {
             throw new Error("resumableStagingMaxAgeDays must be a whole number of days, 1 or more.");
         }

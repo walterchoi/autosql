@@ -3,20 +3,48 @@ import type { DatabaseConfig, DataRow, DateOrder, MetadataHeader } from "../conf
 import { GROUPINGS } from "../config/groupings";
 import { isNullValue } from "./utilities";
 
-const DAY_AND_MONTH = /^(\d{2})[-/.](\d{2})[-/.](\d{4})$/;
+/** 26/03/2026, 26-3-2026 or 26.3.2026 10:15 PM. Not 26/03/26, whose century is a guess. */
+const DAY_AND_MONTH = /^\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:(?:\s*,\s*|[ T])(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?(?:\s*([AaPp])\.?[Mm]\.?)?\s*(Z|[+-]\d{2}:?\d{2})?)?\s*$/;
 
-function dayAndMonth(value: unknown): [string, string, string] | null {
-    // Checked by hand first: this runs on every cell of a load.
-    if (typeof value !== "string" || value.length !== 10 || value.charCodeAt(2) < 45 || value.charCodeAt(2) > 47) return null;
+/** The two parts that could be the day, in the order written, with the year and, if there is one, the time as ISO writes it. */
+type WrittenDate = [first: string, second: string, year: string, time: string];
+
+const isSeparator = (code: number) => code >= 45 && code <= 47; // - . /
+
+/** Rules nearly every value out without a pattern: this looks at each cell of a load. */
+function couldBeWrittenDate(value: unknown): value is string {
+    if (typeof value !== "string" || value.length < 6 || value.length > 50) return false;
+    return isSeparator(value.charCodeAt(1)) || isSeparator(value.charCodeAt(2)) || value.charCodeAt(0) <= 32;
+}
+
+function dayAndMonth(value: unknown): WrittenDate | null {
+    if (!couldBeWrittenDate(value)) return null;
     const match = DAY_AND_MONTH.exec(value);
-    return match && [match[1], match[2], match[3]];
+    if (!match) return null;
+    const [, first, second, year, hour, minute, seconds = "00", fraction = "", half, zone = ""] = match as (string | undefined)[] as string[];
+    const parts = [first.padStart(2, "0"), second.padStart(2, "0"), year] as const;
+    if ((hour as string | undefined) === undefined) return [...parts, ""];
+    let hours = Number(hour);
+    if ((half as string | undefined) !== undefined) {
+        if (hours < 1 || hours > 12) return null;
+        hours = hours % 12 + (half.toLowerCase() === "p" ? 12 : 0);
+    }
+    if (hours > 23 || Number(minute) > 59 || Number(seconds) > 59) return null;
+    return [...parts, `T${String(hours).padStart(2, "0")}:${minute}:${seconds}${fraction}${zone}`];
+}
+
+/** What a value shows about its order, for the sample of a large stream, which must keep one of each. */
+export function describeWrittenDate(text: string): string {
+    const date = dayAndMonth(text);
+    if (!date) return isUnreadDate(text) ? "unread" : "";
+    return `${Number(date[0]) > 12 ? "D" : "d"}${Number(date[1]) > 12 ? "M" : "m"}${date[0] === date[1] ? "=" : ""}${date[3] ? "T" : ""}${isPlausibleDate(date) ? "" : "?"}`;
 }
 
 const EARLIEST_YEAR = 1900;
 const LATEST_YEAR = 2100;
 
 /** A real day of a year a date could have: a code such as 13-05-4410 is neither. 31 December 9999 is how systems write "no end". */
-export function isPlausibleDate([first, second, year]: [string, string, string]): boolean {
+function isPlausibleDate([first, second, year]: WrittenDate): boolean {
     const [a, b, y] = [Number(first), Number(second), Number(year)];
     // Only a part over 12 says which is which; with neither, both orders are real days or neither is.
     const [day, month] = b > 12 ? [b, a] : [a, b];
@@ -38,19 +66,24 @@ type Orders = Record<string, DateOrder | null> & { [LENDS]?: string[]; [NEVER]?:
 export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known: Orders = {}): Record<string, DateOrder | null> {
     const evidence = new Map<string, Set<DateOrder>>();
     const never = new Set(known[NEVER]);
-    for (const row of rows) {
+    const read = (row: DataRow): void => {
         for (const column in row) {
             const value: unknown = row[column];
-            if (value === null || value === undefined || isNullValue(value, config)) continue;
+            if (config.addNested && typeof value === "object" && value !== null && config.nestedTables?.some(table => table.endsWith(`_${column}`))) {
+                // The fields of a nested table's rows, which go by their own names.
+                for (const item of [value].flat() as unknown[]) if (typeof item === "object" && item !== null && !Array.isArray(item)) read(item);
+                continue;
+            }
             const date = dayAndMonth(value);
-            if (!date || !isPlausibleDate(date)) never.add(column);
+            if ((!date || !isPlausibleDate(date)) && !never.has(column) && !isNullValue(value, config)) never.add(column);
             if (!date || date[0] === date[1]) continue;
             let own = evidence.get(column);
             if (!own) evidence.set(column, own = new Set());
             if (Number(date[0]) > 12) own.add("DMY");
             else if (Number(date[1]) > 12) own.add("MDY");
         }
-    }
+    };
+    for (const row of rows) read(row);
     const proven = new Set([...known[PROVEN] ?? [], ...[...evidence.values()].flatMap(own => [...own])]);
     const all = new Set([...Object.values(known).filter(order => order !== null), ...proven]);
     const only = (orders: Set<DateOrder>): DateOrder | null => orders.size === 1 ? [...orders][0] : null;
@@ -61,7 +94,7 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
     const lent = lenders.some(column => evidence.get(column)?.has(shared as DateOrder) || known[column] === shared) ? shared : null;
     const result: Orders = { ...known };
     for (const [column, own] of evidence) {
-        result[column] = config.dateOrder ?? known[column] ?? (own.size > 0 ? only(own) : lent);
+        result[column] = config.columnDateOrders?.[column] ?? config.dateOrder ?? known[column] ?? (own.size > 0 ? only(own) : lent);
     }
     result[LENDS] = lenders;
     result[NEVER] = [...never];
@@ -69,28 +102,78 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
     return result;
 }
 
-// A day, a month and a year with a one digit part, a two digit year or a time: written like a date, and not yet read as one.
-const UNREAD_DATE = /^\s*\d{1,2}[-/.]\d{1,2}[-/.](?:\d{4}|\d{2})(?:(?:\s*,\s*|[ T])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]\.?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?\s*$/;
+// Written like a date, but with a two digit year or a time that isn't one.
+const LIKE_A_DATE = /^\s*\d{1,2}[-/.]\d{1,2}[-/.](?:\d{4}|\d{2})(?:(?:\s*,\s*|[ T])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]\.?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?\s*$/;
 
 export function isUnreadDate(value: unknown): boolean {
-    return typeof value === "string" && dayAndMonth(value) === null && UNREAD_DATE.test(value);
+    return couldBeWrittenDate(value) && dayAndMonth(value) === null && LIKE_A_DATE.test(value);
+}
+
+/** True for a date that a database would read by its own settings. */
+export function isWrittenDate(value: unknown): boolean {
+    return dayAndMonth(value) !== null;
 }
 
 const FIX = "Set dateOrder to 'DMY' or 'MDY', or send dates as YYYY-MM-DD.";
+
+const orderOf = (column: string, config?: DatabaseConfig): DateOrder | null => config?.columnDateOrders?.[column] ?? config?.dateOrder ?? null;
+
+function readAs([first, second, year, time]: WrittenDate, order: DateOrder | null): string | null {
+    const [day, month] = order === "MDY" ? [second, first] : [first, second];
+    return Number(month) > 12 ? null : `${year}-${month}-${day}${time}`;
+}
 
 /** Never swaps day and month to make a date fit: 3 April stored as 4 March looks valid and can't be spotted later. */
 export function toIsoDate(value: unknown, column: string, config?: DatabaseConfig): unknown {
     const date = dayAndMonth(value);
     if (!date) return value;
-    const order = config?.columnDateOrders?.[column] ?? config?.dateOrder ?? null;
-    if (order === null && date[0] !== date[1]) throw new DateOrderError(unsettledDates(column));
-    const [day, month] = order === "MDY" ? [date[1], date[0]] : [date[0], date[1]];
-    if (Number(month) > 12) throw new DateOrderError(`Column "${column}" has a date that doesn't fit dateOrder '${order ?? ""}'. ${FIX}`);
-    return `${date[2]}-${month}-${day}`;
+    const order = orderOf(column, config);
+    if (order === null && date[0] !== date[1]) throw new DateOrderError(unsettledDates([column]), [column]);
+    const iso = readAs(date, order);
+    if (iso === null) throw new DateOrderError(`Column "${column}" has a date that doesn't fit dateOrder '${order ?? ""}'. ${FIX}`, [column]);
+    return iso;
 }
 
-export function unsettledDates(column: string): string {
-    return `Column "${column}" is a date, but this load doesn't show whether its dates are day first or month first. ${FIX}`;
+/** The two readings of a date, if they differ and both exist. */
+export function bothReadings(value: unknown): { DMY: string; MDY: string } | null {
+    const date = dayAndMonth(value);
+    if (!date || date[0] === date[1]) return null;
+    const dayFirst = readAs(date, "DMY"), monthFirst = readAs(date, "MDY");
+    return dayFirst !== null && monthFirst !== null ? { DMY: dayFirst.slice(0, 10), MDY: monthFirst.slice(0, 10) } : null;
+}
+
+// What inference reads by itself.
+const INFERRED_AS_DATE = /^\d{2}[-/.]\d{2}[-/.]\d{4}$/;
+
+/** The rows as inference should see them: it would take 3/4/2026, or a date with a time, for text. Only where the order is known. */
+export function withReadableDates(rows: DataRow[], config: DatabaseConfig): DataRow[] {
+    const readable = (column: string, value: unknown): unknown => {
+        const date = couldBeWrittenDate(value) && !INFERRED_AS_DATE.test(value) ? dayAndMonth(value) : null;
+        if (!date) return value;
+        const order = orderOf(column, config);
+        if (order === null && date[0] !== date[1]) return value;
+        // One that doesn't fit is still a date, so that storing it refuses the load instead of making the column text.
+        return readAs(date, order) ?? `${date[2]}-01-01${date[3]}`;
+    };
+    return rows.map(row => {
+        let copy: DataRow | undefined;
+        for (const column in row) {
+            const value = readable(column, row[column]);
+            if (value !== row[column]) (copy ??= { ...row })[column] = value;
+        }
+        return copy ?? row;
+    });
+}
+
+/** The orders a load settled, for a caller that loads more from the same source. */
+export function settledOrders(orders: Record<string, DateOrder | null>): { dateOrders?: Record<string, DateOrder> } {
+    const settled = Object.entries(orders).filter((entry): entry is [string, DateOrder] => entry[1] !== null);
+    return settled.length > 0 ? { dateOrders: Object.fromEntries(settled) } : {};
+}
+
+export function unsettledDates(columns: string[]): string {
+    const names = columns.map(column => `"${column}"`).join(" and ");
+    return `Column ${names} ${columns.length > 1 ? "are dates" : "is a date"}, but this load doesn't show whether ${columns.length > 1 ? "their" : "its"} dates are day first or month first. ${FIX}`;
 }
 
 /** Text can still be converted later; a wrongly read date can't. */

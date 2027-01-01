@@ -67,8 +67,8 @@ describe("the sample of a large stream", () => {
 
     test("keeps the first unreadable date among other text", () => {
         const sample = new StagedSample(validateConfig(config), ["a"], 0);
-        for (const a of ["sometime", "whenever", "3/4/2026"]) sample.add({ a });
+        for (const a of ["sometime", "whenever", "03/04/26", "3/4/2026", "26/3/2026", "3/4/2026 10:15"]) sample.add({ a });
 
-        expect(sample.rows.map(row => row.a)).toContain("3/4/2026");
+        expect(sample.rows.map(row => row.a)).toEqual(["sometime", "03/04/26", "3/4/2026", "26/3/2026", "3/4/2026 10:15"]);
     });
 });

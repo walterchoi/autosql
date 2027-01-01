@@ -18,7 +18,8 @@ import { RowStoreLoadStrategy } from "./loadStrategy";
 import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
-import { resolveDateOrders } from "../helpers/dateOrder";
+import { resolveDateOrders, settledOrders } from "../helpers/dateOrder";
+import { learnFromStoredDates } from "../helpers/storedDateOrder";
 import { assertKeySupplied, fitToTable, assertDatesReadable } from "../helpers/fitToTable";
 import { keyNestedRows, listItemKey, withKey } from "../helpers/chooseKey";
 import { buildTrimQueries, linkColumns, linkRows, type ListLengths, type NestedRows } from "../helpers/nestedRows";
@@ -479,6 +480,7 @@ export class AutoSQLHandler {
         // N1: `existingSchema` must carry the managed columns, or the timestamp step below re-adds them.
         const currentMetaData = nested ? nested.existing : options?.existingSchema
             ?? (await this.fetchTableMetadata(table)).currentMetaData;
+        await learnFromStoredDates(this.db, table, currentMetaData, data, this.db.getConfig().columnDateOrders ?? {});
 
         // A-4: `assumeSchema` is authoritative, so declaring every column skips per-value inference.
         let newMetaData: MetadataHeader;
@@ -936,7 +938,7 @@ export class AutoSQLHandler {
             try { config.logger?.stats?.(stats); } catch { /* a metrics sink must never break a load */ }
             await writeRunAudit(this.db, { table, success: true, rows: data.length, affectedRows, durationMs, rowsPerSecond: stats.rowsPerSecond, phases: stats.phases, staged: stats.staged, bulkLoad: stats.bulkLoad });
 
-            return { start, end, success: true, duration: durationMs, affectedRows, results: allResults, table, metaData: resolvedMetaData, stats };
+            return { start, end, success: true, duration: durationMs, affectedRows, results: allResults, table, metaData: resolvedMetaData, stats, ...settledOrders(dateOrders) };
         } catch (error) {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
@@ -984,7 +986,7 @@ export class AutoSQLHandler {
         };
 
         // Filled in chunk by chunk: once a column's order is settled, later chunks follow it.
-        const dateOrders: Record<string, DateOrder | null> = {};
+        const dateOrders: Record<string, DateOrder | null> = { ...this.db.getConfig().columnDateOrders };
         return this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, async () => {
         const config = this.db.getConfig();
         const useSchemaLock = config.useSchemaLock;
@@ -1027,6 +1029,7 @@ export class AutoSQLHandler {
                     const lockedMeta = lockedInsertInput[0].metaData;
                     const tableMeta = { ...lockedInsertInput[0].comparedMetaData?.untouched, ...lockedMeta };
                     const tPrepare = perf();
+                    await learnFromStoredDates(this.db, table, tableMeta, chunk, dateOrders);
                     const inferred = fitToTable(await getMetaData(config, chunk, primaryKey, table), chunk, tableMeta, config, primaryKey, table);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
@@ -1102,6 +1105,7 @@ export class AutoSQLHandler {
             try { this.db.getConfig().logger?.stats?.(stats); } catch { /* a metrics sink must never break a load */ }
             await writeRunAudit(this.db, { table, success: true, rows: totalRows, affectedRows: totalAffectedRows, durationMs, rowsPerSecond: stats.rowsPerSecond, phases: stats.phases, staged: stats.staged, bulkLoad: stats.bulkLoad });
             return {
+                ...settledOrders(dateOrders),
                 start,
                 end,
                 success: true,

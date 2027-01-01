@@ -74,6 +74,8 @@ Each method works with the same `Database` instance.
 - **`rejectedRows`** — how many rows went to `rejectedRowsTable` instead of the target. `success` is still `true`.
 - **`refusedRows`** — on a failed load with `errorCode` `AUTOSQL_ROWS_REFUSED`: rows the database refused, which aren't stored anywhere. **The other rows are stored**, and `affectedRows` counts them. `error` gives the
   database's reason. To keep refused rows and let the load succeed, set `rejectedRowsTable`.
+- **`dateOrders`** — how the day and month of each column with dates such as `03/04/2026` were read, such as `{ due: 'DMY' }`. See [`dateOrder`](configuration.md#time-zones).
+- **`dateColumns`** — on a load refused with `AUTOSQL_DATE_ORDER`: the columns whose dates couldn't be read.
 - **`repeatedRows`** — rows left out because a table without a primary key already had them. See [how a key is guessed](configuration.md#type-inference).
 - **`keySource`** — who chose the primary key: `'caller'`, `'table'` (it was there already), `'inferred'`, or `'none'`.
 - **`affectedRows`** on a failed `autoSQLChunked` counts the rows of the chunks that were already saved.

@@ -212,7 +212,7 @@ export interface DatabaseConfig {
       onKeyCollision?: "database" | "error";
       /** Default false. True keeps the database's own messages, which can quote row values, out of results and logs. */
       redactErrors?: boolean;
-      /** Internal: the order worked out for each column of the current load. Null means nothing settled it. */
+      /** `dateOrder` for single columns, which goes before it. During a load it also holds what was worked out; null means nothing settled it. */
       columnDateOrders?: Record<string, DateOrder | null>;
       /** Default `'keep'`: a field missing from a row keeps the stored value when the row updates. `'null'` clears it. */
       absentFields?: "keep" | "null";
@@ -401,6 +401,10 @@ export interface QueryResult {
     rejectedRows?: number;
     /** Failed loads only, with `errorCode` `AUTOSQL_ROWS_REFUSED`: rows that aren't stored anywhere. The others are, and `affectedRows` counts them. */
     refusedRows?: number;
+    /** Loads only: how the day and month of each column with dates such as 03/04/2026 were read. Pass it on to other loads from the same source. */
+    dateOrders?: Record<string, DateOrder>;
+    /** Failed loads only, with `errorCode` `AUTOSQL_DATE_ORDER`: the columns whose dates couldn't be read. */
+    dateColumns?: string[];
     /** Loads only: rows not added because a table without a primary key already had them. */
     repeatedRows?: number;
     /** Loads only: who chose the primary key. */

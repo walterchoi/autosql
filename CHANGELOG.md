@@ -1,16 +1,24 @@
-## [4.3.0] - Unreleased
+## [4.3.0] - 2027-01-01
+
+### ✨ New
+- **Dates such as `3/4/2026`, `03.04.2026` and `03/04/2026 10:15 PM` are read,** once it is known whether the day or the month comes first. Until now only ten characters such as `03/04/2026` were.
+  Without anything to show the order, a new column of them stays text.
+- **More things settle the order:** one clear date in any of these ways of writing it, such as `26/3/2026`, and **rows that were stored before**. If a row with the same key is sent again and its
+  `03/04/2026` is stored as 3 April, the source writes the day first. It takes two different dates that agree, and none that disagree.
+- **`columnDateOrders`** sets the order for single columns, and goes before `dateOrder`.
+- **The result has `dateOrders`**, the order of each column with such dates. Pass it on when you load more from the same source. A refused load has `dateColumns`, every column at fault.
 
 ### ⚠️ Behavior change
-Both changes can refuse a load that used to succeed, with `errorCode` `AUTOSQL_DATE_ORDER`. Those loads stored dates wrongly, or changed the table.
-- **A date autosql can't read no longer turns a date column into text.** That is a one digit day or month (`3/4/2026`), a two digit year (`03/04/26`), or a day and month with a time
-  (`03/04/2026 10:15`), sent to a date or datetime column. Nothing of that load is written; with `autoSQLChunked`, earlier chunks stay. It is refused in a new table too if `assumeSchema`
-  declares the column as a date: the database read it by its own settings, and Postgres usually stored 4 March for `3/4/2026`. Send dates as `YYYY-MM-DD`. Without a declared type,
-  a new column of such values is text, as before.
+These can refuse a load that used to succeed, with `errorCode` `AUTOSQL_DATE_ORDER`. Those loads stored dates wrongly, or changed the table.
+- **A date autosql can't read no longer turns a date column into text.** That is one with a two digit year (`03/04/26`), or one written like `3/4/2026` or `03/04/2026 10:15` when nothing shows the
+  order. Nothing of that load is written; with `autoSQLChunked`, earlier chunks stay. It is refused in a new table too if `assumeSchema` declares the column as a date: the database read it by its
+  own settings, and Postgres usually stored 4 March for `3/4/2026`. Set `dateOrder`, or send dates as `YYYY-MM-DD`.
 - **A code written like a date no longer decides how real dates are read.** A value such as `13-05-4410` counted as proof of day first, so an unclear date in another column could be
   stored with day and month swapped. A column now settles the order for other columns only if all its values are real dates from 1900 to 2100, or `31/12/9999`, blanks aside. If nothing
   else settles it, an unclear column stays text in a new table, and a load into an existing date column is refused. Set `dateOrder` to load it. How a column reads its own values is unchanged.
 
 ### 🐛 Bug fixes
+- **Nested tables take dates such as `03/04/2026`.** Any load with one in a nested list was refused, even if the list held a clear date too.
 - **MariaDB: making a column optional keeps its default as it was.** A load with a null for a required column, or without that column, wrote the default back with a second pair of quotes. A
   text default `open` silently became `'open'`, quotes included. A time default failed the load with `ER_INVALID_DEFAULT`, which stopped tables made before 4.2.0 that have required times.
   This finds text defaults that were changed:

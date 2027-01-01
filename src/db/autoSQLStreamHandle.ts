@@ -8,7 +8,8 @@ import type { ColumnDefinition, DatabaseConfig, MetadataHeader, QueryResult, Que
 import { assertKeyIntegrity, nullOrCell } from "../helpers/keyValidation";
 import { fillColumnDefaults, applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
-import { resolveDateOrders } from "../helpers/dateOrder";
+import { resolveDateOrders, settledOrders } from "../helpers/dateOrder";
+import { learnFromStoredDates } from "../helpers/storedDateOrder";
 import { assertDatesReadable, fitToTable } from "../helpers/fitToTable";
 import { keepManagedColumns } from "../helpers/timestamps";
 import { assertNoKeyCollision } from "./loadStrategy";
@@ -262,6 +263,7 @@ export class AutoSQLStreamHandle {
             // The per-row fallback needs these too: the bulk merge casts in the DB, where "1,234" fails and lands per row.
             const separators = this.handler['resolveSeparatorConsensus'](stagingRows);
             const dateOrders = resolveDateOrders(stagingRows, config);
+            await learnFromStoredDates(this.db, this.table, currentMetaData, stagingRows, dateOrders);
             const flushConfig = {
                 ...config, columnDateOrders: dateOrders,
                 ...(separators && { thousandsSeparator: separators.thousands, decimalSeparator: separators.decimal })
@@ -369,7 +371,7 @@ export class AutoSQLStreamHandle {
             try { config.logger?.stats?.(stats); } catch { /* a metrics sink must never break a load */ }
             await writeRunAudit(this.db, { table: this.table, success: true, rows: rowCount, affectedRows, durationMs, rowsPerSecond: stats.rowsPerSecond, phases: stats.phases, staged: true, bulkLoad: !!config.bulkLoad });
             promoted = true;
-            return { start, end, success: true, duration: durationMs, affectedRows, table: this.table, stats };
+            return { start, end, success: true, duration: durationMs, affectedRows, table: this.table, stats, ...settledOrders(dateOrders) };
         } catch (error) {
             const end = new Date();
             const durationMs = end.getTime() - start.getTime();
