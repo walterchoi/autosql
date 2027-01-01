@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### ⚡ Performance
+- **MariaDB: loads into split tables no longer wait seconds for the catalog.** With `autoSplit`, each load into a table that was already split looked up the keys of every column separately. For two parts
+  with 178 columns together, that lookup went from 8.5 s to under 0.01 s. On MySQL it is about 20 times faster, from 0.13 s.
+
 ## [4.3.1] - 2027-01-01
 
 ### 🐛 Bug fixes

@@ -219,7 +219,10 @@ export const MySQLTableQueryBuilder = {
         };
     },
 
+    /** Grouped: a subquery per column takes MariaDB seconds on a wide table. */
     getSplitTablesQuery(table: string, schema?: string): QueryInput {
+        const isPart = (alias: string) => `${alias}.TABLE_NAME LIKE CONCAT(?, '__part_%') AND ${alias}.TABLE_NAME REGEXP CONCAT('^', ?, '__part_[0-9]+$')${schema ? ` AND ${alias}.TABLE_SCHEMA = ?` : ""}`;
+        const params = schema ? [table, table, schema] : [table, table];
         return {
             query: `
                 SELECT 
@@ -238,51 +241,25 @@ export const MySQLTableQueryBuilder = {
                         ELSE NULL 
                     END AS LENGTH, 
                     c.IS_NULLABLE, 
-                    CASE 
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS AS tc
-                            JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE AS k 
-                                ON tc.TABLE_SCHEMA = k.TABLE_SCHEMA 
-                                AND tc.TABLE_NAME = k.TABLE_NAME 
-                                AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
-                            WHERE tc.TABLE_SCHEMA = c.TABLE_SCHEMA
-                            AND tc.TABLE_NAME = c.TABLE_NAME
-                            AND k.COLUMN_NAME = c.COLUMN_NAME
-                            AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-                        ) THEN 'PRIMARY'
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS AS tc
-                            JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE AS k 
-                                ON tc.TABLE_SCHEMA = k.TABLE_SCHEMA 
-                                AND tc.TABLE_NAME = k.TABLE_NAME 
-                                AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
-                            WHERE tc.TABLE_SCHEMA = c.TABLE_SCHEMA
-                            AND tc.TABLE_NAME = c.TABLE_NAME
-                            AND k.COLUMN_NAME = c.COLUMN_NAME
-                            AND tc.CONSTRAINT_TYPE = 'UNIQUE'
-                        ) THEN 'UNIQUE'
-                        WHEN EXISTS (
-                            SELECT 1 
-                            FROM INFORMATION_SCHEMA.STATISTICS AS i
-                            WHERE i.TABLE_SCHEMA = c.TABLE_SCHEMA
-                            AND i.TABLE_NAME = c.TABLE_NAME
-                            AND i.COLUMN_NAME = c.COLUMN_NAME
-                            AND i.INDEX_NAME <> 'PRIMARY'
-                        ) THEN 'INDEX'
-                        ELSE NULL 
+                    CASE
+                        WHEN k.IS_PRIMARY = 1 THEN 'PRIMARY'
+                        WHEN k.IS_UNIQUE = 1 THEN 'UNIQUE'
+                        WHEN k.COLUMN_NAME IS NOT NULL THEN 'INDEX'
+                        ELSE NULL
                     END AS COLUMN_KEY
                 FROM INFORMATION_SCHEMA.COLUMNS AS c
-                JOIN INFORMATION_SCHEMA.TABLES AS t 
-                    ON c.TABLE_SCHEMA = t.TABLE_SCHEMA 
-                    AND c.TABLE_NAME = t.TABLE_NAME
-                WHERE t.TABLE_NAME LIKE CONCAT(?, '__part_%') 
-                    AND t.TABLE_NAME REGEXP CONCAT('^', ?, '__part_[0-9]+$')
-                    ${schema ? `AND t.TABLE_SCHEMA = ?` : ""}
-                ORDER BY t.TABLE_NAME, c.ORDINAL_POSITION;
+                LEFT JOIN (
+                    SELECT i.TABLE_SCHEMA, i.TABLE_NAME, i.COLUMN_NAME,
+                        MAX(i.INDEX_NAME = 'PRIMARY') AS IS_PRIMARY,
+                        MAX(i.NON_UNIQUE = 0) AS IS_UNIQUE
+                    FROM INFORMATION_SCHEMA.STATISTICS AS i
+                    WHERE ${isPart("i")}
+                    GROUP BY i.TABLE_SCHEMA, i.TABLE_NAME, i.COLUMN_NAME
+                ) AS k ON k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME AND k.COLUMN_NAME = c.COLUMN_NAME
+                WHERE ${isPart("c")}
+                ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION;
             `,
-            params: schema ? [table, table, schema] : [table, table],
+            params: [...params, ...params],
         };
     }
 };
