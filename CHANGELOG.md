@@ -1,3 +1,19 @@
+## [4.3.1] - 2027-01-01
+
+### 🐛 Bug fixes
+- **A column with ISO dates in it settles the day and month order for other columns again.** Since 4.3.0, one `2026-04-01` among dates such as `26/03/2026` stopped that. A load into an existing date
+  column was then refused with `AUTOSQL_DATE_ORDER`, and in a new table the unclear column stayed text. `31/12/2999` is accepted too, as `31/12/9999` was: both are ways to write "no end".
+- **A day that doesn't exist, such as `31/4/2026`, no longer fails a new table.** The load failed with the database's own error and left an empty table, so trying again failed too. The column is now
+  text, with every value as it was sent.
+- **In an existing date column, such a day refuses the load with `AUTOSQL_DATE_ORDER`** and `dateColumns`, before anything is written. It was the database's own code, such as `22008`. A stream without
+  `rejectedRowsTable` used to store the other rows and then fail; now it stores none. With `rejectedRowsTable`, streams and loads with `useStagingInsert: false` still set aside only that row.
+
+### ⚡ Performance
+- **Wide tables no longer hang while autosql looks for a key.** With many category-like columns and no clear key it tried every set of up to four columns, which took minutes or ran out of memory. Two rows
+  that agree on some columns now rule out every other set of columns they agree on. 1,000 rows with 80 columns of repeating values: from over 14 s to about 0.02 s. The key it finds is the same.
+- **A load only searches for a key if something uses it.** Since 4.0 a load takes its key from you, the table or a column's name, so the result was usually thrown away. What is left is the suggestion in
+  the warning about a table without a key, and only if a `logger` is set. With 80 or more columns of random values that can still take seconds. `getMetaData` returns its guess as before.
+
 ## [4.3.0] - 2027-01-01
 
 ### ✨ New

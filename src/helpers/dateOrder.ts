@@ -36,20 +36,48 @@ function dayAndMonth(value: unknown): WrittenDate | null {
 /** What a value shows about its order, for the sample of a large stream, which must keep one of each. */
 export function describeWrittenDate(text: string): string {
     const date = dayAndMonth(text);
-    if (!date) return isUnreadDate(text) ? "unread" : "";
-    return `${Number(date[0]) > 12 ? "D" : "d"}${Number(date[1]) > 12 ? "M" : "m"}${date[0] === date[1] ? "=" : ""}${date[3] ? "T" : ""}${isPlausibleDate(date) ? "" : "?"}`;
+    if (!date) return isUnreadDate(text) ? "unread" : ISO_DATE.test(text) && !isPlausibleIso(text) ? "iso?" : "";
+    return `${isImpossible(date) ? "!" : ""}${Number(date[0]) > 12 ? "D" : "d"}${Number(date[1]) > 12 ? "M" : "m"}${date[0] === date[1] ? "=" : ""}${date[3] ? "T" : ""}${isPlausibleDate(date) ? "" : "?"}`;
 }
 
 const EARLIEST_YEAR = 1900;
 const LATEST_YEAR = 2100;
+/** 31 December of these is how systems write "no end". */
+const NO_END_YEARS = [2999, 9999];
 
-/** A real day of a year a date could have: a code such as 13-05-4410 is neither. 31 December 9999 is how systems write "no end". */
+function dayExists(day: number, month: number, year: number): boolean {
+    // Leap years repeat every 400 years, and JavaScript takes the years 0 to 99 for 1900 to 1999.
+    return month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(2000 + year % 400, month, 0)).getUTCDate();
+}
+
+function isImpossible([first, second, year]: WrittenDate): boolean {
+    const [a, b, y] = [Number(first), Number(second), Number(year)];
+    return !dayExists(a, b, y) && !dayExists(b, a, y);
+}
+
+/** Written like 31/4/2026, a day that exists in neither order. */
+export function isImpossibleDate(value: unknown): boolean {
+    const date = dayAndMonth(value);
+    return date !== null && isImpossible(date);
+}
+
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}\S*)?$/;
+
+/** An ISO date needs no order, so it says nothing against the other dates in its column. */
+function isPlausibleIso(value: unknown): boolean {
+    if (value instanceof Date) return !Number.isNaN(value.getTime());
+    const match = typeof value === "string" ? ISO_DATE.exec(value) : null;
+    // With the year behind, this is day first.
+    return match !== null && dayExists(Number(match[3]), Number(match[2]), Number(match[1])) && isPlausibleDate([match[3], match[2], match[1], ""]);
+}
+
+/** A real day of a year a date could have: a code such as 13-05-4410 is neither. */
 function isPlausibleDate([first, second, year]: WrittenDate): boolean {
     const [a, b, y] = [Number(first), Number(second), Number(year)];
     // Only a part over 12 says which is which; with neither, both orders are real days or neither is.
     const [day, month] = b > 12 ? [b, a] : [a, b];
     const date = new Date(Date.UTC(y, month - 1, day));
-    if (y === 9999) return month === 12 && day === 31;
+    if (NO_END_YEARS.includes(y)) return month === 12 && day === 31;
     return y >= EARLIEST_YEAR && y <= LATEST_YEAR && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
@@ -75,7 +103,7 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
                 continue;
             }
             const date = dayAndMonth(value);
-            if ((!date || !isPlausibleDate(date)) && !never.has(column) && !isNullValue(value, config)) never.add(column);
+            if ((!date || !isPlausibleDate(date)) && !never.has(column) && !isNullValue(value, config) && !isPlausibleIso(value)) never.add(column);
             if (!date || date[0] === date[1]) continue;
             let own = evidence.get(column);
             if (!own) evidence.set(column, own = new Set());
@@ -162,6 +190,28 @@ export function withReadableDates(rows: DataRow[], config: DatabaseConfig): Data
             if (value !== row[column]) (copy ??= { ...row })[column] = value;
         }
         return copy ?? row;
+    });
+}
+
+/** As text the value is kept as it was sent. A date column would refuse it, and every row with it. */
+export function keepImpossibleDatesAsText(metaData: MetadataHeader, rows: DataRow[]): void {
+    for (const [column, { type, length }] of Object.entries(metaData)) {
+        if (type === "time" || !GROUPINGS.dateGroup.includes(type ?? "") || !rows.some(row => isImpossibleDate(row[column]))) continue;
+        const room = (value: unknown) => value instanceof Date ? 24 : typeof value === "string" ? value.length : 0;
+        metaData[column] = { ...metaData[column], type: "varchar", length: rows.reduce((most, row) => Math.max(most, room(row[column])), length ?? 0) };
+    }
+}
+
+/** For inference where such rows are set aside one by one, so that they don't change the table. */
+export function readImpossibleDates(rows: DataRow[], existing: MetadataHeader): DataRow[] {
+    const columns = Object.keys(existing).filter(column => existing[column].type !== "time" && GROUPINGS.dateGroup.includes(existing[column].type ?? ""));
+    return rows.map(row => {
+        const impossible = columns.filter(column => isImpossibleDate(row[column]));
+        if (impossible.length === 0) return row;
+        return { ...row, ...Object.fromEntries(impossible.map(column => {
+            const date = dayAndMonth(row[column]) as WrittenDate;
+            return [column, readAs(date, "DMY") ?? readAs(date, "MDY") ?? `${date[2]}-01-01${date[3]}`];
+        })) };
     });
 }
 

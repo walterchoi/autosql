@@ -5,7 +5,7 @@ import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode, errorWithCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
+import { applyKeyChange, inferForLoad, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey, withoutRepeatedKeys } from "../helpers/keyValidation";
 import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage, savedBeforeFailure } from "../errors";
@@ -18,7 +18,7 @@ import { RowStoreLoadStrategy } from "./loadStrategy";
 import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
-import { resolveDateOrders, settledOrders } from "../helpers/dateOrder";
+import { readImpossibleDates, resolveDateOrders, settledOrders } from "../helpers/dateOrder";
 import { learnFromStoredDates } from "../helpers/storedDateOrder";
 import { assertKeySupplied, fitToTable, assertDatesReadable } from "../helpers/fitToTable";
 import { keyNestedRows, listItemKey, withKey } from "../helpers/chooseKey";
@@ -91,6 +91,12 @@ export class AutoSQLHandler {
         }
         this.db.log(`autosql: detected ${decision.thousands === "," ? "US/IN" : "EU"} number format from the data (thousands "${decision.thousands}", decimal "${decision.decimal}").`);
         return decision;
+    }
+
+    /** Without staging, a table for rejected rows takes single rows, so a day that doesn't exist mustn't refuse the others. */
+    private rowsToInfer(rows: DataRow[], existing: MetadataHeader | null | undefined): DataRow[] {
+        const { rejectedRowsTable, useStagingInsert } = this.db.getConfig();
+        return existing && rejectedRowsTable && !useStagingInsert ? readImpossibleDates(rows, existing) : rows;
     }
 
     /** Writes nothing, unlike `safeMode`, which loads the data but skips DDL. */
@@ -243,7 +249,7 @@ export class AutoSQLHandler {
             const inferredHere = !newMetaData;
             if(!newMetaData) {
                 if(!data || !isValidDataFormat(data)) {throw new Error('Invalid data format: Expected a non-empty array of objects.')}
-                newMetaData = await getMetaData(this.db.getConfig(), data, undefined, table);
+                newMetaData = await inferForLoad(this.db.getConfig(), data, undefined, table);
                 updatedMetadata = newMetaData
                 this.db.updateTableMetadata(table, newMetaData, "metaData");
             }
@@ -400,7 +406,7 @@ export class AutoSQLHandler {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
+                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -487,19 +493,21 @@ export class AutoSQLHandler {
         const assumeSchema = options?.assumeSchema;
         if (assumeSchema && Object.keys(assumeSchema).length > 0) {
             const provided = fillColumnDefaults(assumeSchema);
-            assertDatesReadable({ ...currentMetaData, ...provided }, data);
+            assertDatesReadable({ ...currentMetaData, ...provided }, this.rowsToInfer(data, { ...currentMetaData, ...provided }));
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
                 if (currentMetaData) assertKeySupplied(provided, currentMetaData, table);
                 newMetaData = provided;
             } else {
-                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());
-                newMetaData = { ...fitToTable(inferred, data, currentMetaData, this.db.getConfig(), primaryKey, table), ...provided };
+                const rows = this.rowsToInfer(data, { ...currentMetaData, ...provided });
+                const inferred = restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, primaryKey, table), currentMetaData, this.db.getConfig());
+                newMetaData = { ...fitToTable(inferred, rows, currentMetaData, this.db.getConfig(), primaryKey, table), ...provided };
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
-            if (nested && primaryKey && primaryKey.length > 0) newMetaData = keyNestedRows(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table, nested.isList);
-            newMetaData = fitToTable(newMetaData, data, currentMetaData, this.db.getConfig(), primaryKey, table);
+            const rows = this.rowsToInfer(data, currentMetaData);
+            newMetaData = restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
+            if (nested && primaryKey && primaryKey.length > 0) newMetaData = keyNestedRows(newMetaData, rows, currentMetaData, this.db.getConfig(), primaryKey, table, nested.isList);
+            newMetaData = fitToTable(newMetaData, rows, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
         const explicitKey = (primaryKey ?? this.db.getConfig().primaryKey ?? []).length > 0;
         const has = (metaData: MetadataHeader | null) => Object.values(metaData ?? {}).some(column => column.primary);
@@ -767,7 +775,7 @@ export class AutoSQLHandler {
             }
             let nestedRows = linkRows(rows, links, hasPosition);
             if (!existing && isList && parentKey.length > 0 && this.db.getConfig().autoIndexing !== false) {
-                const inferred = await getMetaData(this.db.getConfig(), nestedRows, linkNames, nestedTable, true);
+                const inferred = await inferForLoad(this.db.getConfig(), nestedRows, linkNames, nestedTable, true);
                 if (listItemKey(inferred, nestedRows, this.db.getConfig(), linkNames, nestedTable).length === 0) nestedRows = linkRows(rows, links, true);
             }
             const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? linkNames : undefined, undefined, { existing, isList });
@@ -1030,7 +1038,8 @@ export class AutoSQLHandler {
                     const tableMeta = { ...lockedInsertInput[0].comparedMetaData?.untouched, ...lockedMeta };
                     const tPrepare = perf();
                     await learnFromStoredDates(this.db, table, tableMeta, chunk, dateOrders);
-                    const inferred = fitToTable(await getMetaData(config, chunk, primaryKey, table), chunk, tableMeta, config, primaryKey, table);
+                    const readRows = this.rowsToInfer(chunk, tableMeta);
+                    const inferred = fitToTable(await inferForLoad(config, readRows, primaryKey, table), readRows, tableMeta, config, primaryKey, table);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
                     const { changes, untouched } = compareMetaData(tableMeta, inferred, this.db.getDialectConfig(), config.logger);
