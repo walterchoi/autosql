@@ -10,6 +10,18 @@ import { keepBlankColumns } from "./metadata";
 // SQL Server allows 900 bytes in a clustered key, and nvarchar takes two per character.
 const SQL_SERVER_KEY_CHARACTERS = 450;
 
+/** Left to inference such a value is text, and turns the column into text with it. Where the type is declared or sampled instead,
+ * the database would read it by its own rules. */
+export function assertDatesReadable(existing: MetadataHeader, data: DataRow[]): void {
+    for (const column of Object.keys(existing)) {
+        const type = existing[column].type ?? "";
+        if (type === "time" || !GROUPINGS.dateGroup.includes(type)) continue;
+        if (data.some(row => isUnreadDate(row[column]))) {
+            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. None of these rows were written. Send dates as YYYY-MM-DD.`);
+        }
+    }
+}
+
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like.
  * `isSample`: `data` lacks some rows of the load, so it can't show that values are unique. */
 export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: MetadataHeader | null | undefined, config: DatabaseConfig, primaryKey?: string[], table?: string, isSample = false): MetadataHeader {
@@ -31,15 +43,7 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         const type = existing[column]?.type ?? "";
         if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new DateOrderError(unsettledDates(column));
     }
-    // Left to inference such a value is text, and turns the column into text with it. Where the type is declared or sampled instead,
-    // the database would read it by its own rules.
-    for (const column of Object.keys(existing)) {
-        const type = existing[column].type ?? "";
-        if (type === "time" || !GROUPINGS.dateGroup.includes(type)) continue;
-        if (data.some(row => isUnreadDate(row[column]))) {
-            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. None of these rows were written. Send dates as YYYY-MM-DD.`);
-        }
-    }
+    assertDatesReadable(existing, data);
     for (const column of Object.keys(existing).filter(name => existing[name].primary && existing[name].type === "decimal")) {
         if (looksDecimal(data, column)) {
             config.logger?.warn?.(`Primary key "${column}" is a number in the table, so text such as '1.1' and '1.10' counts as the same key. Make the column text if they are different.`);

@@ -19,7 +19,7 @@ import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHea
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
-import { assertKeySupplied, fitToTable } from "../helpers/fitToTable";
+import { assertKeySupplied, fitToTable, assertDatesReadable } from "../helpers/fitToTable";
 import { keyNestedRows, listItemKey, withKey } from "../helpers/chooseKey";
 import { buildTrimQueries, linkColumns, linkRows, type ListLengths, type NestedRows } from "../helpers/nestedRows";
 import { LIST_POSITION } from "../helpers/keyNames";
@@ -486,7 +486,10 @@ export class AutoSQLHandler {
         if (assumeSchema && Object.keys(assumeSchema).length > 0) {
             const provided = fillColumnDefaults(assumeSchema);
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
-                if (currentMetaData) assertKeySupplied(provided, currentMetaData, table);
+                if (currentMetaData) {
+                    assertKeySupplied(provided, currentMetaData, table);
+                    assertDatesReadable(currentMetaData, data);
+                }
                 newMetaData = provided;
             } else {
                 const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());

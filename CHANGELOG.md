@@ -6,8 +6,10 @@
   `ER_INVALID_DEFAULT`, which stopped every table made before 4.2.0 with required times. **If a default was already changed**, this finds it:
   `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND COLUMN_DEFAULT LIKE '''''''%';`
 - **A time the server used to make up is dropped when its column is made optional** (`DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date,
-  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. Only for a column the load sends: one
-  it leaves out keeps its definition. This also applies to a column you gave that definition yourself, once a load sends it a null.
+  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. It happens when a column is made
+  optional by a load that has it in at least one row. **Two limits.** A column every row leaves out keeps its definition, and once it is optional a later
+  null doesn't change it: repair it as the 4.2.0 notes say. A column you gave that definition yourself loses it if a load makes it optional while sending
+  it in only some rows.
 - **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** `CREATE TABLE` failed with `ER_INVALID_DEFAULT`.
   On such a server a time column is now optional, so a missing time is stored as null rather than refused. The server is asked once, when a table with a
   required time is first created.

@@ -1,4 +1,6 @@
 import { fitToTable } from "../src/helpers/fitToTable";
+import { Database } from "../src/db/database";
+import { AutoSQLHandler } from "../src/db/autosql";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 
 const config: DatabaseConfig = { sqlDialect: "pgsql" };
@@ -12,5 +14,17 @@ describe("a date autosql can't read, sent to a date column", () => {
 
     test("is taken by a text column", () => {
         expect(() => fitToTable(columns("varchar"), [{ due: "3/4/2026" }], columns("varchar"), config)).not.toThrow();
+    });
+});
+
+// A schema that declares every column never reaches fitToTable.
+describe("a declared schema covering every column", () => {
+    test("still refuses a date it can't read, for a table that has a date column", async () => {
+        const db = Database.create(config);
+        const handler = new AutoSQLHandler(db as ConstructorParameters<typeof AutoSQLHandler>[0]);
+
+        const load = handler.handleMetadata("t", [{ due: "3/4/2026" }], undefined, { existingSchema: columns("date"), assumeSchema: columns("date") });
+
+        await expect(load).rejects.toMatchObject({ code: "AUTOSQL_DATE_ORDER" });
     });
 });
