@@ -40,4 +40,18 @@ describe.each(Object.values(LIVE_DATABASES))("in chunks on $sqlDialect", config 
 
         expect(result.errorCode).toBe("AUTOSQL_DATE_ORDER");
     });
+
+    // Only what chunk 1 left behind can lend here.
+    test("a clear date in an earlier chunk still lends", async () => {
+        async function* chunks() {
+            yield [{ id: 1, made: "26/03/2026", due: "2026-01-01" }];
+            yield [{ id: 2, made: "01/02/2026", due: "03/04/2026" }];
+        }
+
+        const result = await db.autoSQLChunked(table, chunks(), undefined, ["id"]);
+
+        expect(result.error).toBeUndefined();
+        const { results } = await db.runQuery(`SELECT COUNT(*) AS n FROM ${schema}.${table} WHERE due = '2026-04-03'`);
+        expect(Number((results as { n: unknown }[])[0].n)).toBe(1);
+    });
 });
