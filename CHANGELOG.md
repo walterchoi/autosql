@@ -1,4 +1,4 @@
-## [4.2.2] - unreleased
+## [4.2.2] - 2027-01-01
 
 ### 🐛 Bug fixes
 - **A code written like a date no longer decides how real dates are read.** A value such as `13-05-4410` counted as proof of day first, so an unclear date in
