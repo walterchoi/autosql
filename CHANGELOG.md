@@ -1,8 +1,15 @@
 ## [Unreleased]
 
 ### ⚡ Performance
+- **Small loads are about 2 to 4 times faster.** An `autoSQL` load of up to 100 rows into one table with a primary key no longer makes a staging table: one insert stores all of its rows or none as well. If
+  the database refuses it, the load runs again through staging, so errors, `rejectedRowsTable` and what is stored stay the same. Loads without a key, with history, `bulkLoad`, `dropUniqueConstraints` or
+  `onKeyCollision: 'error'`, and all streams and chunked loads, work as before. This is `useStagingInsert: 'auto'`, the new default. Set `true` to always use staging.
 - **MariaDB: loads into split tables no longer wait seconds for the catalog.** With `autoSplit`, each load into a table that was already split looked up the keys of every column separately. For two parts
   with 178 columns together, that lookup went from 8.5 s to under 0.01 s. On MySQL it is about 20 times faster, from 0.13 s.
+
+### ⚠️ Behavior change
+- **`stats.staged` and the `staged` column of the run audit are `false` for a small load** that skipped staging.
+- **`useStagingInsert: undefined` means the default.** It used to turn staging off.
 
 ## [4.3.1] - 2027-01-01
 

@@ -77,6 +77,8 @@ export function validateConfig(config: DatabaseConfig): DatabaseConfig {
         };
 
         const merged = { ...defaultConfig, ...config };
+        // Otherwise an unset variable passed on would turn staging off.
+        merged.useStagingInsert ??= DEFAULTS.useStagingInsert;
 
         if (merged.insertStack !== undefined && merged.insertStack <= 0) {
             throw new Error("insertStack must be greater than 0.");

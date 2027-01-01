@@ -196,8 +196,9 @@ export interface DatabaseConfig {
       autoSplit?: boolean;
 
       addTimestamps?: boolean;
-      /** Default true. Required by `bulkLoad` and `addHistory`; `false` skips the staging round trip. */
-      useStagingInsert?: boolean;
+      /** Default 'auto': staging, except for a small load that one plain insert stores just as safely. `true` always stages, `false` never does.
+       * `bulkLoad` and `addHistory` need staging. */
+      useStagingInsert?: boolean | "auto";
       addHistory?: boolean;
       historyTables?: string[];
       addNested?: boolean;

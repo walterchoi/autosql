@@ -64,7 +64,7 @@ export const commitUnknownSuite = (config: DatabaseConfig) => describe(`a lost C
     });
 
     const SEED = [{ a: 1, b: 1 }, { a: 3, b: 3 }];
-    describe.each([["staged", {}], ["direct", { useStagingInsert: false }]])("%s", (path, options) => {
+    describe.each([["staged", { useStagingInsert: true }], ["direct", { useStagingInsert: false }], ["auto", { useStagingInsert: "auto" as const }]])("%s", (path, options) => {
         test("without a key, rows are stored once and the load says it can't tell", async () => {
             const t = `commit_unknown_keyless_${path}`;
             await reset(t);

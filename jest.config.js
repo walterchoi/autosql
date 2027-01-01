@@ -6,7 +6,7 @@ module.exports = {
   preset: "ts-jest",
   testEnvironment: "node",
   // No test connects to a database's standard port unless AUTOSQL_TEST_STANDARD_PORTS says so.
-  setupFiles: ["<rootDir>/tests/utils/guardPorts.ts"],
+  setupFiles: ["<rootDir>/tests/utils/guardPorts.ts", "<rootDir>/tests/utils/stagingMode.ts"],
   testTimeout: 30000,
   transform: {
     "^.+\\.tsx?$": ["ts-jest", { useESM: true }]

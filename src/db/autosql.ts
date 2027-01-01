@@ -15,6 +15,7 @@ import { HistoryCoordinator } from "./historyCoordinator";
 import { DegradationPolicy } from "./degradationPolicy";
 import { StagingPipeline } from "./stagingPipeline";
 import { RowStoreLoadStrategy } from "./loadStrategy";
+import type { LoadContext } from "./loadStrategy";
 import { parseDatabaseMetaData, appliedChanges, tableChangesExist, isMetadataHeader, estimateRowSize, isValidDataFormat, organizeSplitTable, organizeSplitData, splitInsertData, createRowBinder, throwIfFailedResults } from "../helpers/utilities";
 import { DEFAULTS, MAX_COLUMN_COUNT } from "../config/defaults";
 import { groupByAbsentFields, prepareAbsentFields, withoutColumns } from "../helpers/absentFields";
@@ -915,7 +916,8 @@ export class AutoSQLHandler {
             }
 
             const tLoad = perf();
-            const insertResults = await this.strategy.load({ insertInput, table, label: 'autoSQL', leaveOutRepeats: true });
+            const context: LoadContext = { insertInput, table, label: 'autoSQL', leaveOutRepeats: true, maySkipStaging: true };
+            const insertResults = await this.strategy.load(context);
             await this.trimLists(lengths);
             phases.load = perf() - tLoad;
 
@@ -940,7 +942,7 @@ export class AutoSQLHandler {
                     configure: Math.round(phases.configure),
                     load: Math.round(phases.load),
                 },
-                staged: !!config.useStagingInsert,
+                staged: context.staged ?? !!config.useStagingInsert,
                 bulkLoad: !!config.bulkLoad,
             };
             try { config.logger?.stats?.(stats); } catch { /* a metrics sink must never break a load */ }

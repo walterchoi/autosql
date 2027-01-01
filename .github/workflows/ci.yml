@@ -45,7 +45,10 @@ jobs:
       - name: Start test databases
         run: npm run db:up
 
+      # One leg loads small loads through staging, the other as users get them: tests/utils/stagingMode.ts.
       - run: npm test -- --json --outputFile=jest-results.json
+        env:
+          AUTOSQL_TEST_STAGING: ${{ matrix.drivers == 'floor' && 'auto' || 'always' }}
 
       # A clean exit alone can hide a suite that never ran.
       - name: Assert test count

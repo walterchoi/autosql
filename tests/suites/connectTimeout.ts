@@ -103,7 +103,7 @@ export const connectTimeoutSuite = (config: DatabaseConfig) => describe(`connect
 
     test("a host that dies during the merge costs the same for any number of rows", async () => {
         const table = `connect_timeout_dies`;
-        const { gate, db } = await open(false, { connectTimeoutMs: 1000, rejectedRowsTable: "connect_timeout_rejects" });
+        const { gate, db } = await open(false, { connectTimeoutMs: 1000, rejectedRowsTable: "connect_timeout_rejects", useStagingInsert: true });
         await db.establishConnection();
         await db.createSchema("test_schema");
         await db.runQuery(db.getDropTableQuery(table));
@@ -118,6 +118,22 @@ export const connectTimeoutSuite = (config: DatabaseConfig) => describe(`connect
         const listed = await direct.runQuery("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = 'test_schema'");
         const staged = listed.results.map((r: DataRow) => String(r.n)).filter((n: string) => n.startsWith("temp_staging") && n.endsWith(table));
         for (const name of [table, "connect_timeout_rejects", ...staged]) await direct.runQuery(direct.getDropTableQuery(name));
+    }, 40000);
+
+    test("a host that dies as a small load is stored fails with the code, and isn't tried again through staging", async () => {
+        const table = "connect_timeout_small";
+        const { gate, db } = await open(false, { connectTimeoutMs: 1000, useStagingInsert: "auto" });
+        await db.createSchema("test_schema");
+        await db.runQuery(db.getDropTableQuery(table));
+        const stage = jest.spyOn(db, "getCreateTempTableQuery"), build = db.autoSQLHandler.autoInsertData.bind(db.autoSQLHandler);
+        db.autoSQLHandler.autoInsertData = (...args: unknown[]) => { gate.die(); return build(...args); };
+        const result = await db.autoSQL(table, rows(40), undefined, ["id"]);
+        expect(gate.state.stalled).toBe(true);
+        expect(result).toMatchObject({ success: false, errorCode: CODE });
+        expect(stage).not.toHaveBeenCalled();
+        const { db: direct } = await open(false);
+        expect(Number((await direct.runQuery(`SELECT COUNT(*) AS n FROM test_schema.${table}`)).results[0].n)).toBe(0);
+        await direct.runQuery(direct.getDropTableQuery(table));
     }, 40000);
 
     test("one row written on its own to a dead host was never sent, so its fate is known", async () => {

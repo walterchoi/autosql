@@ -71,9 +71,10 @@ commit alone and the retry would store the rows twice.
 | MySQL | 9 x 1.3 = 12 | 49, nearly all durable staging DDL | 61 | 59 |
 | SQL Server | 9 x 2.6 = 23 | 43 | 66 | 73 |
 
-- **Small loads are bound by round trips and staging DDL.** Going lower needs a different staging design
-  (session temporary tables, or a reused staging table), which has not been tried. `useStagingInsert: false`
-  skips staging (12 ms on MySQL, 10 ms on Postgres for 1 row) but gives up the staged merge.
+- **Small loads were bound by round trips and staging DDL.** Since 4.4.0 an `autoSQL` load of up to 100 rows into a
+  table with a key skips staging, which the figures above don't show yet. Median ms with staging / without, 8 columns into
+  5,000 rows: 1 row 31 / 15 (Postgres), 34 / 12 (MySQL), 91 / 25 (SQL Server); 100 rows 34 / 18, 39 / 15, 109 / 57;
+  300 rows 52 / 38, 55 / 31, 117 / 135.
 - **Large loads are bound by the server.** At 10,000 rows on Postgres, inserting into staging (258 ms) and
   merging (244 ms) are 95% of the 527 ms floor.
 - **From 1,000 rows, autosql adds 10-30% to the floor**, mostly type inference and per-value conversion.
