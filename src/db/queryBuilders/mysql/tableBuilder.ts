@@ -132,12 +132,12 @@ export const MySQLTableQueryBuilder = {
     },
 
     /** MODIFY COLUMN restates the whole definition, so anything left out (UNSIGNED, a comment) would be lost. */
-    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string): QueryInput {
+    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string, omitted: string[] = []): QueryInput {
         const lit = (value: unknown) => escapeLiteral(String(value), "mysql");
         const clauses = definitions.map(d => {
             const extra = String(d.extra ?? "");
-            // A column is relaxed because the load sends it empty, and it mustn't come back as a time of the server's.
-            const madeUp = madeUpTimeDefault(d);
+            // One the load sends empty mustn't come back as a time of the server's. One it leaves out isn't the load's to change.
+            const madeUp = !omitted.includes(String(d.name)) && madeUpTimeDefault(d);
             const dflt = madeUp ? "NULL" : reportedDefault(d);
             const onUpdate = madeUp ? undefined : /on update \S+/i.exec(extra)?.[0];
             return [

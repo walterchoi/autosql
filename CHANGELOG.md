@@ -6,16 +6,18 @@
   `ER_INVALID_DEFAULT`, which stopped every table made before 4.2.0 with required times. **If a default was already changed**, this finds it:
   `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND COLUMN_DEFAULT LIKE '''''''%';`
 - **A time the server used to make up is dropped when its column is made optional** (`DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date,
-  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. This also applies to a column you gave that
-  definition yourself, once a load sends it a null.
+  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. Only for a column the load sends: one
+  it leaves out keeps its definition. This also applies to a column you gave that definition yourself, once a load sends it a null.
 - **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** `CREATE TABLE` failed with `ER_INVALID_DEFAULT`.
   On such a server a time column is now optional, so a missing time is stored as null rather than refused. The server is asked once, when a table with a
   required time is first created.
 - **`queryStream`'s `timeoutMs` and `signal` cover connecting and the start of the read transaction.** A server that accepted the login and then said
-  nothing kept the call waiting for ever. The connection is now closed and the call fails with `AUTOSQL_ABORTED`.
+  nothing kept the call waiting for ever. The call now fails with `AUTOSQL_ABORTED` and the connection is closed (one still logging in, once it is open:
+  set `connectTimeoutMs` to bound that).
 - **Postgres: a server without TLS, asked for `ssl`, has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried again. The driver gave none.
 - **A date column is no longer turned into text by a date autosql can't read.** A value with a one digit day or month (`3/4/2026`), or a day-month-year with a
-  time (`03/04/2026 10:15`), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and nothing is written. It used to
+  time (`03/04/2026 10:15`), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and none of its rows are written (with
+  `autoSQLChunked`, earlier chunks stay). It used to
   succeed and change the column to text. Send dates as `YYYY-MM-DD`. A new column of such values is text, as before.
 
 ## [4.2.1] - 2026-12-31

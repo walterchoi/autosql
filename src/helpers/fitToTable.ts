@@ -31,12 +31,13 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         const type = existing[column]?.type ?? "";
         if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new DateOrderError(unsettledDates(column));
     }
-    // Left to inference, such a value is text, and the whole column would be turned into text with it.
-    for (const column of Object.keys(inferred)) {
-        const type = existing[column]?.type ?? "";
-        if (type === "time" || !GROUPINGS.dateGroup.includes(type) || GROUPINGS.dateGroup.includes(inferred[column].type ?? "")) continue;
+    // Left to inference such a value is text, and turns the column into text with it. Where the type is declared or sampled instead,
+    // the database would read it by its own rules.
+    for (const column of Object.keys(existing)) {
+        const type = existing[column].type ?? "";
+        if (type === "time" || !GROUPINGS.dateGroup.includes(type)) continue;
         if (data.some(row => isUnreadDate(row[column]))) {
-            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. Nothing was written. Send dates as YYYY-MM-DD.`);
+            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. None of these rows were written. Send dates as YYYY-MM-DD.`);
         }
     }
     for (const column of Object.keys(existing).filter(name => existing[name].primary && existing[name].type === "decimal")) {

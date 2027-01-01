@@ -49,3 +49,20 @@ describe.each(Object.values(LIVE_DATABASES).filter(c => c.sqlDialect === "mysql"
         expect(row).toEqual({ status: "open", quoted: "it's \\ here", word: "NULL", n: 7, made: new Date().getFullYear(), chosen: 2001 });
     });
 });
+
+// A load that leaves a column out makes it optional too. That must not cost a column the rule its owner gave it.
+describe.each(Object.values(LIVE_DATABASES).filter(c => c.sqlDialect === "mysql"))("a column a load leaves out on $sqlDialect", config => {
+    const table = "left_out", schema = config.schema!;
+    let db: Database;
+    beforeEach(async () => { db = Database.create({ ...config, useWorkers: false }); await db.createSchema(schema); await db.runQuery(db.getDropTableQuery(table)); });
+    afterEach(async () => { await db.runQuery(db.getDropTableQuery(table)); await db.closeConnection(); });
+
+    test("still updates itself", async () => {
+        await db.runQuery(`CREATE TABLE ${schema}.${table} (id int PRIMARY KEY, name varchar(5), updated_at timestamp NOT NULL DEFAULT current_timestamp ON UPDATE current_timestamp)`);
+        expect((await db.autoSQL(table, [{ id: 1, name: "a" }], undefined, ["id"])).error).toBeUndefined();
+
+        const [column] = (await db.runQuery(`SELECT extra AS e FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = '${table}' AND column_name = 'updated_at'`)).results as any[];
+
+        expect(column.e).toMatch(/on update/i);
+    });
+});

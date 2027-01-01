@@ -95,7 +95,7 @@ if (stream.truncated) { /* maxRows or maxBytes left rows out */ }
 | `params` | none | Values for the placeholders: `?` on MySQL, `$1` on Postgres, `@p0` on SQL Server |
 | `batchSize` | 1000 | Rows in each batch. A batch also ends at about 8 MB |
 | `maxRows`, `maxBytes` | none | Stop early and set `truncated`. Bytes are an estimate |
-| `timeoutMs` | none | For the whole read, including connecting and your own work between batches. Past it while still connecting, the connection is closed |
+| `timeoutMs` | none | For the whole read, including connecting and your own work between batches. Past it while connecting, the call fails; a login still under way is closed once it ends, so set `connectTimeoutMs` too |
 | `signal` | none | An `AbortSignal` |
 | `statementTimeoutMs` | none | The server ends the query after this long, even if your process has died |
 | `lockTimeoutMs` | none | How long the server waits for a lock |

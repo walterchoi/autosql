@@ -244,6 +244,11 @@ export class SqlServerDatabase extends Database {
         // mssql exposes no per-client handle to destroy; the pool manages connection health (A24).
     }
 
+    // With no handle to close, one still beginning would stay open on its pooled connection.
+    protected abandonRead(client: MssqlTransaction, starting: Promise<void> | undefined): void {
+        void starting?.then(() => this.rollback(client)).catch(() => undefined);
+    }
+
     public async startTransaction(client: MssqlTransaction | undefined): Promise<void> {
         if (!client) throw new Error("startTransaction requires a pinned connection; use runTransaction().");
         await this.begin(client);

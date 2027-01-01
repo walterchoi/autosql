@@ -550,8 +550,13 @@ export abstract class Database {
         }
     }
 
-    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. A `signal` that fires while
-     * connecting, or while the transaction is being started, closes the connection: a server that has gone quiet answers neither. */
+    /** A connection whose read transaction failed to start, or is no longer waited for. */
+    protected abandonRead(client: unknown, _starting: Promise<void> | undefined): void {
+        this.destroyConnection(client);
+    }
+
+    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. A `signal` ends the wait at any
+     * point: a connection whose transaction is being started is closed, and one still logging in is closed once it is open. */
     private async beginRead(signal: AbortSignal, stopped: () => Error): Promise<unknown> {
         let abort: () => void = () => undefined;
         const aborted = new Promise<never>((_, reject) => { abort = () => { reject(stopped()); }; });
@@ -560,19 +565,20 @@ export abstract class Database {
         try {
             for (let attempt = 1; ; attempt++) {
                 let client: unknown;
+                let starting: Promise<void> | undefined;
                 let abandoned = false;
                 // One that arrives after we've given up is closed, not left checked out.
                 const opening = this.acquireConnection().then(opened => { if (abandoned) this.destroyConnection(opened); return opened; });
                 try {
                     client = await Promise.race([opening, aborted]);
-                    const starting = this.startReadOnly(client);
+                    starting = this.startReadOnly(client);
                     starting.catch(() => undefined);
                     await Promise.race([starting, aborted]);
                     return client;
                 } catch (error) {
                     abandoned = true;
                     opening.catch(() => undefined);
-                    if (client) this.destroyConnection(client);
+                    if (client) this.abandonRead(client, starting);
                     if (signal.aborted) throw stopped();
                     const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
                     const connectedNever = error instanceof ConnectTimeoutError && !this.connection;

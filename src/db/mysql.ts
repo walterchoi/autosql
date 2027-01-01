@@ -357,7 +357,7 @@ export class MySQLDatabase extends Database {
             if (!found.success) throw errorWithCode(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
             // A generated column is never supplied, so a load without it isn't missing anything.
             const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
-            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
+            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema, changes.dropColumns));
         }
         if (changesKey) {
             const add = this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges) as QueryWithParams;
