@@ -14,6 +14,9 @@
 - **`queryStream`'s `timeoutMs` and `signal` cover connecting and the start of the read transaction.** A server that accepted the login and then said
   nothing kept the call waiting for ever. The connection is now closed and the call fails with `AUTOSQL_ABORTED`.
 - **Postgres: a server without TLS, asked for `ssl`, has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried again. The driver gave none.
+- **A date column is no longer turned into text by a date autosql can't read.** A value with a one digit day or month (`3/4/2026`), or a day-month-year with a
+  time (`03/04/2026 10:15`), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and nothing is written. It used to
+  succeed and change the column to text. Send dates as `YYYY-MM-DD`. A new column of such values is text, as before.
 
 ## [4.2.1] - 2026-12-31
 

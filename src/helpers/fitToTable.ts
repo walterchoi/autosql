@@ -3,7 +3,7 @@ import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import { chooseKey, suggestKey, withKey } from "./chooseKey";
 import { identifiesRow } from "./keyNames";
-import { unsettledDates } from "./dateOrder";
+import { isUnreadDate, unsettledDates } from "./dateOrder";
 import { DateOrderError, MissingKeyError } from "../errors";
 import { keepBlankColumns } from "./metadata";
 
@@ -30,6 +30,14 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the table may lack the column
         const type = existing[column]?.type ?? "";
         if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new DateOrderError(unsettledDates(column));
+    }
+    // Left to inference, such a value is text, and the whole column would be turned into text with it.
+    for (const column of Object.keys(inferred)) {
+        const type = existing[column]?.type ?? "";
+        if (type === "time" || !GROUPINGS.dateGroup.includes(type) || GROUPINGS.dateGroup.includes(inferred[column].type ?? "")) continue;
+        if (data.some(row => isUnreadDate(row[column]))) {
+            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. Nothing was written. Send dates as YYYY-MM-DD.`);
+        }
     }
     for (const column of Object.keys(existing).filter(name => existing[name].primary && existing[name].type === "decimal")) {
         if (looksDecimal(data, column)) {
