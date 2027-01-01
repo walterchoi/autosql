@@ -1,3 +1,4 @@
+import { readImpossibleDates } from "../helpers/dateOrder";
 import { primaryKeysOf } from "./queryBuilders/shared/insertBuilderShared";
 import type { AutoSQLHandler } from "./autosql";
 import type { Database } from "./database";
@@ -122,7 +123,7 @@ export class DegradationPolicy {
             if (pendingRows.length === 0) break;
 
             if (round < maxRetries) {
-                const inferred = restrictInferredUniques(await getMetaData(config, pendingRows, primaryKey, table), workingMeta, config);
+                const inferred = restrictInferredUniques(await getMetaData(config, readImpossibleDates(pendingRows, workingMeta), primaryKey, table), workingMeta, config);
                 // The few rows left prove nothing about the key.
                 const failedMeta = primaryKey?.length ? inferred : withKey(inferred, primaryKeysOf(workingMeta));
                 // The failed rows may lack columns that the rest of the table, and autosql's own bookkeeping, still need.

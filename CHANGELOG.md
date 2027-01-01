@@ -1,3 +1,13 @@
+## [4.3.1] - 2027-01-01
+
+### 🐛 Bug fixes
+- **A column with ISO dates in it settles the day and month order for other columns again.** Since 4.3.0, one `2026-04-01` among dates such as `26/03/2026` stopped that. A load into an existing date
+  column was then refused with `AUTOSQL_DATE_ORDER`, and in a new table the unclear column stayed text. `31/12/2999` is accepted too, as `31/12/9999` was: both are ways to write "no end".
+- **A day that doesn't exist, such as `31/4/2026`, no longer fails a new table.** The load failed with the database's own error and left an empty table, so trying again failed too. The column is now
+  text, with every value as it was sent.
+- **In an existing date column, such a day refuses the load with `AUTOSQL_DATE_ORDER`** and `dateColumns`, before anything is written. It was the database's own code, such as `22008`. A stream without
+  `rejectedRowsTable` used to store the other rows and then fail; now it stores none. With `rejectedRowsTable`, streams and loads with `useStagingInsert: false` still set aside only that row.
+
 ## [4.3.0] - 2027-01-01
 
 ### ✨ New

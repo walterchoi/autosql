@@ -19,6 +19,21 @@ describe("a column lends its day and month order", () => {
     });
 
     test.each([
+        ["an ISO date", "2026-04-01"], ["an ISO date with a time", "2026-04-01T10:15:00Z"], ["a Date", new Date(Date.UTC(2026, 3, 1))],
+        ["31/12/2999, another way to write 'no end'", "31/12/2999"], ["the same in ISO", "2999-12-31"],
+    ])("also with %s in it", (_name, value) => {
+        expect(resolveDateOrders(rows("made", ["26/03/2026", value]), config).due).toBe("DMY");
+    });
+
+    test.each([["an ISO date that doesn't exist", "2026-04-31"], ["an ISO date in a year no date has", "4410-04-01"], ["another day in 2999", "30/12/2999"], ["a broken Date", new Date(NaN)]])("not with %s", (_name, value) => {
+        expect(resolveDateOrders(rows("made", ["26/03/2026", value]), config).due).toBeNull();
+    });
+
+    test("an ISO date proves no order by itself", () => {
+        expect(resolveDateOrders(rows("made", ["2026-04-01"]), config).due).toBeNull();
+    });
+
+    test.each([
         ["a year no date has", ["26/03/2026", "13-05-4410"]],
         ["only such years", ["13-05-4410"]],
         ["a day the month lacks", ["26/03/2026", "31/02/2026"]],
@@ -71,4 +86,10 @@ describe("the sample of a large stream", () => {
 
         expect(sample.rows.map(row => row.a)).toEqual(["sometime", "03/04/26", "3/4/2026", "26/3/2026", "3/4/2026 10:15"]);
     });
+});
+
+test("the sample of a large stream keeps a day that doesn't exist, and an ISO date no date column would hold", () => {
+    const sample = new StagedSample(validateConfig(config), ["a"], 1);
+    for (const a of ["26/03/2026", "28/03/4410", "31/04/2026", "2026-04-01", "4410-04-01"]) sample.add({ a });
+    expect(sample.rows.map(row => row.a)).toEqual(expect.arrayContaining(["31/04/2026", "4410-04-01"]));
 });

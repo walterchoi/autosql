@@ -7,7 +7,7 @@ import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
-import { keepUnsettledDatesAsText, withReadableDates } from './dateOrder';
+import { keepImpossibleDatesAsText, keepUnsettledDatesAsText, withReadableDates } from './dateOrder';
 import type { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
@@ -472,9 +472,11 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
             }
         }
         
+        const sent = data;
         data = withReadableDates(data, validatedConfig);
         const headers = await getDataHeaders(data, validatedConfig)
         keepUnsettledDatesAsText(headers, validatedConfig);
+        keepImpossibleDatesAsText(headers, sent);
         for (const [column, header] of Object.entries(headers)) {
             // Only MySQL needs a wider type for fractions; toISOString's ".000Z" isn't one.
             if (validatedConfig.sqlDialect === "mysql" && ["datetime", "datetimetz"].includes(header.type ?? "") && data.some(row => hasFraction(row[column]))) header.fractionDigits = 6;
