@@ -146,6 +146,28 @@ Object.values(DB_CONFIG).forEach((config) => {
             console.log(groupedInfo)
         });
 
+        test("tells the keys of each part apart, and leaves out tables that only look like one", async () => {
+            const table = "split_keys", schema = config.schema as string;
+            const tables = ["__part_001", "__part_002", "__part_x", "__part_1_old"].map(suffix => `${table}${suffix}`);
+            const drop = async () => { for (const name of tables) await db.runQuery(db.dropTableQuery(name)); };
+            await drop();
+            await db.runQuery(`CREATE TABLE ${schema}.${tables[0]} (id INT NOT NULL, region VARCHAR(20) NOT NULL, code VARCHAR(20), both_keys INT, plain INT, PRIMARY KEY (id, region), UNIQUE (code), UNIQUE (both_keys))`);
+            await db.runQuery(`CREATE INDEX split_keys_a ON ${schema}.${tables[0]} (both_keys, id)`);
+            await db.runQuery(`CREATE TABLE ${schema}.${tables[1]} (id INT NOT NULL, code VARCHAR(20), plain INT, PRIMARY KEY (id))`);
+            await db.runQuery(`CREATE INDEX split_keys_b ON ${schema}.${tables[1]} (code)`);
+            for (const name of tables.slice(2)) await db.runQuery(`CREATE TABLE ${schema}.${name} (id INT PRIMARY KEY)`);
+
+            const { results, error } = await db.runQuery(db.getSplitTablesQuery(table));
+            await drop();
+
+            expect(error).toBeUndefined();
+            const found = (results ?? []).map(row => Object.fromEntries(Object.entries(row).map(([name, value]) => [name.toLowerCase(), value])));
+            expect(Object.fromEntries(found.map(row => [`${String(row.table_name).slice(-3)}.${String(row.column_name)}`, row.column_key]))).toEqual({
+                "001.id": "PRIMARY", "001.region": "PRIMARY", "001.code": "UNIQUE", "001.both_keys": "UNIQUE", "001.plain": null,
+                "002.id": "PRIMARY", "002.code": "INDEX", "002.plain": null,
+            });
+        });
+
         test("Returns no results when no split tables exist", async () => {
             const dropQuery = db.dropTableQuery(TEST_TABLE_NAME);
             await db.runQuery(dropQuery);
