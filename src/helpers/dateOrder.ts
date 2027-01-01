@@ -1,6 +1,7 @@
 import { DateOrderError } from "../errors";
 import type { DatabaseConfig, DataRow, DateOrder, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
+import { isNullValue } from "./utilities";
 
 const DAY_AND_MONTH = /^(\d{2})[-/.](\d{2})[-/.](\d{4})$/;
 
@@ -11,13 +12,37 @@ function dayAndMonth(value: unknown): [string, string, string] | null {
     return match && [match[1], match[2], match[3]];
 }
 
-/** 26/03/2026 can only be day first. A column's own dates decide; failing that, the rest of the load, if it all agrees.
- * `known` holds what earlier chunks settled. Null: nothing settled it, or the column contradicts itself. */
-export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known: Record<string, DateOrder | null> = {}): Record<string, DateOrder | null> {
+const EARLIEST_YEAR = 1900;
+const LATEST_YEAR = 2100;
+
+/** A real day of a year a date could have: a code such as 13-05-4410 is neither. */
+export function isPlausibleDate([first, second, year]: [string, string, string]): boolean {
+    const [a, b, y] = [Number(first), Number(second), Number(year)];
+    // Only a part over 12 says which is which; with neither, both orders are real days or neither is.
+    const [day, month] = b > 12 ? [b, a] : [a, b];
+    const date = new Date(Date.UTC(y, month - 1, day));
+    return y >= EARLIEST_YEAR && y <= LATEST_YEAR && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+// Carried on the result, so that a later chunk knows which columns may still lend.
+const LENDS = Symbol("columns that may lend their order");
+const NEVER = Symbol("columns that hold something else");
+// A column that contradicts itself settles on nothing, but its proofs still block.
+const PROVEN = Symbol("orders some value has proved");
+type Orders = Record<string, DateOrder | null> & { [LENDS]?: string[]; [NEVER]?: string[]; [PROVEN]?: DateOrder[] };
+
+/** 26/03/2026 can only be day first. A column's own dates decide; failing that, the rest of the load, if it all agrees and one of
+ * the columns saying so holds nothing but believable dates. `known` holds what earlier chunks settled. Null: nothing settled it,
+ * or the column contradicts itself. */
+export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known: Orders = {}): Record<string, DateOrder | null> {
     const evidence = new Map<string, Set<DateOrder>>();
+    const never = new Set(known[NEVER]);
     for (const row of rows) {
         for (const column in row) {
-            const date = dayAndMonth(row[column]);
+            const value = row[column];
+            if (value === null || value === undefined || isNullValue(value, config)) continue;
+            const date = dayAndMonth(value);
+            if (!date || !isPlausibleDate(date)) never.add(column);
             if (!date || date[0] === date[1]) continue;
             let own = evidence.get(column);
             if (!own) evidence.set(column, own = new Set());
@@ -25,12 +50,21 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
             else if (Number(date[1]) > 12) own.add("MDY");
         }
     }
-    const all = new Set([...Object.values(known).filter(order => order !== null), ...[...evidence.values()].flatMap(own => [...own])]);
+    const proven = new Set([...known[PROVEN] ?? [], ...[...evidence.values()].flatMap(own => [...own])]);
+    const all = new Set([...Object.values(known).filter(order => order !== null), ...proven]);
     const only = (orders: Set<DateOrder>): DateOrder | null => orders.size === 1 ? [...orders][0] : null;
-    const result = { ...known };
+    const lenders = [...new Set([...known[LENDS] ?? [], ...[...evidence].filter(([, own]) => own.size > 0).map(([column]) => column)])]
+        .filter(column => !never.has(column));
+    // Any column that disagrees blocks the borrowing; only a column of dates may start it.
+    const shared = only(all);
+    const lent = lenders.some(column => evidence.get(column)?.has(shared as DateOrder) || known[column] === shared) ? shared : null;
+    const result: Orders = { ...known };
     for (const [column, own] of evidence) {
-        result[column] = config.dateOrder ?? known[column] ?? (own.size > 0 ? only(own) : only(all));
+        result[column] = config.dateOrder ?? known[column] ?? (own.size > 0 ? only(own) : lent);
     }
+    result[LENDS] = lenders;
+    result[NEVER] = [...never];
+    result[PROVEN] = [...proven];
     return result;
 }
 

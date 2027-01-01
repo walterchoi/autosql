@@ -1,0 +1,61 @@
+import { resolveDateOrders } from "../src/helpers/dateOrder";
+import { StagedSample } from "../src/helpers/stagedSample";
+import { validateConfig } from "../src/helpers/utilities";
+import type { DatabaseConfig } from "../src/config/types";
+
+const config: DatabaseConfig = { sqlDialect: "pgsql" };
+const rows = (column: string, values: unknown[]) => values.map(value => ({ [column]: value, due: "03/04/2026" }));
+
+// A code or a version number can be written like a date. It mustn't decide how a real date is read.
+describe("a column lends its day and month order", () => {
+    test("when all its values are believable dates, blanks aside", () => {
+        expect(resolveDateOrders(rows("made", ["26/03/2026", "01/02/2026", "", null, "null"]), config).due).toBe("DMY");
+    });
+
+    test.each([
+        ["a year no date has", ["26/03/2026", "13-05-4410"]],
+        ["only such years", ["13-05-4410"]],
+        ["a day the month lacks", ["26/03/2026", "31/02/2026"]],
+        ["something that is no date", ["26/03/2026", "n/a"]],
+        ["a number", ["26/03/2026", 7]],
+    ])("not when it holds %s", (_name, values) => {
+        expect(resolveDateOrders(rows("code", values), config).due).toBeNull();
+    });
+
+    test("and a column that proves the other order still blocks, whatever else it holds", () => {
+        const mixed = [{ made: "26/03/2026", code: "03-26-4410", due: "03/04/2026" }];
+        expect(resolveDateOrders(mixed, config).due).toBeNull();
+    });
+
+    test("across chunks, until it turns out not to be one", () => {
+        const first = resolveDateOrders([{ made: "26/03/2026" }], config);
+        expect(resolveDateOrders([{ made: "01/02/2026", due: "03/04/2026" }], config, first).due).toBe("DMY");
+
+        const spoilt = resolveDateOrders([{ made: "13-05-4410" }], config, first);
+        expect(resolveDateOrders([{ due: "03/04/2026" }], config, spoilt).due).toBeNull();
+    });
+
+    test("and reads itself as before", () => {
+        expect(resolveDateOrders([{ code: "13-05-4410" }], config).code).toBe("DMY");
+    });
+});
+
+// One load sees every proof at once; chunks must remember the ones that cancelled each other out.
+describe("a contradiction seen in an earlier chunk", () => {
+    test("still blocks the borrowing", () => {
+        const first = resolveDateOrders([{ code: "13-05-2020" }, { code: "05-13-2020" }], config);
+
+        expect(resolveDateOrders([{ made: "14/05/2020", due: "03/04/2026" }], config, first).due).toBeNull();
+    });
+});
+
+// A large stream is typed from a sample, which must keep the value that stops a column lending.
+describe("the sample of a large stream", () => {
+    test("keeps the first implausible date among believable ones", () => {
+        const sample = new StagedSample(validateConfig(config), ["a"], 0);
+        for (const a of ["26/03/2026", "27/03/2026"]) sample.add({ a });
+        sample.add({ a: "28/03/4410" });
+
+        expect(sample.rows.map(row => row.a)).toContain("28/03/4410");
+    });
+});

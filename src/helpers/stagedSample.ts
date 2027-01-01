@@ -4,6 +4,7 @@ import { predictType } from "./columnTypes";
 import { hasFraction } from "./metadata";
 import { classifySeparatorFormat } from "./numberFormat";
 import { isNullValue } from "./utilities";
+import { isPlausibleDate } from "./dateOrder";
 
 /** Up to this many rows are all kept, so an ordinary stream is read exactly as before. */
 const KEEP_FIRST = 10_000;
@@ -80,8 +81,9 @@ export class StagedSample {
         const format = classifySeparatorFormat(text);
         // How such a number is read depends on the whole load, and so does its width.
         if (format === "eu" || (text.includes(",") && /^-?[\d.,\s]+$/.test(text))) this.needsAll = true;
-        const parts = /^(\d{2})[-/.](\d{2})[-/.]\d{4}$/.exec(text);
-        const order = parts ? `${Number(parts[1]) > 12 ? "D" : "d"}${Number(parts[2]) > 12 ? "M" : "m"}${parts[1] === parts[2] ? "=" : ""}` : "";
+        const parts = /^(\d{2})[-/.](\d{2})[-/.](\d{4})$/.exec(text);
+        // An implausible one stops its column lending its order, so the sample must keep it.
+        const order = parts ? `${Number(parts[1]) > 12 ? "D" : "d"}${Number(parts[2]) > 12 ? "M" : "m"}${parts[1] === parts[2] ? "=" : ""}${isPlausibleDate([parts[1], parts[2], parts[3]]) ? "" : "?"}` : "";
         const zone = /:\d{2}.*?(Z|[+-]\d{2}:?\d{2})$/.exec(text)?.[1];
         // "1.234" could be grouped thousands, and "1234.5" shows that it isn't.
         return [type, order, hasFraction(text), zone === "Z" ? "Z" : zone && "offset", format].join("|");

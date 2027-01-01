@@ -1,6 +1,11 @@
 ## [4.2.2] - unreleased
 
 ### 🐛 Bug fixes
+- **A code written like a date no longer decides how real dates are read.** A value such as `13-05-4410` counted as proof of day first, so an unclear date in
+  another column was stored swapped without asking. A column now lends its order only if every value in it is a believable date: a real day in the years 1900
+  to 2100, blanks aside. **This can refuse a load that worked before:** where the only clear dates sit in a column that also holds something else, such as
+  `31/12/9999` or `n/a`, an unclear date column beside it stays text, or the load fails with `AUTOSQL_DATE_ORDER` if the table has it as a date. Set
+  `dateOrder` to load it. A column's reading of its own values is unchanged.
 - **MariaDB: making a column optional keeps its default as it was.** A load that sent a null for, or left out, a required column restated it with the default
   quoted twice. A text default such as `'open'` silently became `'open'` with the quotes, and a date or time default failed the whole load with
   `ER_INVALID_DEFAULT`, which stopped every table made before 4.2.0 with required times. **If a default was already changed**, this finds it:
