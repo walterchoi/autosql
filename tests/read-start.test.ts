@@ -55,3 +55,19 @@ describe("a Postgres server that", () => {
         await db.closeConnection();
     }, 10_000);
 });
+
+// Both happen at once: the read is given up just as its connection opens, so neither side has seen the other yet.
+test("a connection that opens in the moment the read is given up is closed", async () => {
+    const db: any = Database.create({ sqlDialect: "pgsql", host: "h", user: "u", password: "p", database: "d" });
+    const controller = new AbortController();
+    const client = {};
+    db.acquireConnection = () => new Promise(resolve => { setTimeout(() => { controller.abort(); resolve(client); }, 10); });
+    db.startReadOnly = () => Promise.resolve();
+    db.rollback = () => Promise.resolve();
+    db.releaseConnection = jest.fn();
+    db.destroyConnection = jest.fn();
+    const read = (async () => { for await (const _ of db.queryStream("SELECT 1", { signal: controller.signal })) { /* never */ } })();
+    await expect(read).rejects.toMatchObject({ code: "AUTOSQL_ABORTED" });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(db.destroyConnection).toHaveBeenCalledWith(client);
+});

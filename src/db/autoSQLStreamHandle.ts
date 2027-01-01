@@ -9,7 +9,7 @@ import { assertKeyIntegrity, nullOrCell } from "../helpers/keyValidation";
 import { fillColumnDefaults, applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
 import { resolveDateOrders } from "../helpers/dateOrder";
-import { fitToTable } from "../helpers/fitToTable";
+import { assertDatesReadable, fitToTable } from "../helpers/fitToTable";
 import { keepManagedColumns } from "../helpers/timestamps";
 import { assertNoKeyCollision } from "./loadStrategy";
 import { writeRunAudit } from "../helpers/runAudit";
@@ -269,7 +269,7 @@ export class AutoSQLStreamHandle {
             const converted = <T>(fn: () => T) => this.db.runWithDateOrders(dateOrders, () => this.db.runWithSeparators(separators, fn));
 
             const tPrepare = perf();
-            const inferredMeta = this.withDeclaredTypes(fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete));
+            const inferredMeta = this.withDeclaredTypes(stagingRows, fitToTable(restrictInferredUniques(await getMetaData(flushConfig, stagingRows, this.primaryKey, this.table), currentMetaData, config), stagingRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete));
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             applyKeyChange({ changes, updatedMetaData }, config);
             keepManagedColumns(updatedMetaData, currentMetaData);
@@ -546,7 +546,8 @@ export class AutoSQLStreamHandle {
         return { dropped: false, stagingTable, error, errorCode };
     }
 
-    private withDeclaredTypes(inferred: MetadataHeader): MetadataHeader {
+    private withDeclaredTypes(rows: DataRow[], inferred: MetadataHeader): MetadataHeader {
+        assertDatesReadable(this.assumeSchema, rows);
         const declared = Object.entries(this.assumeSchema).filter(([column]) => this.requireColumns().includes(column)).map(([column, definition]) => {
             // A column whose values are all empty isn't inferred at all.
             const { allowNull, primary, unique, index } = inferred[column] as ColumnDefinition | undefined ?? { allowNull: true };

@@ -12,6 +12,12 @@ describe("a column lends its day and month order", () => {
         expect(resolveDateOrders(rows("made", ["26/03/2026", "01/02/2026", "", null, "null"]), config).due).toBe("DMY");
     });
 
+    test("also with 31/12/9999 in it, which systems write for 'no end'", () => {
+        expect(resolveDateOrders(rows("until", ["31/12/9999", "26/03/2026"]), config).due).toBe("DMY");
+        expect(resolveDateOrders(rows("until", ["12-31-9999", "03-26-2026"]), config).due).toBe("MDY");
+        expect(resolveDateOrders(rows("until", ["30/12/9999", "26/03/2026"]), config).due).toBeNull();
+    });
+
     test.each([
         ["a year no date has", ["26/03/2026", "13-05-4410"]],
         ["only such years", ["13-05-4410"]],
@@ -57,5 +63,12 @@ describe("the sample of a large stream", () => {
         sample.add({ a: "28/03/4410" });
 
         expect(sample.rows.map(row => row.a)).toContain("28/03/4410");
+    });
+
+    test("keeps the first unreadable date among other text", () => {
+        const sample = new StagedSample(validateConfig(config), ["a"], 0);
+        for (const a of ["sometime", "whenever", "3/4/2026"]) sample.add({ a });
+
+        expect(sample.rows.map(row => row.a)).toContain("3/4/2026");
     });
 });

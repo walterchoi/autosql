@@ -485,11 +485,9 @@ export class AutoSQLHandler {
         const assumeSchema = options?.assumeSchema;
         if (assumeSchema && Object.keys(assumeSchema).length > 0) {
             const provided = fillColumnDefaults(assumeSchema);
+            assertDatesReadable({ ...currentMetaData, ...provided }, data);
             if (schemaCoversColumns(provided, collectDataColumns(data))) {
-                if (currentMetaData) {
-                    assertKeySupplied(provided, currentMetaData, table);
-                    assertDatesReadable(currentMetaData, data);
-                }
+                if (currentMetaData) assertKeySupplied(provided, currentMetaData, table);
                 newMetaData = provided;
             } else {
                 const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), data, primaryKey, table), currentMetaData, this.db.getConfig());

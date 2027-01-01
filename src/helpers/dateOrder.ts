@@ -15,12 +15,13 @@ function dayAndMonth(value: unknown): [string, string, string] | null {
 const EARLIEST_YEAR = 1900;
 const LATEST_YEAR = 2100;
 
-/** A real day of a year a date could have: a code such as 13-05-4410 is neither. */
+/** A real day of a year a date could have: a code such as 13-05-4410 is neither. 31 December 9999 is how systems write "no end". */
 export function isPlausibleDate([first, second, year]: [string, string, string]): boolean {
     const [a, b, y] = [Number(first), Number(second), Number(year)];
     // Only a part over 12 says which is which; with neither, both orders are real days or neither is.
     const [day, month] = b > 12 ? [b, a] : [a, b];
     const date = new Date(Date.UTC(y, month - 1, day));
+    if (y === 9999) return month === 12 && day === 31;
     return y >= EARLIEST_YEAR && y <= LATEST_YEAR && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
@@ -39,7 +40,7 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
     const never = new Set(known[NEVER]);
     for (const row of rows) {
         for (const column in row) {
-            const value = row[column];
+            const value: unknown = row[column];
             if (value === null || value === undefined || isNullValue(value, config)) continue;
             const date = dayAndMonth(value);
             if (!date || !isPlausibleDate(date)) never.add(column);

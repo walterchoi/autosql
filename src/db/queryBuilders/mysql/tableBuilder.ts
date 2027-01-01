@@ -26,6 +26,9 @@ function timestampRules(columnName: string, column: ColumnDefinition, rules: str
     return /\bDEFAULT\b/.test(rules) ? rules : `${rules} /*M! DEFAULT CURRENT_TIMESTAMP${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""} */`;
 }
 
+/** A plain literal lets MariaDB look at this one table only. In hex if it holds the end of a comment, or the rest would become SQL on MySQL. */
+const inComment = (text: string) => !text.includes("*/") ? escapeLiteral(text, "mysql") : `CONVERT(X'${Buffer.from(text).toString("hex")}' USING utf8mb4)`;
+
 /** The DEFAULT a column has, as SQL. MariaDB reports it written already, and `NULL` for none; MySQL reports a literal bare. */
 function reportedDefault(d: DataRow): string | null {
     if (d.dflt === null || d.dflt === undefined) return null;
@@ -132,12 +135,13 @@ export const MySQLTableQueryBuilder = {
     },
 
     /** MODIFY COLUMN restates the whole definition, so anything left out (UNSIGNED, a comment) would be lost. */
-    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string, omitted: string[] = []): QueryInput {
+    getDropNotNullQuery(table: string, definitions: DataRow[], schema?: string, omitted: string[] = [], makesUpTimes = false): QueryInput {
         const lit = (value: unknown) => escapeLiteral(String(value), "mysql");
         const clauses = definitions.map(d => {
             const extra = String(d.extra ?? "");
             // One the load sends empty mustn't come back as a time of the server's. One it leaves out isn't the load's to change.
-            const madeUp = !omitted.includes(String(d.name)) && madeUpTimeDefault(d);
+            // On a server that makes up none, the rule is its owner's: `updated_at` usually has one.
+            const madeUp = (makesUpTimes || /mariadb/i.test(String(d.server))) && !omitted.includes(String(d.name)) && madeUpTimeDefault(d);
             const dflt = madeUp ? "NULL" : reportedDefault(d);
             const onUpdate = madeUp ? undefined : /on update \S+/i.exec(extra)?.[0];
             return [
@@ -169,11 +173,13 @@ export const MySQLTableQueryBuilder = {
         };
     },
 
+    /** MariaDB has no JSON type. It makes long text with a check, and that check refuses ordinary text until the column is changed.
+     * Grouped, or MariaDB reads the checks of every table. */
     getTableMetaDataQuery(schema: string, table: string): QueryInput {
         return {
             query: `SELECT
     c.COLUMN_NAME,
-    c.DATA_TYPE,
+    /*M!100310 IF(j.CONSTRAINT_NAME IS NOT NULL, 'json', */ c.DATA_TYPE /*M!100310 ) */ AS DATA_TYPE,
     c.COLUMN_TYPE,
     c.EXTRA,
     c.DATETIME_PRECISION AS FRACTION_DIGITS,
@@ -200,6 +206,11 @@ export const MySQLTableQueryBuilder = {
         WHERE i.TABLE_SCHEMA = ? AND i.TABLE_NAME = ?
         GROUP BY i.COLUMN_NAME
     ) AS k ON k.COLUMN_NAME = c.COLUMN_NAME
+    /*M!100310 LEFT JOIN (
+        SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+        WHERE CONSTRAINT_SCHEMA = ${inComment(schema)} AND TABLE_NAME = ${inComment(table)} AND CHECK_CLAUSE = CONCAT('json_valid(\`', CONSTRAINT_NAME, '\`)')
+        GROUP BY CONSTRAINT_NAME
+    ) AS j ON j.CONSTRAINT_NAME = c.COLUMN_NAME */
     WHERE c.TABLE_SCHEMA = ?
     AND c.TABLE_NAME = ?
     ORDER BY c.ORDINAL_POSITION;

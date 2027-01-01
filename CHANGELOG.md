@@ -1,31 +1,28 @@
-## [4.2.2] - 2027-01-01
+## [4.3.0] - Unreleased
+
+### ⚠️ Behavior change
+Both changes can refuse a load that used to succeed, with `errorCode` `AUTOSQL_DATE_ORDER`. Those loads stored dates wrongly, or changed the table.
+- **A date autosql can't read no longer turns a date column into text.** That is a one digit day or month (`3/4/2026`), a two digit year (`03/04/26`), or a day and month with a time
+  (`03/04/2026 10:15`), sent to a date or datetime column. Nothing of that load is written; with `autoSQLChunked`, earlier chunks stay. It is refused in a new table too if `assumeSchema`
+  declares the column as a date: the database read it by its own settings, and Postgres usually stored 4 March for `3/4/2026`. Send dates as `YYYY-MM-DD`. Without a declared type,
+  a new column of such values is text, as before.
+- **A code written like a date no longer decides how real dates are read.** A value such as `13-05-4410` counted as proof of day first, so an unclear date in another column could be
+  stored with day and month swapped. A column now settles the order for other columns only if all its values are real dates from 1900 to 2100, or `31/12/9999`, blanks aside. If nothing
+  else settles it, an unclear column stays text in a new table, and a load into an existing date column is refused. Set `dateOrder` to load it. How a column reads its own values is unchanged.
 
 ### 🐛 Bug fixes
-- **A code written like a date no longer decides how real dates are read.** A value such as `13-05-4410` counted as proof of day first, so an unclear date in
-  another column was stored swapped without asking. A column now lends its order only if every value in it is a believable date: a real day in the years 1900
-  to 2100, blanks aside. **This can refuse a load that worked before:** where the only clear dates sit in a column that also holds something else, such as
-  `31/12/9999` or `n/a`, an unclear date column beside it stays text, or the load fails with `AUTOSQL_DATE_ORDER` if the table has it as a date. Set
-  `dateOrder` to load it. A column's reading of its own values is unchanged.
-- **MariaDB: making a column optional keeps its default as it was.** A load that sent a null for, or left out, a required column restated it with the default
-  quoted twice. A text default such as `'open'` silently became `'open'` with the quotes, and a date or time default failed the whole load with
-  `ER_INVALID_DEFAULT`, which stopped every table made before 4.2.0 with required times. **If a default was already changed**, this finds it:
-  `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND COLUMN_DEFAULT LIKE '''''''%';`
-- **A time the server used to make up is dropped when its column is made optional** (`DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date,
-  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. It happens when a column is made
-  optional by a load that has it in at least one row. **Two limits.** A column every row leaves out keeps its definition, and once it is optional a later
-  null doesn't change it: repair it as the 4.2.0 notes say. A column you gave that definition yourself loses it if a load makes it optional while sending
-  it in only some rows.
-- **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** `CREATE TABLE` failed with `ER_INVALID_DEFAULT`.
-  On such a server a time column is now optional, so a missing time is stored as null rather than refused. The server is asked once, when a table with a
-  required time is first created.
-- **`queryStream`'s `timeoutMs` and `signal` cover connecting and the start of the read transaction.** A server that accepted the login and then said
-  nothing kept the call waiting for ever. The call now fails with `AUTOSQL_ABORTED` and the connection is closed (one still logging in, once it is open:
-  set `connectTimeoutMs` to bound that).
-- **Postgres: a server without TLS, asked for `ssl`, has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried again. The driver gave none.
-- **A date column is no longer turned into text by a date autosql can't read.** A value with a one digit day or month (`3/4/2026`), a two digit year (`03/04/26`), or a day-month-year with a
-  time (`03/04/2026 10:15`, comma or not), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and none of its rows are written (with
-  `autoSQLChunked`, earlier chunks stay). It used to
-  succeed and change the column to text. Send dates as `YYYY-MM-DD`. A new column of such values is text, as before.
+- **MariaDB: making a column optional keeps its default as it was.** A load with a null for a required column, or without that column, wrote the default back with a second pair of quotes. A
+  text default `open` silently became `'open'`, quotes included. A time default failed the load with `ER_INVALID_DEFAULT`, which stopped tables made before 4.2.0 that have required times.
+  This finds text defaults that were changed:
+  `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND COLUMN_DEFAULT LIKE '\'\'\'%';`
+- **MariaDB: a time rule the server made up is dropped** when a load makes that column optional: `DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date. Otherwise a later update
+  could overwrite the time. Two limits: a column that every row leaves out keeps its rule, and a rule you wrote yourself can't be told apart from one MariaDB made. On MySQL the rule is
+  yours and stays, unless `explicit_defaults_for_timestamp` is off.
+- **MariaDB: a column of lists or objects can turn into text.** The load failed with `CONSTRAINT ... failed`, because MariaDB checks such a column for JSON.
+- **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** It failed with `ER_INVALID_DEFAULT`. On such a server a new time column is optional.
+- **`queryStream`: `timeoutMs` and `signal` also cover connecting** and starting the transaction. A server that accepted the login and then said nothing kept the call waiting for ever. Set
+  `connectTimeoutMs` too: a login under way is only closed once it ends.
+- **Postgres: asking a server without TLS for `ssl` has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried three times.
 
 ## [4.2.1] - 2026-12-31
 

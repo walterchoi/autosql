@@ -216,11 +216,18 @@ export class MySQLDatabase extends Database {
     private makesUpTimes?: boolean;
 
     public async prepareCreate(headers: MetadataHeader): Promise<void> {
-        if (this.makesUpTimes !== undefined || !Object.entries(headers).some(([name, column]) => isRequiredTime(name, column))) return;
-        const found = await this.runQuery("SELECT @@explicit_defaults_for_timestamp AS explicit, VERSION() AS server");
-        if (!found.success) throw errorWithCode(`Failed to read the server's timestamp setting: ${found.error ?? "unknown error"}`, found.errorCode);
-        const row = found.results?.[0];
-        this.makesUpTimes = Number(row?.explicit) === 0 && !/mariadb/i.test(String(row?.server));
+        if (Object.entries(headers).some(([name, column]) => isRequiredTime(name, column))) await this.readTimestampSetting();
+    }
+
+    private async readTimestampSetting(): Promise<boolean> {
+        if (this.makesUpTimes === undefined) {
+            // SHOW, because reading a variable that a later server has dropped is an error.
+            const found = await this.runQuery("SHOW VARIABLES WHERE Variable_name IN ('explicit_defaults_for_timestamp', 'version')");
+            if (!found.success) throw errorWithCode(`Failed to read the server's timestamp setting: ${found.error ?? "unknown error"}`, found.errorCode);
+            const values = Object.fromEntries((found.results ?? []).map(row => [String(row.Variable_name), String(row.Value)]));
+            this.makesUpTimes = values.explicit_defaults_for_timestamp === "OFF" && !/mariadb/i.test(values.version);
+        }
+        return this.makesUpTimes;
     }
 
     public getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
@@ -357,7 +364,7 @@ export class MySQLDatabase extends Database {
             if (!found.success) throw errorWithCode(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
             // A generated column is never supplied, so a load without it isn't missing anything.
             const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
-            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema, changes.dropColumns));
+            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema, changes.dropColumns, await this.readTimestampSetting()));
         }
         if (changesKey) {
             const add = this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges) as QueryWithParams;

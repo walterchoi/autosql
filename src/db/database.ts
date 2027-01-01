@@ -566,9 +566,7 @@ export abstract class Database {
             for (let attempt = 1; ; attempt++) {
                 let client: unknown;
                 let starting: Promise<void> | undefined;
-                let abandoned = false;
-                // One that arrives after we've given up is closed, not left checked out.
-                const opening = this.acquireConnection().then(opened => { if (abandoned) this.destroyConnection(opened); return opened; });
+                const opening = this.acquireConnection();
                 try {
                     client = await Promise.race([opening, aborted]);
                     starting = this.startReadOnly(client);
@@ -576,9 +574,9 @@ export abstract class Database {
                     await Promise.race([starting, aborted]);
                     return client;
                 } catch (error) {
-                    abandoned = true;
-                    opening.catch(() => undefined);
+                    // One that opens after we've given up is closed, not left checked out.
                     if (client) this.abandonRead(client, starting);
+                    else opening.then(opened => { this.destroyConnection(opened); }, () => undefined);
                     if (signal.aborted) throw stopped();
                     const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
                     const connectedNever = error instanceof ConnectTimeoutError && !this.connection;
