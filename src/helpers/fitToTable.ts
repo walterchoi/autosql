@@ -17,7 +17,7 @@ export function assertDatesReadable(existing: MetadataHeader, data: DataRow[]): 
         const type = existing[column].type ?? "";
         if (type === "time" || !GROUPINGS.dateGroup.includes(type)) continue;
         if (data.some(row => isUnreadDate(row[column]))) {
-            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, or a day and month with a time. None of these rows were written. Send dates as YYYY-MM-DD.`);
+            throw new DateOrderError(`Column "${column}" holds dates, and this load has one autosql can't read: a one digit day or month, a two digit year, or a day and month with a time. None of these rows were written. Send dates as YYYY-MM-DD.`);
         }
     }
 }

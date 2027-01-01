@@ -34,8 +34,8 @@ export function resolveDateOrders(rows: DataRow[], config: DatabaseConfig, known
     return result;
 }
 
-// A day, a month and a year with a one digit part or a time: written like a date, and not yet read as one.
-const UNREAD_DATE = /^\s*\d{1,2}[-/.]\d{1,2}[-/.]\d{4}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]\.?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?\s*$/;
+// A day, a month and a year with a one digit part, a two digit year or a time: written like a date, and not yet read as one.
+const UNREAD_DATE = /^\s*\d{1,2}[-/.]\d{1,2}[-/.](?:\d{4}|\d{2})(?:(?:\s*,\s*|[ T])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]\.?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?\s*$/;
 
 export function isUnreadDate(value: unknown): boolean {
     return typeof value === "string" && dayAndMonth(value) === null && UNREAD_DATE.test(value);

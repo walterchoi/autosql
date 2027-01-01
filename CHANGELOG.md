@@ -17,8 +17,8 @@
   nothing kept the call waiting for ever. The call now fails with `AUTOSQL_ABORTED` and the connection is closed (one still logging in, once it is open:
   set `connectTimeoutMs` to bound that).
 - **Postgres: a server without TLS, asked for `ssl`, has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried again. The driver gave none.
-- **A date column is no longer turned into text by a date autosql can't read.** A value with a one digit day or month (`3/4/2026`), or a day-month-year with a
-  time (`03/04/2026 10:15`), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and none of its rows are written (with
+- **A date column is no longer turned into text by a date autosql can't read.** A value with a one digit day or month (`3/4/2026`), a two digit year (`03/04/26`), or a day-month-year with a
+  time (`03/04/2026 10:15`, comma or not), sent to an existing date or datetime column now refuses the load with `AUTOSQL_DATE_ORDER`, and none of its rows are written (with
   `autoSQLChunked`, earlier chunks stay). It used to
   succeed and change the column to text. Send dates as `YYYY-MM-DD`. A new column of such values is text, as before.
 

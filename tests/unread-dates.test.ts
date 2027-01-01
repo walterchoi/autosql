@@ -1,4 +1,5 @@
 import { fitToTable } from "../src/helpers/fitToTable";
+import { isUnreadDate } from "../src/helpers/dateOrder";
 import { Database } from "../src/db/database";
 import { AutoSQLHandler } from "../src/db/autosql";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
@@ -26,5 +27,15 @@ describe("a declared schema covering every column", () => {
         const load = handler.handleMetadata("t", [{ due: "3/4/2026" }], undefined, { existingSchema: columns("date"), assumeSchema: columns("date") });
 
         await expect(load).rejects.toMatchObject({ code: "AUTOSQL_DATE_ORDER" });
+    });
+});
+
+describe("what counts as a date autosql can't read", () => {
+    test.each(["3/4/2026", "03/04/26", "3.4.26", "03/04/2026, 10:15:00 AM", "26-03-2026T10:15", "03/04/2026 10:15"])("%s", value => {
+        expect(isUnreadDate(value)).toBe(true);
+    });
+
+    test.each(["2026-04-03", "03/04/2026", "1.2.3456.7", "12/2026", "3/4"])("not %s", value => {
+        expect(isUnreadDate(value)).toBe(false);
     });
 });

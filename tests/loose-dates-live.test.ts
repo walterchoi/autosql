@@ -14,7 +14,7 @@ describe.each(Object.values(LIVE_DATABASES))("a date column on $sqlDialect", con
     };
     const type = async () => ((await db.runQuery(`SELECT data_type AS t FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = '${table}' AND column_name = 'due'`)).results as any[])[0].t;
 
-    const cases = ["autoSQL", "stream"].flatMap(how => ["3/4/2026", "26/3/2026", "03/04/2026 10:15:00", "26-03-2026T10:15", "3.4.2026 9:05 pm"].map(value => [how, value]));
+    const cases = ["autoSQL", "stream"].flatMap(how => ["3/4/2026", "03/04/26", "3/4/26 10:15", "03/04/2026, 10:15:00 AM", "26/3/2026", "03/04/2026 10:15:00", "26-03-2026T10:15", "3.4.2026 9:05 pm"].map(value => [how, value]));
     test.each(cases)("refuses, not turns to text (%s, %s)", async (how, value) => {
         expect((await load(how, [{ id: 1, due: "2026-01-02" }])).error).toBeUndefined();
         const before = await type();
