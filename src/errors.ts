@@ -9,6 +9,9 @@ export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
 /** The caller's `signal` fired before the load was committed. */
 export const ABORTED = 'AUTOSQL_ABORTED';
 
+/** Postgres only: `ssl` was asked for and the server offers none. MySQL's driver has its own code, `HANDSHAKE_NO_SSL_SUPPORT`. */
+export const SSL_UNSUPPORTED = 'AUTOSQL_SSL_UNSUPPORTED';
+
 /** No connection within `connectTimeoutMs`. Nothing was sent, so the call is safe to repeat. */
 export const CONNECT_TIMEOUT = 'AUTOSQL_CONNECT_TIMEOUT';
 
@@ -59,7 +62,7 @@ export class MissingKeyError extends Error {
 /** A date such as 03/04/2026 that could be day first or month first, or that doesn't fit `dateOrder`. */
 export class DateOrderError extends Error {
     readonly code = 'AUTOSQL_DATE_ORDER';
-    constructor(message: string) {
+    constructor(message: string, readonly columns: string[] = []) {
         super(message);
         this.name = 'DateOrderError';
     }
@@ -76,7 +79,8 @@ export class RowsRefusedError extends Error {
 }
 
 /** What a failed load did store. */
-export function savedBeforeFailure(error: unknown): { affectedRows: number; refusedRows?: number } {
+export function savedBeforeFailure(error: unknown): { affectedRows: number; refusedRows?: number; dateColumns?: string[] } {
+    if (error instanceof DateOrderError) return { affectedRows: 0, dateColumns: error.columns };
     if (error instanceof RowsRefusedError) return { affectedRows: error.affectedRows, refusedRows: error.refusedRows };
     const { affectedRows } = (error ?? {}) as { affectedRows?: unknown };
     return { affectedRows: typeof affectedRows === "number" ? affectedRows : 0 };

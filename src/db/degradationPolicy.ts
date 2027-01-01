@@ -172,7 +172,7 @@ export class DegradationPolicy {
         const empty = keys.map(key => ({ key, rows: refused.filter(({ row }) => isNullValue(row[key], this.db.getConfig())).length })).filter(({ rows }) => rows > 0);
         return new RowsRefusedError([
             what,
-            `The other ${sent - refused.length} are stored.`,
+            sent > refused.length ? `The other ${sent - refused.length} are stored.` : "No other row was sent.",
             `The database's reason: ${reasons.slice(0, 3).join(" | ")}${reasons.length > 3 ? ` | and ${reasons.length - 3} more` : ""}.`,
             ...empty.map(({ key, rows }) => `"${key}" is part of the key, but empty in ${rows} of them. Text listed in nullValues, such as '', counts as empty.`),
             advice,

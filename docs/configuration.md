@@ -99,7 +99,13 @@ Applies to `autoSQL`, `autoSQLChunked`, and `openStream`.
 
 ### Time zones
 
-- `dateOrder?: 'DMY' | 'MDY'` — how to read dates such as `03/04/2026`. Usually not needed: one date that can only be read one way (`26/03/2026`) settles its column, and then the other columns if the whole load agrees. If nothing settles it, or a column contradicts itself, a new column stays text, and a load into an existing date column fails. A date that doesn't fit `dateOrder` fails the load; day and month are never swapped to make it fit. In `autoSQLChunked`, an order settled in one chunk holds for the later ones.
+- `dateOrder?: 'DMY' | 'MDY'` — how to read dates such as `03/04/2026`, `3-4-2026` or `03.04.2026 10:15`. Usually not needed, because autosql works it out. In this order:
+  1. Another date in the same column that can only be read one way (`26/03/2026`).
+  2. Such a date in another column, also in a nested table, if the whole load agrees. That column must hold nothing but believable dates (a real day, in the years 1900 to 2100, or 31/12/9999), so a code such as `13-05-4410` decides nothing.
+  3. Rows with the same key that are stored already: two different dates must match one reading, and none the other.
+
+  If nothing settles it, or a column contradicts itself, a new column stays text, and a load into an existing date column fails with `AUTOSQL_DATE_ORDER` and lists the columns in `dateColumns`. A date that doesn't fit the order fails the load; day and month are never swapped to make it fit. Two digit years (`03/04/26`) are never read. In `autoSQLChunked`, an order settled in one chunk holds for the later ones.
+- `columnDateOrders?: Record<string, 'DMY' | 'MDY'>` — the same for single columns, such as `{ invoice_date: 'MDY' }`. Goes before `dateOrder`. autosql remembers nothing between loads, so to use what one table of a source showed for its other tables, take `dateOrders` from the result and pass it here, or as `dateOrder`.
 - `sourceTimeZone?: string` — IANA zone (e.g. `"America/New_York"`) that **zoneless** datetime inputs are interpreted as. A value with no offset (e.g. `"2024-01-15 12:00:00"`) is treated as local time in that zone and stored as the corresponding UTC instant (DST-aware). Inputs that already carry a zone (`"…Z"` / `"+05:00"`) are unaffected, and `date`/`time` columns are never shifted. Omit it (default) to store zoneless values exactly as given. Never inferred from the host process; an invalid zone name is rejected up front. This normalises the stored *instant* — it does not by itself make a `timestamptz` column round-trip a source offset.
 
   ```ts
@@ -208,7 +214,7 @@ Config fields are listed here; full behavior is in [Streaming & large datasets](
 Config fields are listed here; full behavior (including the least-privilege/BYOD guarantees) is in [Security & safe operation](security.md).
 
 - `dialAddress?: string` — an IP address to connect to instead of looking up `host`. `host` stays the server's name: TLS checks the certificate against it and sends it as SNI. Use it when you have resolved and checked the address yourself, so that a second lookup can't lead somewhere else (DNS rebinding). Can't be combined with an SSH tunnel.
-- `connectTimeoutMs?: number` — the longest one attempt to connect may take, in milliseconds (1 to 600000). Unset keeps the driver's own limit: none for `pg`, 10 seconds for `mysql2` and 15 seconds for `mssql`. A failure has the code `AUTOSQL_CONNECT_TIMEOUT`.
+- `connectTimeoutMs?: number` — the longest one attempt to connect may take, in milliseconds (1 to 600000). Unset keeps the driver's own limit: none for `pg`, 10 seconds for `mysql2` and 15 seconds for `mssql`. A failure has the code `AUTOSQL_CONNECT_TIMEOUT`. On Postgres, `ssl` asked of a server that offers none fails with `AUTOSQL_SSL_UNSUPPORTED` (MySQL: `HANDSHAKE_NO_SSL_SUPPORT`).
   - **Most calls try three times, one second apart,** so a host that never answers costs three times this setting plus two seconds. With `7000` that is 23 seconds. A load or stream can take longer, because it also tries to clean up.
   - It covers the network connection, TLS and the login. It doesn't cover queries, or waiting for a free connection in a busy pool. An SSH tunnel has its own limit, `sshConfig.timeout`.
 - `ssl?: boolean | { ca?, cert?, key?, rejectUnauthorized?, servername?, verifyIdentity? }` — TLS for the driver connection. `verifyIdentity` is MySQL only and defaults to `true`; see [Security](security.md#tls--encrypted-connections).

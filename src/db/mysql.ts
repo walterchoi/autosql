@@ -6,14 +6,14 @@ import { Database, asQuery, driverErrorCode, errorWithCode } from "./database";
 import type { AlterPlan, KeyComparisons } from "./database";
 import { explainRefusedUpsert } from "./queryBuilders/mysql/upsertTail";
 import { MYSQL_PERMANENT_ERRORS } from './permanentErrors/mysql';
-import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow } from "../config/types";
+import type { QueryInput, QueryWithParams, DatabaseConfig, QueryResult, DataRow, MetadataHeader } from "../config/types";
 import { unlessGivenUp } from "../helpers/queryStream";
 import type { ServerLimits } from "../helpers/queryStream";
 import { serializeRowsToCopyText } from "../helpers/bulkLoad";
 import { MYSQL_CONFIG } from "./config/mysqlConfig";
 import { isValidSingleQuery } from './utils/validateQuery';
 import { assertSafeTypeToken, escapeIdentifier, qualify } from './utils/escape';
-import { MySQLTableQueryBuilder } from "./queryBuilders/mysql/tableBuilder";
+import { MySQLTableQueryBuilder, isRequiredTime, withOptionalTimes } from "./queryBuilders/mysql/tableBuilder";
 import { MySQLIndexQueryBuilder } from "./queryBuilders/mysql/indexBuilder";
 import { columnsToRelax } from "./queryBuilders/shared/insertBuilderShared";
 import { MySQLInsertQueryBuilder } from "./queryBuilders/mysql/insertBuilder";
@@ -211,6 +211,29 @@ export class MySQLDatabase extends Database {
             && !["ER_SERVER_SHUTDOWN", "ER_QUERY_INTERRUPTED", "ER_CONNECTION_KILLED", "ER_CLIENT_INTERACTION_TIMEOUT"].includes(code ?? "");
     }
 
+    /** MySQL with explicit_defaults_for_timestamp off gives a required TIMESTAMP a default of its own, and refuses the one it gives a
+     * second: such a column is created optional there, so a missing time is null. MariaDB takes the default autosql writes. */
+    private makesUpTimes?: boolean;
+
+    public async prepareCreate(headers: MetadataHeader): Promise<void> {
+        if (Object.entries(headers).some(([name, column]) => isRequiredTime(name, column))) await this.readTimestampSetting();
+    }
+
+    private async readTimestampSetting(): Promise<boolean> {
+        if (this.makesUpTimes === undefined) {
+            // SHOW, because reading a variable that a later server has dropped is an error.
+            const found = await this.runQuery("SHOW VARIABLES WHERE Variable_name IN ('explicit_defaults_for_timestamp', 'version')");
+            if (!found.success) throw errorWithCode(`Failed to read the server's timestamp setting: ${found.error ?? "unknown error"}`, found.errorCode);
+            const values = Object.fromEntries((found.results ?? []).map(row => [String(row.Variable_name), String(row.Value)]));
+            this.makesUpTimes = values.explicit_defaults_for_timestamp === "OFF" && !/mariadb/i.test(values.version);
+        }
+        return this.makesUpTimes;
+    }
+
+    public getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
+        return super.getCreateTableQuery(table, this.makesUpTimes ? withOptionalTimes(headers) : headers);
+    }
+
     protected async checkSyntax(query: string): Promise<void> {
         const client = await this.checkout();
         try {
@@ -341,7 +364,7 @@ export class MySQLDatabase extends Database {
             if (!found.success) throw errorWithCode(`Failed to read column definitions of ${table}: ${found.error ?? "unknown error"}`, found.errorCode);
             // A generated column is never supplied, so a load without it isn't missing anything.
             const definitions = (found.results ?? []).filter(d => relaxed.includes(String(d.name)) && !/(VIRTUAL|STORED) GENERATED/i.test(String(d.extra)));
-            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema));
+            if (definitions.length > 0) queries.push(MySQLTableQueryBuilder.getDropNotNullQuery(table, definitions, this.getConfig().schema, changes.dropColumns, await this.readTimestampSetting()));
         }
         if (changesKey) {
             const add = this.getAddPrimaryKeyQuery(table, changes.primaryKeyChanges) as QueryWithParams;

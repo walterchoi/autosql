@@ -1,5 +1,5 @@
 export { Database } from "./db/database";
-export { SchemaLockTimeoutError, DuplicateKeyError, NullKeyError } from "./errors";
+export { SchemaLockTimeoutError, DuplicateKeyError, NullKeyError, SSL_UNSUPPORTED } from "./errors";
 
 export { validateConfig } from "./helpers/utilities";
 

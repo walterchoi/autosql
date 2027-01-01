@@ -510,10 +510,11 @@ export abstract class Database {
     private async *readInBatches(query: QueryWithParams, options: QueryStreamOptions, progress: ReadProgress): AsyncGenerator<DataRow[], void, undefined> {
         const deadline = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
         const signal = AbortSignal.any([options.signal, deadline].filter(s => s !== undefined));
-        const throwIfStopped = () => { if (signal.aborted) throw new QueryAbortedError(deadline?.aborted && !options.signal?.aborted ? options.timeoutMs : undefined); };
+        const stopped = () => new QueryAbortedError(deadline?.aborted && !options.signal?.aborted ? options.timeoutMs : undefined);
+        const throwIfStopped = () => { if (signal.aborted) throw stopped(); };
         throwIfStopped();
 
-        const client = await this.beginRead(signal);
+        const client = await this.beginRead(signal, stopped);
         let fallback: NodeJS.Timeout | undefined;
         // mysql2 says nothing to a query whose connection is closed here, so waiting for it would never end.
         let giveUp: (error: Error) => void = () => undefined;
@@ -549,23 +550,44 @@ export abstract class Database {
         }
     }
 
-    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. */
-    private async beginRead(signal: AbortSignal): Promise<unknown> {
-        for (let attempt = 1; ; attempt++) {
-            let client: unknown;
-            try {
-                client = await this.acquireConnection();
-                await this.startReadOnly(client);
-                return client;
-            } catch (error) {
-                if (client) this.destroyConnection(client);
-                const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
-                const connectedNever = error instanceof ConnectTimeoutError && !this.connection;
-                if (permanent || connectedNever || signal.aborted || attempt >= MAX_QUERY_ATTEMPTS) {
-                    throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+    /** A connection whose read transaction failed to start, or is no longer waited for. */
+    protected abandonRead(client: unknown, _starting: Promise<void> | undefined): void {
+        this.destroyConnection(client);
+    }
+
+    /** Only connecting is tried again: once rows have been handed over, a second try would repeat them. A `signal` ends the wait at any
+     * point: a connection whose transaction is being started is closed, and one still logging in is closed once it is open. */
+    private async beginRead(signal: AbortSignal, stopped: () => Error): Promise<unknown> {
+        let abort: () => void = () => undefined;
+        const aborted = new Promise<never>((_, reject) => { abort = () => { reject(stopped()); }; });
+        aborted.catch(() => undefined);
+        signal.addEventListener("abort", abort, { once: true });
+        try {
+            for (let attempt = 1; ; attempt++) {
+                let client: unknown;
+                let starting: Promise<void> | undefined;
+                const opening = this.acquireConnection();
+                try {
+                    client = await Promise.race([opening, aborted]);
+                    starting = this.startReadOnly(client);
+                    starting.catch(() => undefined);
+                    await Promise.race([starting, aborted]);
+                    return client;
+                } catch (error) {
+                    // One that opens after we've given up is closed, not left checked out.
+                    if (client) this.abandonRead(client, starting);
+                    else opening.then(opened => { this.destroyConnection(opened); }, () => undefined);
+                    if (signal.aborted) throw stopped();
+                    const permanent = (await this.getPermanentErrors()).includes(driverErrorCode(error) ?? "");
+                    const connectedNever = error instanceof ConnectTimeoutError && !this.connection;
+                    if (permanent || connectedNever || attempt >= MAX_QUERY_ATTEMPTS) {
+                        throw errorWithCode(this.describe(error), driverErrorCode(error), this.config.redactErrors ? undefined : error);
+                    }
+                    await Promise.race([new Promise(resolve => setTimeout(resolve, 1000)), aborted]);
                 }
-                await new Promise(resolve => setTimeout(resolve, 1000));
             }
+        } finally {
+            signal.removeEventListener("abort", abort);
         }
     }
 
@@ -855,6 +877,11 @@ export abstract class Database {
         const checks = [schemaName].flat().map(name =>
             `(CASE WHEN EXISTS (${this.schemaLookup(escapeLiteral(name, dialect))}) THEN 1 ELSE 0 END) AS ${escapeIdentifier(name, dialect)}`);
         return { query: `SELECT ${checks.join(", ")};`, params: [] };
+    }
+
+    /** Reads what the server needs to say before a table with these columns is written. */
+    public prepareCreate(_headers: MetadataHeader): Promise<void> {
+        return Promise.resolve();
     }
 
     public getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {

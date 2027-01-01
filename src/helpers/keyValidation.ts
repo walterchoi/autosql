@@ -3,6 +3,8 @@ import { DEFAULTS } from "../config/defaults";
 import { isKeyedUpsert, primaryKeysOf } from "../db/queryBuilders/shared/insertBuilderShared";
 import { DuplicateKeyError, NullKeyError } from "../errors";
 import { isNullValue, sqlize } from "./utilities";
+import { GROUPINGS } from "../config/groupings";
+import { toIsoDate } from "./dateOrder";
 
 /** Null for what is stored as null, which `nullValues` can change: with `[]` an empty text is a key like any other. */
 export function nullOrCell(value: unknown, config?: DatabaseConfig): unknown {
@@ -96,7 +98,10 @@ export function resolveLoadKey(metaData: MetadataHeader, rows: DataRow[], dialec
     const normalize = (column: string, value: unknown): unknown => {
         if (isNullValue(value, config)) return null;
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signature doesn't prove column is in metaData.
-        return sqlize(value, metaData[column]?.type ?? null, dialectConfig, config, metaData[column]?.fractionDigits);
+        const type = metaData[column]?.type ?? null;
+        if (type !== null && type !== "time" && GROUPINGS.dateGroup.includes(type)) value = toIsoDate(value, column, config);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signature doesn't prove column is in metaData.
+        return sqlize(value, type, dialectConfig, config, metaData[column]?.fractionDigits);
     };
     return { keyColumns, normalize };
 }

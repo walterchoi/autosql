@@ -3,12 +3,22 @@ import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import { chooseKey, suggestKey, withKey } from "./chooseKey";
 import { identifiesRow } from "./keyNames";
-import { unsettledDates } from "./dateOrder";
+import { isUnreadDate, unsettledDates } from "./dateOrder";
 import { DateOrderError, MissingKeyError } from "../errors";
 import { keepBlankColumns } from "./metadata";
 
 // SQL Server allows 900 bytes in a clustered key, and nvarchar takes two per character.
 const SQL_SERVER_KEY_CHARACTERS = 450;
+
+/** Left to inference such a value is text, and turns the column into text with it. Where the type is declared or sampled instead,
+ * the database would read it by its own rules. */
+export function assertDatesReadable(existing: MetadataHeader, data: DataRow[]): void {
+    const unread = Object.keys(existing).filter(column => {
+        const type = existing[column].type ?? "";
+        return type !== "time" && GROUPINGS.dateGroup.includes(type) && data.some(row => isUnreadDate(row[column]));
+    });
+    if (unread.length > 0) throw new DateOrderError(`Column ${unread.map(column => `"${column}"`).join(" and ")} should hold dates, and this load has one autosql can't read: a two digit year, or a time that isn't one. None of these rows were written. Send dates as YYYY-MM-DD.`, unread);
+}
 
 /** Settles what inference can't know by itself: whether the table exists, and what it looks like.
  * `isSample`: `data` lacks some rows of the load, so it can't show that values are unique. */
@@ -26,11 +36,13 @@ export function fitToTable(inferred: MetadataHeader, data: DataRow[], existing: 
         return fitNewTable(withKey(inferred, key), data, config, given);
     }
 
-    for (const [column, order] of Object.entries(config.columnDateOrders ?? {})) {
+    const unsettled = Object.entries(config.columnDateOrders ?? {}).filter(([column, order]) => {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the table may lack the column
         const type = existing[column]?.type ?? "";
-        if (order === null && type !== "time" && GROUPINGS.dateGroup.includes(type)) throw new DateOrderError(unsettledDates(column));
-    }
+        return order === null && type !== "time" && GROUPINGS.dateGroup.includes(type);
+    }).map(([column]) => column);
+    if (unsettled.length > 0) throw new DateOrderError(unsettledDates(unsettled), unsettled);
+    assertDatesReadable(existing, data);
     for (const column of Object.keys(existing).filter(name => existing[name].primary && existing[name].type === "decimal")) {
         if (looksDecimal(data, column)) {
             config.logger?.warn?.(`Primary key "${column}" is a number in the table, so text such as '1.1' and '1.10' counts as the same key. Make the column text if they are different.`);

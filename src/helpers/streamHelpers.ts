@@ -8,6 +8,7 @@ import { isNumeric } from '../config/groupings';
 import { NULL_VALUES, isNullValue, sqlize } from './utilities';
 import type { KeyComparisons } from '../db/database';
 import { hasFraction } from './metadata';
+import { isWrittenDate } from './dateOrder';
 import { isKeyedUpsert, primaryKeysOf } from '../db/queryBuilders/shared/insertBuilderShared';
 import { upsertTail as mysqlUpsertTail } from '../db/queryBuilders/mysql/upsertTail';
 import { upsertTail as pgsqlUpsertTail } from '../db/queryBuilders/pgsql/insertBuilder';
@@ -357,7 +358,7 @@ export function needsConversion(rows: DataRow[], metaData: MetadataHeader, confi
         return rows.some(row => {
             const text: unknown = row[column];
             if (typeof text !== 'string') return false;
-            return (cutsFractions && hasFraction(text)) || ((type !== 'datetimetz' || config.sqlDialect === 'mysql') && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
+            return isWrittenDate(text) || (cutsFractions && hasFraction(text)) || ((type !== 'datetimetz' || config.sqlDialect === 'mysql') && /:\d{2}.*[+-]\d{2}:?\d{2}$/.test(text))
                 || (!!config.sourceTimeZone && !/(Z|[+-]\d{2}:?\d{2})$/.test(text));
         });
     });

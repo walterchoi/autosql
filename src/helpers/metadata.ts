@@ -7,7 +7,7 @@ import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
 import { predictIndexes } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
-import { keepUnsettledDatesAsText } from './dateOrder';
+import { keepUnsettledDatesAsText, withReadableDates } from './dateOrder';
 import type { Database } from '../db/database';
 import type { DialectConfig, ColumnDefinition, MetadataHeader, metaDataInterim, AlterTableChanges } from '../config/types';
 import { MYSQL_CONFIG } from "../db/config/mysqlConfig";
@@ -472,6 +472,7 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
             }
         }
         
+        data = withReadableDates(data, validatedConfig);
         const headers = await getDataHeaders(data, validatedConfig)
         keepUnsettledDatesAsText(headers, validatedConfig);
         for (const [column, header] of Object.entries(headers)) {
