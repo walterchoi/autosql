@@ -26,6 +26,23 @@ function timestampRules(columnName: string, column: ColumnDefinition, rules: str
     return /\bDEFAULT\b/.test(rules) ? rules : `${rules} /*M! DEFAULT CURRENT_TIMESTAMP${column.fractionDigits ? `(${assertSafeLength(column.fractionDigits)})` : ""} */`;
 }
 
+/** The DEFAULT a column has, as SQL. MariaDB reports it written already, and `NULL` for none; MySQL reports a literal bare. */
+function reportedDefault(d: DataRow): string | null {
+    if (d.dflt === null || d.dflt === undefined) return null;
+    const dflt = String(d.dflt);
+    if (/mariadb/i.test(String(d.server))) return dflt === "NULL" ? null : dflt;
+    if (/^(CURRENT_TIMESTAMP|b')/i.test(dflt)) return dflt;
+    return /DEFAULT_GENERATED/i.test(String(d.extra ?? "")) ? `(${dflt})` : escapeLiteral(dflt, "mysql");
+}
+
+/** A TIMESTAMP left to itself before 4.2.0 (see `timestampRules`): it makes up the time, or holds the zero date. */
+function madeUpTimeDefault(d: DataRow): boolean {
+    if (!/^timestamp\b/i.test(String(d.type))) return false;
+    const dflt = String(d.dflt ?? "");
+    if (/^'?0000-00-00 00:00:00/.test(dflt)) return true;
+    return /^current_timestamp(\(\d*\))?$/i.test(dflt) && /on update /i.test(String(d.extra ?? ""));
+}
+
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLTableQueryBuilder = {
@@ -99,7 +116,7 @@ export const MySQLTableQueryBuilder = {
 
     getColumnDefinitionsQuery(schema: string, table: string): QueryInput {
         return {
-            query: `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_DEFAULT AS dflt, EXTRA AS extra, COLUMN_COMMENT AS comment FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+            query: `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation, COLUMN_DEFAULT AS dflt, EXTRA AS extra, COLUMN_COMMENT AS comment, VERSION() AS server FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
             params: [schema, table]
         };
     },
@@ -109,14 +126,15 @@ export const MySQLTableQueryBuilder = {
         const lit = (value: unknown) => escapeLiteral(String(value), "mysql");
         const clauses = definitions.map(d => {
             const extra = String(d.extra ?? "");
-            const dflt = String(d.dflt);
-            const defaultSql = /^(CURRENT_TIMESTAMP|b')/i.test(dflt) ? dflt : /DEFAULT_GENERATED/i.test(extra) ? `(${dflt})` : lit(dflt);
-            const onUpdate = /on update \S+/i.exec(extra)?.[0];
+            // A column is relaxed because the load sends it empty, and it mustn't come back as a time of the server's.
+            const madeUp = madeUpTimeDefault(d);
+            const dflt = madeUp ? "NULL" : reportedDefault(d);
+            const onUpdate = madeUp ? undefined : /on update \S+/i.exec(extra)?.[0];
             return [
                 `MODIFY COLUMN ${q(String(d.name))} ${String(d.type)}`,
                 d.charset ? `CHARACTER SET ${assertSafeTypeToken(String(d.charset))} COLLATE ${assertSafeTypeToken(String(d.collation))}` : "",
                 "NULL",
-                d.dflt === null || d.dflt === undefined ? "" : `DEFAULT ${defaultSql}`,
+                dflt === null ? "" : `DEFAULT ${dflt}`,
                 onUpdate ?? "",
                 d.comment ? `COMMENT ${lit(d.comment)}` : "",
             ].filter(Boolean).join(" ");

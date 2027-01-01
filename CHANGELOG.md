@@ -1,3 +1,14 @@
+## [4.2.2] - unreleased
+
+### 🐛 Bug fixes
+- **MariaDB: making a column optional keeps its default as it was.** A load that sent a null for, or left out, a required column restated it with the default
+  quoted twice. A text default such as `'open'` silently became `'open'` with the quotes, and a date or time default failed the whole load with
+  `ER_INVALID_DEFAULT`, which stopped every table made before 4.2.0 with required times. **If a default was already changed**, this finds it:
+  `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'your_schema' AND COLUMN_DEFAULT LIKE '''''''%';`
+- **A time the server used to make up is dropped when its column is made optional** (`DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date,
+  on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. This also applies to a column you gave that
+  definition yourself, once a load sends it a null.
+
 ## [4.2.1] - 2026-12-31
 
 ### 🐛 Bug fixes
