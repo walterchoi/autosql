@@ -1,9 +1,10 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier, escapeLiteral } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // A failed audit write must never fail the load (F1).
 
-const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false };
+const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: testPort("sqlserver"), useWorkers: false };
 const CONFIGS: any[] = [...Object.values(DB_CONFIG), SS];
 
 CONFIGS.forEach((rawConfig) => {

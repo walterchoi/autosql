@@ -1,12 +1,13 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig, MetadataHeader } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // Any bulk failure falls back to INSERT, so a correct result alone does not show that the bulk path ran.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");
 const ref = (t: string) => `${qi("test_schema")}.${qi(t)}`;

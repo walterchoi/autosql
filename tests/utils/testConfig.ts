@@ -3,6 +3,7 @@ import path from "path";
 import { Database } from "../../src/db/database";
 import type { DatabaseConfig } from "../../src/config/types";
 import { isValidSingleQuery } from "../../src/db/utils/validateQuery";
+import { assertTestPort, testPort } from "./testPorts";
 
 const CONFIG_PATH = path.resolve(__dirname, "./config.local.json");
 
@@ -16,7 +17,7 @@ export const DB_CONFIG: Record<string, DatabaseConfig> = fs.existsSync(CONFIG_PA
               password: "root",
               database: "mysql",
               schema: "test_schema",
-              port: 3306,
+              port: testPort("mysql"),
               // The test server has no TLS, and a fresh container has no cached logins (docs/security.md).
               allowPublicKeyRetrieval: true,
               updatePrimaryKey: true,
@@ -29,10 +30,13 @@ export const DB_CONFIG: Record<string, DatabaseConfig> = fs.existsSync(CONFIG_PA
               password: "test_password",
               database: "postgres",
               schema: "test_schema",
-              port: 5432,
+              port: testPort("pgsql"),
               updatePrimaryKey: true,
               addTimestamps: true
           }
       };
+
+// A local config can name any port, so it is held to the same rule.
+for (const config of Object.values(DB_CONFIG)) if (config.port !== undefined) assertTestPort(config.port);
 
 export { Database, isValidSingleQuery };

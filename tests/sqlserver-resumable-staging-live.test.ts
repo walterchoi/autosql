@@ -2,13 +2,14 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
+import { testPort } from "./utils/testPorts";
 
 // `adopted` depends on an information_schema lookup whose schema falls back to `config.database`.
 // On SQL Server that would be `master` instead of `dbo`. DB_CONFIG has no SQL Server entry, so this needs its own test.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");
 const ref = (t: string) => `${qi("test_schema")}.${qi(t)}`;

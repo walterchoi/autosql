@@ -1,11 +1,12 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import type { DatabaseConfig, DataRow } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // A column first seen in a later chunk was added to the table, but its values were never written.
 
 const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
+    sqlDialect: "sqlserver", host: "localhost", port: testPort("sqlserver"), user: "sa", password: "Str0ng!Passw0rd", database: "master",
 };
 
 test.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("values of a column that appears in a later chunk are stored ($sqlDialect)", async (config) => {

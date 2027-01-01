@@ -2,12 +2,13 @@ import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
 import { buildResumableStagingTableName } from "../src/helpers/streamHelpers";
+import { testPort } from "./utils/testPorts";
 
 // T-SQL MERGE rejects duplicate source keys outright, so a dedup failure is fatal here.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");
 const ref = (t: string) => `${qi("test_schema")}.${qi(t)}`;

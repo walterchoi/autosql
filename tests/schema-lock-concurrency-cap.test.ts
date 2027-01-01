@@ -1,9 +1,10 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
+import { testPort } from "./utils/testPorts";
 
 // Each held lock pins a connection, so the cap must subtract them or the batch over-subscribes the pool (A25b, P7).
 
 // SQL Server is not in DB_CONFIG, so it is added here.
-const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false };
+const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: testPort("sqlserver"), useWorkers: false };
 [...Object.values(DB_CONFIG), SS].forEach((rawConfig: any) => {
     const config = { ...rawConfig, schema: "test_schema", useWorkers: false };
     describe(`held-lock concurrency cap (A25b) for ${String(config.sqlDialect).toUpperCase()}`, () => {
