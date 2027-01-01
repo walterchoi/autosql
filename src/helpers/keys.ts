@@ -2,7 +2,7 @@ import { DEFAULTS } from "../config/defaults";
 import type { MetadataHeader, ColumnDefinition, DatabaseConfig, DataRow } from "../config/types";
 import { GROUPINGS } from "../config/groupings";
 import { isIdName, isLineNumber, isMeasure, isStrongKey } from "./keyNames";
-import { generateCombinations, isCombinationUnique } from "../helpers/utilities";
+import { createColumnEncoder, createKeySearch, createUniquenessChecker } from "./keySearch";
 
 function surrogateColumnDefinition(): ColumnDefinition {
     return {
@@ -57,72 +57,6 @@ export function applySurrogateKey(
     }
     // Prepended so the id column comes first in the created table.
     return { [name]: surrogateColumnDefinition(), ...metaData };
-}
-
-interface EncodedColumn { ids: Uint32Array; distinct: number }
-
-/** Two cells share an id exactly when their JSON is equal (A24). */
-function encodeColumn(data: DataRow[], column: string): EncodedColumn {
-    const ids = new Uint32Array(data.length);
-    const primitives = new Map<unknown, number>();
-    const objects = new Map<string, number>();
-    let distinct = 0;
-    for (let i = 0; i < data.length; i++) {
-        let cell: unknown = data[i][column] ?? null;
-        let map: Map<unknown, number> = primitives;
-        if (typeof cell === "number") {
-            if (!Number.isFinite(cell)) cell = null;
-        } else if (cell !== null && typeof cell !== "string" && typeof cell !== "boolean") {
-            const json = JSON.stringify([cell]);
-            cell = (JSON.parse(json) as unknown[])[0];
-            if (typeof cell === "object" && cell !== null) { cell = json; map = objects; }
-        }
-        let id = map.get(cell);
-        if (id === undefined) map.set(cell, id = distinct++);
-        ids[i] = id;
-    }
-    return { ids, distinct };
-}
-
-/** Matches `isCombinationUnique`, but encodes each column once so checking many column sets avoids a JSON tuple per row. */
-export function createUniquenessChecker(data: DataRow[]): (columns: string[]) => boolean {
-    const encoded = new Map<string, EncodedColumn | null>();
-    const results = new Map<string, boolean>();
-    const encode = (column: string): EncodedColumn | null => {
-        let entry = encoded.get(column);
-        if (entry === undefined) {
-            // Unserialisable cell (e.g. a BigInt): defer to isCombinationUnique, which throws only if it reaches it.
-            try { entry = encodeColumn(data, column); } catch { entry = null; }
-            encoded.set(column, entry);
-        }
-        return entry;
-    };
-    const check = (columns: string[]): boolean => {
-        const cols: EncodedColumn[] = [];
-        let tuples = 1;
-        for (const column of columns) {
-            const entry = encode(column);
-            if (entry === null) return isCombinationUnique(data, columns);
-            cols.push(entry);
-            tuples *= entry.distinct;
-        }
-        if (tuples < data.length) return false;
-        if (tuples > Number.MAX_SAFE_INTEGER) return isCombinationUnique(data, columns);
-        const seen = new Set<number>();
-        for (let i = 0; i < data.length; i++) {
-            let key = 0;
-            for (const { ids, distinct } of cols) key = key * distinct + ids[i];
-            if (seen.has(key)) return false;
-            seen.add(key);
-        }
-        return true;
-    };
-    return (columns) => {
-        const id = JSON.stringify(columns);
-        let result = results.get(id);
-        if (result === undefined) results.set(id, result = check(columns));
-        return result;
-    };
 }
 
 export interface KeyInferenceOptions {
@@ -234,24 +168,20 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
                 col => GROUPINGS.dateGroup.includes(headers[col].type ?? "") && headers[col].allowNull !== true && !excludedFromKey.has(col)
             );
 
-            const isUnique = createUniquenessChecker(data ?? []);
+            const encode = createColumnEncoder(data ?? []);
+            const isUnique = createUniquenessChecker(data ?? [], encode);
             // A caller's key that already works needs nothing added: an extra column would turn corrections into new rows.
             if (!selectedPrimaryKey && hasRequiredHint && !inferenceOptions?.isParentKey && data && data.length > 0 && isUnique(requiredPrimaryKeys)) {
                 selectedPrimaryKey = [...requiredPrimaryKeys];
             }
-            const smallestUnique = (columns: string[]): string[] | null => {
-                const cap = Math.min(columns.length, maxComposite);
-                for (let size = 1; size <= cap; size++) {
-                    for (const combo of generateCombinations(columns, size)) {
-                        const key = Array.from(new Set([...requiredPrimaryKeys, ...combo]));
-                        if (key.length === 1 && !hasRequiredHint && isMeasure(key[0], headers[key[0]])) continue;
-                        if (isUnique(key)) return key;
-                    }
-                }
-                return null;
-            };
             if (!selectedPrimaryKey && data && data.length > 0) {
-                selectedPrimaryKey = smallestUnique(potentialCompositeKeys) ?? smallestUnique([...potentialCompositeKeys, ...dateColumns]);
+                const search = createKeySearch(data, encode, {
+                    required: requiredPrimaryKeys,
+                    candidates: [...potentialCompositeKeys, ...dateColumns],
+                    maxAdded: maxComposite,
+                    mayStandAlone: name => hasRequiredHint || !isMeasure(name, headers[name]),
+                });
+                selectedPrimaryKey = search(potentialCompositeKeys.length) ?? search(potentialCompositeKeys.length + dateColumns.length);
             }
 
             // Without this, `preferCompositeKeys` could leave a table with no key where the default order finds one.

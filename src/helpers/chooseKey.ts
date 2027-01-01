@@ -3,7 +3,7 @@ import type { DatabaseConfig, DataRow, MetadataHeader } from "../config/types";
 import { DEFAULTS } from "../config/defaults";
 import { GROUPINGS } from "../config/groupings";
 import { LIST_POSITION, identifiesRow, isLineId, isLineNumber, isMeasure, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
-import { createUniquenessChecker } from "./keys";
+import { createUniquenessChecker } from "./keySearch";
 
 // What an index can hold, in characters at the widest encoding: 900 bytes on SQL Server, 3072 on MySQL, about 2700 on Postgres.
 const KEY_ROOM = { mysql: 767, pgsql: 675, sqlserver: 450 };
