@@ -1,7 +1,8 @@
 import { Database } from "./utils/testConfig";
 import { SchemaLockTimeoutError } from "../src/errors";
+import { testPort } from "./utils/testPorts";
 
-const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false, schema: "test_schema" };
+const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: testPort("sqlserver"), useWorkers: false, schema: "test_schema" };
 // A lock leaked by a killed run is only released once SQL Server notices, so each process uses its own lock name.
 const TABLE = `t_schema_lock_live_${process.pid}`;
 

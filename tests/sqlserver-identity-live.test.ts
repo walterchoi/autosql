@@ -1,13 +1,14 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // applySurrogateKey recognises its own key by autoIncrement + primary, so if introspection misses IDENTITY
 // the second run replaces the primary key.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");
 const ref = (t: string) => `${qi("test_schema")}.${qi(t)}`;

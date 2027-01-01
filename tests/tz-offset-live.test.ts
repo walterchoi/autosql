@@ -1,10 +1,11 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // SQL Server `datetimeoffset` keeps the offset and Postgres `timestamptz` keeps the instant.
 // MySQL `timestamp` cannot hold an offset, so the value is stored as UTC.
 
-const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false };
+const SS: any = { sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: testPort("sqlserver"), useWorkers: false };
 const VALUE = "2024-01-15T10:00:00+05:00"; // 05:00 UTC
 
 describe("datetimetz offset round-trip (live)", () => {

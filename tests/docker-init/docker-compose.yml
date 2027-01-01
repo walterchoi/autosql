@@ -11,7 +11,7 @@ services:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: mysql
     ports:
-      - "3306:3306"
+      - "${AUTOSQL_TEST_MYSQL_PORT:-33306}:3306"
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
@@ -28,7 +28,7 @@ services:
       POSTGRES_PASSWORD: test_password
       POSTGRES_DB: postgres
     ports:
-      - "5432:5432"
+      - "${AUTOSQL_TEST_PGSQL_PORT:-35432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -60,7 +60,7 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: "Str0ng!Passw0rd"
     ports:
-      - "1433:1433"
+      - "${AUTOSQL_TEST_SQLSERVER_PORT:-31433}:1433"
     volumes:
       - sqlserver_data:/var/opt/mssql
     # The image ships no sqlcmd, so probe the TDS port instead.

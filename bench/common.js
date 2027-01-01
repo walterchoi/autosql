@@ -1,8 +1,9 @@
+// The ports are those of the test databases: tests/utils/testPorts.ts.
 // 127.0.0.1, not `localhost`: Docker Desktop on Windows can route that over an IPv6 relay that stalls ~40ms per write.
 const CONFIGS = {
-    pgsql: { sqlDialect: "pgsql", host: "127.0.0.1", user: "test_user", password: "test_password", database: "postgres", schema: "test_schema", port: 5432 },
-    mysql: { sqlDialect: "mysql", host: "127.0.0.1", user: "root", password: "root", database: "mysql", schema: "test_schema", port: 3306, allowPublicKeyRetrieval: true },
-    sqlserver: { sqlDialect: "sqlserver", host: "127.0.0.1", user: "sa", password: "Str0ng!Passw0rd", database: "master", schema: "test_schema", port: 1433 },
+    pgsql: { sqlDialect: "pgsql", host: "127.0.0.1", user: "test_user", password: "test_password", database: "postgres", schema: "test_schema", port: Number(process.env.AUTOSQL_TEST_PGSQL_PORT || 35432) },
+    mysql: { sqlDialect: "mysql", host: "127.0.0.1", user: "root", password: "root", database: "mysql", schema: "test_schema", port: Number(process.env.AUTOSQL_TEST_MYSQL_PORT || 33306), allowPublicKeyRetrieval: true },
+    sqlserver: { sqlDialect: "sqlserver", host: "127.0.0.1", user: "sa", password: "Str0ng!Passw0rd", database: "master", schema: "test_schema", port: Number(process.env.AUTOSQL_TEST_SQLSERVER_PORT || 31433) },
 };
 
 /** `shape: "unique"` adds a second unique column besides the key; "plain" does not. */

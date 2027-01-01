@@ -1,12 +1,13 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // The shared history and split tests do not cover SQL Server.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 const qi = (n: string) => escapeIdentifier(n, "sqlserver");
 

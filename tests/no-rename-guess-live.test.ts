@@ -1,11 +1,12 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
 import type { DatabaseConfig, DataRow } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // With a cached schema, {id, city} followed by {id, town} used to rename city, so old cities became towns.
 
 const SQLSERVER: DatabaseConfig = {
-    sqlDialect: "sqlserver", host: "localhost", port: 1433, user: "sa", password: "Str0ng!Passw0rd", database: "master",
+    sqlDialect: "sqlserver", host: "localhost", port: testPort("sqlserver"), user: "sa", password: "Str0ng!Passw0rd", database: "master",
 };
 
 test.each<DatabaseConfig>([...Object.values(DB_CONFIG), SQLSERVER])("a lookalike column is added, not renamed ($sqlDialect)", async (config) => {

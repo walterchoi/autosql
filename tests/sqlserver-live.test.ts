@@ -1,6 +1,7 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver",
@@ -9,7 +10,7 @@ const CONFIG: DatabaseConfig = {
     password: "Str0ng!Passw0rd",
     database: "master",
     schema: "test_schema",
-    port: 1433,
+    port: testPort("sqlserver"),
     useWorkers: false,
 };
 
