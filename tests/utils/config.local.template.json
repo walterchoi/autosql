@@ -6,7 +6,7 @@
     "password": "root",
     "database": "mysql",
     "schema": "test_schema",
-    "port": 3306,
+    "port": 33306,
     "allowPublicKeyRetrieval": true,
     "updatePrimaryKey": true,
     "addTimestamps": true
@@ -18,7 +18,7 @@
     "password": "test_password",
     "database": "postgres",
     "schema": "test_schema",
-    "port": 5432,
+    "port": 35432,
     "updatePrimaryKey": true,
     "addTimestamps": true
   }

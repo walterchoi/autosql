@@ -1,6 +1,7 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
 import { escapeIdentifier } from "../src/db/utils/escape";
+import { testPort } from "./utils/testPorts";
 
 // SQL Server is not in the shared DB_CONFIG, so its MERGE-from-staging path needs its own test.
 
@@ -11,7 +12,7 @@ const CONFIG: DatabaseConfig = {
     password: "Str0ng!Passw0rd",
     database: "master",
     schema: "test_schema",
-    port: 1433,
+    port: testPort("sqlserver"),
     useWorkers: false,
     addTimestamps: false,
     dropUniqueConstraints: true, // the auto-drop is opt-in (A10)

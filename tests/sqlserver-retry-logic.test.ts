@@ -1,11 +1,12 @@
 import { Database } from "../src/db/database";
 import type { DatabaseConfig } from "../src/config/types";
+import { testPort } from "./utils/testPorts";
 
 // The generic retry suite loops over DB_CONFIG, which has no SQL Server entry.
 
 const CONFIG: DatabaseConfig = {
     sqlDialect: "sqlserver", host: "localhost", user: "sa", password: "Str0ng!Passw0rd",
-    database: "master", schema: "test_schema", port: 1433, useWorkers: false,
+    database: "master", schema: "test_schema", port: testPort("sqlserver"), useWorkers: false,
 };
 
 describe("SQL Server retry logic (mocked establishDatabaseConnection)", () => {

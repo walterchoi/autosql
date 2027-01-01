@@ -1,10 +1,11 @@
 import { DB_CONFIG, Database } from "./utils/testConfig";
+import { testPort } from "./utils/testPorts";
 
 // Both Docker databases present a self-signed certificate, so rejectUnauthorized:true must fail if verification is real.
 
 // SQL Server's pool connects eagerly, unlike mysql and pg, so the rejection comes from establishConnection.
 describe("TLS handshake (live) for SQLSERVER", () => {
-    const CFG = { sqlDialect: "sqlserver" as const, host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: 1433, useWorkers: false };
+    const CFG = { sqlDialect: "sqlserver" as const, host: "localhost", user: "sa", password: "Str0ng!Passw0rd", database: "master", port: testPort("sqlserver"), useWorkers: false };
 
     test("rejectUnauthorized:false connects with encryption on", async () => {
         const db = Database.create({ ...CFG, ssl: { rejectUnauthorized: false } });

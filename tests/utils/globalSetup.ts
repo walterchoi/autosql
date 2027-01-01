@@ -1,3 +1,5 @@
+// `setupFiles` doesn't cover this file.
+import "./guardPorts";
 import { DB_CONFIG } from "./testConfig";
 import { Database } from "../../src/db/database";
 

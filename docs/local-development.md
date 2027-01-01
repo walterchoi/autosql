@@ -4,60 +4,37 @@ The `tests/docker-init` folder contains a prebuilt Docker Compose setup to run A
 locally. This is especially useful for integration testing or working with supported databases in
 a consistent environment.
 
-## Folder structure
+## Running the test databases
 
-```
-/tests
-  ├── utils/
-  │   └── config.local.json   ← Configuration file used by tests and docker
-  └── docker-init/
-      ├── docker-compose.yml  ← Starts all test containers
-      └── .env                ← (Optional) Environment variables for overrides
-```
-
-## Running Docker containers
-
-Navigate to the `docker-init` directory and run:
+From the repository root:
 
 ```bash
-cd tests/docker-init
-docker-compose up
+npm run db:up     # starts MySQL, Postgres and SQL Server, and waits until they are healthy
+npm test
+npm run db:down
 ```
 
-This spins up the configured containers (e.g. Postgres, MySQL, SQL Server) defined in
-`docker-compose.yml`.
+`npm run test:unit` needs no database.
 
-## Configuration matching
+## Ports
 
-Make sure the contents of `config.local.json` in `tests/utils/` match the credentials and ports
-defined in `docker-compose.yml`. This ensures AutoSQL tests can connect to the correct database
-containers.
+The tests create and drop tables, so the test databases have ports of their own. That way the tests
+can't reach a database you already run on a standard port.
 
-For example, if `docker-compose.yml` sets the MySQL container like this:
+| Database   | Port  | To use another port, set    |
+| ---------- | ----- | --------------------------- |
+| MySQL      | 33306 | `AUTOSQL_TEST_MYSQL_PORT`     |
+| Postgres   | 35432 | `AUTOSQL_TEST_PGSQL_PORT`     |
+| SQL Server | 31433 | `AUTOSQL_TEST_SQLSERVER_PORT` |
 
-```yaml
-mysql:
-  image: mysql:8
-  ports:
-    - "3307:3306"
-  environment:
-    MYSQL_USER: testuser
-    MYSQL_PASSWORD: testpass
-    MYSQL_DATABASE: testdb
-```
+Docker Compose, the tests and the benchmarks all read these variables, so set them for every command.
 
-Then your `config.local.json` should include:
+The tests refuse to connect to 3306, 5432 or 1433. If the server there is yours to write to, allow it
+with `AUTOSQL_TEST_STANDARD_PORTS=1`.
 
-```json
-{
-  "mysql": {
-    "host": "localhost",
-    "port": 3307,
-    "username": "testuser",
-    "password": "testpass",
-    "database": "testdb"
-  }
-}
-```
+## Using other databases
 
-This setup helps avoid mismatched credentials or ports during testing.
+For a different host or login, copy `tests/utils/config.local.template.json` to
+`tests/utils/config.local.json` and edit it. Git ignores that file. It replaces the MySQL and Postgres
+settings, including their ports, so the two port variables above no longer affect the tests. SQL Server
+isn't read from it.
