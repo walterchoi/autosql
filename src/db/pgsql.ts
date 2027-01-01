@@ -1,3 +1,4 @@
+import { SSL_UNSUPPORTED } from "../errors";
 import crypto from "crypto";
 import type { Pool, PoolClient, QueryResult as PgResult, Submittable } from "pg";
 import type * as pg from "pg";
@@ -93,6 +94,8 @@ export class PostgresDatabase extends Database {
         try {
             return await (this.connection as Pool).connect();
         } catch (error) {
+            // pg gives this one no code.
+            if (error instanceof Error && error.message === "The server does not support SSL connections") Object.assign(error, { code: SSL_UNSUPPORTED });
             throw this.connectError(error, driverErrorCode(error) === "ETIMEDOUT" || (error instanceof Error && error.message === "timeout expired"));
         }
     }

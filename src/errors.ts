@@ -9,6 +9,9 @@ export const COMMIT_UNKNOWN = 'AUTOSQL_COMMIT_UNKNOWN';
 /** The caller's `signal` fired before the load was committed. */
 export const ABORTED = 'AUTOSQL_ABORTED';
 
+/** Postgres only: `ssl` was asked for and the server offers none. MySQL's driver has its own code, `HANDSHAKE_NO_SSL_SUPPORT`. */
+export const SSL_UNSUPPORTED = 'AUTOSQL_SSL_UNSUPPORTED';
+
 /** No connection within `connectTimeoutMs`. Nothing was sent, so the call is safe to repeat. */
 export const CONNECT_TIMEOUT = 'AUTOSQL_CONNECT_TIMEOUT';
 

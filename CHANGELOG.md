@@ -11,6 +11,9 @@
 - **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** `CREATE TABLE` failed with `ER_INVALID_DEFAULT`.
   On such a server a time column is now optional, so a missing time is stored as null rather than refused. The server is asked once, when a table with a
   required time is first created.
+- **`queryStream`'s `timeoutMs` and `signal` cover connecting and the start of the read transaction.** A server that accepted the login and then said
+  nothing kept the call waiting for ever. The connection is now closed and the call fails with `AUTOSQL_ABORTED`.
+- **Postgres: a server without TLS, asked for `ssl`, has a code,** `AUTOSQL_SSL_UNSUPPORTED`, and isn't tried again. The driver gave none.
 
 ## [4.2.1] - 2026-12-31
 

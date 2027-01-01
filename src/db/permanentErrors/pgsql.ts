@@ -1,4 +1,5 @@
 export const PGSQL_PERMANENT_ERRORS = [
+  "AUTOSQL_SSL_UNSUPPORTED", // asking again finds no TLS either
   "42601", // Syntax error
   "42000", // Syntax error or access rule violation
 
