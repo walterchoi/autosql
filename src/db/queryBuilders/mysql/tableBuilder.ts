@@ -43,6 +43,16 @@ function madeUpTimeDefault(d: DataRow): boolean {
     return /^current_timestamp(\(\d*\))?$/i.test(dflt) && /on update /i.test(String(d.extra ?? ""));
 }
 
+/** The headers with every required TIMESTAMP outside the key made optional, for a server that would make its times up. */
+export function withOptionalTimes(headers: MetadataHeader): MetadataHeader {
+    return Object.fromEntries(Object.entries(headers).map(([name, column]) =>
+        [name, isRequiredTime(name, column) ? { ...column, allowNull: true } : column]));
+}
+
+export function isRequiredTime(name: string, column: ColumnDefinition): boolean {
+    return !column.allowNull && !column.primary && serverTypeOf(requireType(name, column), DIALECT_CONFIG) === "timestamp";
+}
+
 // A namespace of query builders, not a data constant, so PascalCase is deliberate.
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export const MySQLTableQueryBuilder = {

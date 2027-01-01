@@ -857,6 +857,11 @@ export abstract class Database {
         return { query: `SELECT ${checks.join(", ")};`, params: [] };
     }
 
+    /** Reads what the server needs to say before a table with these columns is written. */
+    public prepareCreate(_headers: MetadataHeader): Promise<void> {
+        return Promise.resolve();
+    }
+
     public getCreateTableQuery(table: string, headers: MetadataHeader): QueryInput[] {
         return this.builders.table.getCreateTableQuery(table, headers, this.getConfig());
     }

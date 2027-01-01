@@ -8,6 +8,9 @@
 - **A time the server used to make up is dropped when its column is made optional** (`DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`, or the zero date,
   on a `TIMESTAMP`). Without this a later update that didn't send the column changed it to the time of the load. This also applies to a column you gave that
   definition yourself, once a load sends it a null.
+- **MySQL with `explicit_defaults_for_timestamp` off can create a table with two or more required times.** `CREATE TABLE` failed with `ER_INVALID_DEFAULT`.
+  On such a server a time column is now optional, so a missing time is stored as null rather than refused. The server is asked once, when a table with a
+  required time is first created.
 
 ## [4.2.1] - 2026-12-31
 

@@ -164,6 +164,7 @@ export class AutoSQLHandler {
                 throw new Error("Table already exists");
             }
     
+            await this.db.prepareCreate(newMetaData);
             const createQuery = this.db.getCreateTableQuery(table, newMetaData);
             if(!runQuery) {
                 return createQuery
