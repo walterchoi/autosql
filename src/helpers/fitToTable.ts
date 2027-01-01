@@ -84,12 +84,12 @@ export function assertKeySupplied(sent: MetadataHeader, existing: MetadataHeader
 }
 
 function warnKeyless(suggest: () => string[], config: DatabaseConfig, table?: string): void {
-    if (config.autoIndexing === false || config.surrogateKey || config.insertType === "INSERT") return;
+    if (!config.logger?.warn || config.autoIndexing === false || config.surrogateKey || config.insertType === "INSERT") return;
     const suggested = suggest();
     const advice = suggested.length > 0
         ? `If ${suggested.join(" + ")} identifies a row, pass primaryKey: ${JSON.stringify(suggested)}. Rows with the same values then replace each other, so don't if two of them can both be right, such as two sales on one day`
         : "If you know which columns identify a row, pass them as primaryKey";
-    config.logger?.warn?.(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row, or one sent again, can be stored beside the old one. ${advice}. If the table already exists, remove its repeated rows first and set updatePrimaryKey: true.`);
+    config.logger.warn(`'${table ?? "This table"}' has no primary key, because no column surely identifies a row. Its rows are added and never updated, so a corrected row, or one sent again, can be stored beside the old one. ${advice}. If the table already exists, remove its repeated rows first and set updatePrimaryKey: true.`);
 }
 
 const looksDecimal = (data: DataRow[], column: string) =>

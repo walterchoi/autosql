@@ -5,7 +5,7 @@ import type { SqlServerDatabase } from "./sqlserver";
 import type { Database } from "./database";
 import { driverErrorCode, errorWithCode } from "./database";
 import type { DateOrder, InsertInput, MetadataHeader, AlterTableChanges, QueryResult, QueryInput, AutoSQLOptions, OpenStreamOptions, QueryStats, AutoSQLPreview, TablePreview, DatabaseConfig, DataRow } from "../config/types";
-import { applyKeyChange, getMetaData, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
+import { applyKeyChange, inferForLoad, compareMetaData, collectDataColumns, schemaCoversColumns, fillColumnDefaults, restrictInferredUniques } from "../helpers/metadata";
 import { applySurrogateKey } from "../helpers/keys";
 import { assertKeyIntegrity, resolveLoadKey, withoutRepeatedKeys } from "../helpers/keyValidation";
 import { COMMIT_UNKNOWN, LoadAbortedError, DuplicateKeyError, NullKeyError, errorMessage, savedBeforeFailure } from "../errors";
@@ -249,7 +249,7 @@ export class AutoSQLHandler {
             const inferredHere = !newMetaData;
             if(!newMetaData) {
                 if(!data || !isValidDataFormat(data)) {throw new Error('Invalid data format: Expected a non-empty array of objects.')}
-                newMetaData = await getMetaData(this.db.getConfig(), data, undefined, table);
+                newMetaData = await inferForLoad(this.db.getConfig(), data, undefined, table);
                 updatedMetadata = newMetaData
                 this.db.updateTableMetadata(table, newMetaData, "metaData");
             }
@@ -406,7 +406,7 @@ export class AutoSQLHandler {
                     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- a table with no matching rows has no entry
                     const rows = newGroupedData[tableName] || [];
                     const existing = Object.keys(parsedSplitMetadata[tableName] ?? {}).length > 0 ? parsedSplitMetadata[tableName] : null;
-                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
+                    const newMetaData = withKey(fitToTable(restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, keys, table), existing, this.db.getConfig()), rows, existing, this.db.getConfig(), keys, table), keys);
                     const mergedMetaData = compareMetaData(parsedSplitMetadata[tableName], newMetaData, this.db.getDialectConfig(), this.db.getConfig().logger);
 
                     return {
@@ -499,13 +499,13 @@ export class AutoSQLHandler {
                 newMetaData = provided;
             } else {
                 const rows = this.rowsToInfer(data, { ...currentMetaData, ...provided });
-                const inferred = restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, primaryKey, table), currentMetaData, this.db.getConfig());
+                const inferred = restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, primaryKey, table), currentMetaData, this.db.getConfig());
                 newMetaData = { ...fitToTable(inferred, rows, currentMetaData, this.db.getConfig(), primaryKey, table), ...provided };
             }
         } else {
             // With inferAdditionalUniques: false, an inferred unique survives only where the live column already has one.
             const rows = this.rowsToInfer(data, currentMetaData);
-            newMetaData = restrictInferredUniques(await getMetaData(this.db.getConfig(), rows, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
+            newMetaData = restrictInferredUniques(await inferForLoad(this.db.getConfig(), rows, primaryKey, table, nested !== undefined), currentMetaData, this.db.getConfig());
             if (nested && primaryKey && primaryKey.length > 0) newMetaData = keyNestedRows(newMetaData, rows, currentMetaData, this.db.getConfig(), primaryKey, table, nested.isList);
             newMetaData = fitToTable(newMetaData, rows, currentMetaData, this.db.getConfig(), primaryKey, table);
         }
@@ -775,7 +775,7 @@ export class AutoSQLHandler {
             }
             let nestedRows = linkRows(rows, links, hasPosition);
             if (!existing && isList && parentKey.length > 0 && this.db.getConfig().autoIndexing !== false) {
-                const inferred = await getMetaData(this.db.getConfig(), nestedRows, linkNames, nestedTable, true);
+                const inferred = await inferForLoad(this.db.getConfig(), nestedRows, linkNames, nestedTable, true);
                 if (listItemKey(inferred, nestedRows, this.db.getConfig(), linkNames, nestedTable).length === 0) nestedRows = linkRows(rows, links, true);
             }
             const { currentMetaData, mergedMetaData, initialComparedMetaData, changes, newMetaData } = await this.handleMetadata(nestedTable, nestedRows, parentKey.length > 0 ? linkNames : undefined, undefined, { existing, isList });
@@ -1039,7 +1039,7 @@ export class AutoSQLHandler {
                     const tPrepare = perf();
                     await learnFromStoredDates(this.db, table, tableMeta, chunk, dateOrders);
                     const readRows = this.rowsToInfer(chunk, tableMeta);
-                    const inferred = fitToTable(await getMetaData(config, readRows, primaryKey, table), readRows, tableMeta, config, primaryKey, table);
+                    const inferred = fitToTable(await inferForLoad(config, readRows, primaryKey, table), readRows, tableMeta, config, primaryKey, table);
                     phases.prepare = (phases.prepare ?? 0) + (perf() - tPrepare);
 
                     const { changes, untouched } = compareMetaData(tableMeta, inferred, this.db.getDialectConfig(), config.logger);

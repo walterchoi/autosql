@@ -5,7 +5,7 @@ import { GROUPINGS, isNumeric, isText } from '../config/groupings';
 import { collateTypes } from './columnTypes';
 import { predictType } from './columnTypes';
 import { DEFAULTS, NON_CATEGORICAL_TYPES, DEFAULT_LENGTHS } from '../config/defaults';
-import { predictIndexes } from './keys';
+import { guessedKey, predictIndexes, withLaterGuess } from './keys';
 import { MANAGED_COLUMNS } from './timestamps';
 import { keepImpossibleDatesAsText, keepUnsettledDatesAsText, withReadableDates } from './dateOrder';
 import type { Database } from '../db/database';
@@ -446,7 +446,14 @@ export function hasFraction(value: unknown): boolean {
     return value instanceof Date ? value.getTime() % 1000 !== 0 : typeof value === "string" && /:\d{2}\.\d*[1-9]/.test(value);
 }
 
-export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string, isParentKey = false) : Promise<MetadataHeader> {
+/** For a load, which takes its key from the caller, the table or a column's name. Searching for one can take longer than the load,
+ * so that waits until something asks for it. */
+export async function inferForLoad(config: DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string, isParentKey = false): Promise<MetadataHeader> {
+    const usesGuess = (primaryKey ?? config.primaryKey ?? []).length > 0 || config.preferCompositeKeys === true || config.autoIndexing === false;
+    return getMetaData(config, data, primaryKey, table, isParentKey, !usesGuess);
+}
+
+export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, data: DataRow[], primaryKey?: string[], table?: string, isParentKey = false, guessLater = false) : Promise<MetadataHeader> {
     try {
         let validatedConfig: DatabaseConfig;
         let dbInstance: Database | undefined;
@@ -486,13 +493,16 @@ export async function getMetaData(databaseOrConfig: Database | DatabaseConfig, d
         const effectivePrimaryKey = primaryKey || validatedConfig.primaryKey;
         let metaData : MetadataHeader
         if(validatedConfig.autoIndexing) {
-            metaData = predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys, {
+            const predict = (skipKey: boolean) => predictIndexes(headers, validatedConfig.maxKeyLength, effectivePrimaryKey, data, validatedConfig.maxCompositeKeyColumns, validatedConfig.preferCompositeKeys, {
                 extendHintWithUniqueId: validatedConfig.extendHintWithUniqueId,
                 excludeKeyCandidates: validatedConfig.excludeKeyCandidates,
                 minRowsForKeyInference: validatedConfig.minRowsForKeyInference,
                 table,
                 isParentKey,
-            })
+                skipKey,
+            });
+            metaData = predict(guessLater);
+            if (guessLater) metaData = withLaterGuess(metaData, () => guessedKey(predict(false)));
         } else {
             metaData = headers
         }

@@ -6,7 +6,7 @@ import { driverErrorCode, isPlainTextBatch } from "./database";
 import type { AutoSQLHandler } from "./autosql";
 import type { ColumnDefinition, DatabaseConfig, MetadataHeader, QueryResult, QueryStats, QueryWithParams, DataRow, OpenStreamOptions, AbortResult } from "../config/types";
 import { assertKeyIntegrity, nullOrCell } from "../helpers/keyValidation";
-import { fillColumnDefaults, applyKeyChange, getMetaData, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
+import { fillColumnDefaults, applyKeyChange, inferForLoad, compareMetaData, restrictInferredUniques } from "../helpers/metadata";
 import { mergeRepeatedKeys, prepareAbsentFields } from "../helpers/absentFields";
 import { readImpossibleDates, resolveDateOrders, settledOrders } from "../helpers/dateOrder";
 import { learnFromStoredDates } from "../helpers/storedDateOrder";
@@ -273,7 +273,7 @@ export class AutoSQLStreamHandle {
             const tPrepare = perf();
             // With a table for rejected rows, a day that doesn't exist costs only its own row.
             const readRows = config.rejectedRowsTable ? readImpossibleDates(stagingRows, { ...currentMetaData, ...this.assumeSchema }) : stagingRows;
-            const inferredMeta = this.withDeclaredTypes(readRows, fitToTable(restrictInferredUniques(await getMetaData(flushConfig, readRows, this.primaryKey, this.table), currentMetaData, config), readRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete));
+            const inferredMeta = this.withDeclaredTypes(readRows, fitToTable(restrictInferredUniques(await inferForLoad(flushConfig, readRows, this.primaryKey, this.table), currentMetaData, config), readRows, currentMetaData, flushConfig, this.primaryKey, this.table, !staged.complete));
             const { changes, updatedMetaData, untouched } = compareMetaData(currentMetaData, inferredMeta, this.db.getDialectConfig(), config.logger);
             applyKeyChange({ changes, updatedMetaData }, config);
             keepManagedColumns(updatedMetaData, currentMetaData);

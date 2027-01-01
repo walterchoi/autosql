@@ -4,6 +4,7 @@ import { DEFAULTS } from "../config/defaults";
 import { GROUPINGS } from "../config/groupings";
 import { LIST_POSITION, identifiesRow, isLineId, isLineNumber, isMeasure, isOwnerId, isParentId, isPlaceId, strongKeyRank } from "./keyNames";
 import { createUniquenessChecker } from "./keySearch";
+import { guessedKey } from "./keys";
 
 // What an index can hold, in characters at the widest encoding: 900 bytes on SQL Server, 3072 on MySQL, about 2700 on Postgres.
 const KEY_ROOM = { mysql: 767, pgsql: 675, sqlserver: 450 };
@@ -40,7 +41,7 @@ export function suggestKey(header: MetadataHeader, data: DataRow[], config: Data
     const dates = ofType("date"), dimensions = columns.filter(isDimension);
     const measures = columns.filter(column => !isDimension(column) && !GROUPINGS.dateGroup.includes(header[column].type ?? ""));
     if (dates.length !== 1 || dimensions.length === 0 || measures.length === 0 || GROUPINGS.dateGroup.some(type => type !== "date" && ofType(type).length > 0)) {
-        const guessed = primaryKeysOf(header);
+        const guessed = guessedKey(header);
         return guessed.some(column => measures.includes(column)) ? [] : guessed;
     }
 

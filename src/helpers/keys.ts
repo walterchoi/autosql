@@ -67,6 +67,21 @@ export interface KeyInferenceOptions {
     table?: string;
     /** The hint is a nested row's link to its parent, which can have more rows later. */
     isParentKey?: boolean;
+    /** Only marks columns to index. */
+    skipKey?: boolean;
+}
+
+// Carried on the inferred columns, so that only a caller that needs the guess pays for the search.
+const GUESS = Symbol("looks for a key");
+type Guessable = MetadataHeader & { [GUESS]?: () => string[] };
+
+export function withLaterGuess(header: MetadataHeader, guess: () => string[]): MetadataHeader {
+    return Object.assign({ ...header }, { [GUESS]: guess });
+}
+
+/** The key inference found, searched for now if that was put off. */
+export function guessedKey(header: MetadataHeader): string[] {
+    return (header as Guessable)[GUESS]?.() ?? Object.keys(header).filter(column => header[column].primary);
 }
 
 export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: number, primaryKey?: string[], data?: DataRow[], maxCompositeKeyColumns?: number, preferCompositeKeys?: boolean, inferenceOptions?: KeyInferenceOptions): MetadataHeader {
@@ -141,7 +156,7 @@ export function predictIndexes(meta_data: MetadataHeader, maxKeyLengthInput?: nu
             }
         }
         
-        if (!primaryKeyFound && !inferenceSuppressed) {
+        if (!primaryKeyFound && !inferenceSuppressed && !inferenceOptions?.skipKey) {
             // Ignores `requiredPrimaryKeys`, so never use it when there is a hint: it would pick an unrelated column that
             // merely looks unique in this batch (a metric, a row-level id).
             const singleKeyFallback = (): string[] | null => {
