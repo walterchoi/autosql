@@ -28,7 +28,7 @@ export const DEFAULTS = {
     historyTableSuffix: "__history",
     addTimestamps: true,
     addHistory: false,
-    useStagingInsert: true,
+    useStagingInsert: "auto" as boolean | "auto",
     addNested: false,
     excludeBlankColumns: false,
     absentFields: "keep" as "keep" | "null",

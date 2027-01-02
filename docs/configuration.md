@@ -163,7 +163,9 @@ await db.autoSQL('events', batch2, undefined, undefined, { existingSchema: first
 
 ## Staging & history
 
-- `useStagingInsert?: boolean` — load via a staging temp table: empty clone, populate, merge, drop. Atomic all-or-nothing merge; required for `bulkLoad` and `addHistory`. `false` inserts straight to the target (upsert still works) but skips the round-trip. Defaults to `true`.
+- `useStagingInsert?: boolean | 'auto'` — load via a staging temp table: empty clone, populate, merge, drop. Each table's rows are stored all or none, with or without it. Defaults to `'auto'`.
+  - `'auto'` uses staging, except for a small load that a plain insert stores just as safely: an `autoSQL` call of at most 100 rows (fewer for wide rows on SQL Server) into one table with a primary key. That takes about half the time or less. Loads with `addHistory`, `bulkLoad`, `dropUniqueConstraints` or `onKeyCollision: 'error'` always use staging. If the database refuses the plain insert, nothing is stored and the load runs again through staging, so errors and `rejectedRowsTable` work the same. `stats.staged` tells which way a load went.
+  - `true` always uses staging. `false` never does, and can't be combined with `addHistory` or `onKeyCollision: 'error'`. Without a primary key, `false` also stores rows again that were sent before.
 - `addHistory?: boolean` / `historyTables?: string[]` — before overwriting a row (`'UPDATE'` mode), write its previous version to a history table. Requires `useStagingInsert`. Works on all three dialects. Defaults to `false`. Loads that change the same row wait for each other, so every version is kept, in order of `dwh_as_at`. Only if two loads both add the same new row at once can a version be missed.
 
 ## DDL safety
